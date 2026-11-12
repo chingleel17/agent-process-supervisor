@@ -13,7 +13,8 @@ use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError,
+    CloseHandle, DuplicateHandle, FILETIME, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, SetLastError,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -22,6 +23,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_ALWAYS,
 };
 use windows_sys::Win32::System::Console::GetConsoleWindow;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
@@ -29,11 +33,13 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, GetProcessTimes, OpenProcess,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessW, DETACHED_PROCESS, GetCurrentProcess, GetCurrentProcessId,
+    GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, PostMessageW, WM_CLOSE};
 
@@ -75,6 +81,10 @@ fn job_name() -> OsString {
 }
 
 fn create_job(name: &OsStr) -> io::Result<Handle> {
+    create_job_with_inheritance(name, false)
+}
+
+fn create_job_with_inheritance(name: &OsStr, inherit: bool) -> io::Result<Handle> {
     // OW 限於物件擁有者，SY 保留系統存取；不設 kill-on-close。
     let sddl = wide(OsStr::new("D:P(A;;GA;;;OW)(A;;GA;;;SY)"));
     let mut descriptor = null_mut();
@@ -92,7 +102,7 @@ fn create_job(name: &OsStr) -> io::Result<Handle> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
+        bInheritHandle: i32::from(inherit),
     };
     unsafe { SetLastError(0) };
     let raw = unsafe { CreateJobObjectW(&attributes, wide(name).as_ptr()) };
@@ -137,10 +147,14 @@ fn members(job: &Handle) -> io::Result<Vec<u32>> {
 }
 
 fn limit_flags(job: &Handle) -> io::Result<u32> {
+    limit_flags_raw(job.0)
+}
+
+fn limit_flags_raw(handle: HANDLE) -> io::Result<u32> {
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     if unsafe {
         QueryInformationJobObject(
-            job.0,
+            handle,
             JobObjectExtendedLimitInformation,
             (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -151,6 +165,84 @@ fn limit_flags(job: &Handle) -> io::Result<u32> {
         return Err(error());
     }
     Ok(limits.BasicLimitInformation.LimitFlags)
+}
+
+fn probe() -> io::Result<()> {
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut in_job = 0;
+    if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } == 0 {
+        return Err(error());
+    }
+    println!("probe_pid={pid} in_job={}", in_job != 0);
+    if in_job != 0 {
+        let flags = limit_flags_raw(null_mut())?;
+        println!(
+            "job_limit_flags=0x{flags:x} breakaway_ok={} silent_breakaway_ok={} kill_on_close={}",
+            flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0,
+            flags & windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+                != 0,
+            flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0,
+        );
+    } else {
+        println!("job_limit_flags=unavailable(no-job)");
+    }
+
+    let snapshot = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+    let mut entries = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while ok != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        entries.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+        ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    let mut cursor = pid;
+    for depth in 0..32 {
+        let Some((_, parent, name)) = entries
+            .iter()
+            .find(|(process_id, _, _)| *process_id == cursor)
+        else {
+            break;
+        };
+        let process_membership = if cursor == pid {
+            Ok(in_job != 0)
+        } else {
+            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, cursor) })
+                .and_then(|process| {
+                    let mut member = 0;
+                    if unsafe { IsProcessInJob(process.0, null_mut(), &mut member) } == 0 {
+                        Err(error())
+                    } else {
+                        Ok(member != 0)
+                    }
+                })
+        };
+        println!("parent_chain[{depth}] pid={cursor} image={name} in_job={process_membership:?}");
+        if *parent == 0 || *parent == cursor {
+            break;
+        }
+        cursor = *parent;
+    }
+    Ok(())
+}
+
+fn process_resources(process: HANDLE) -> io::Result<(usize, u32)> {
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut handles = 0;
+    let counter_size = counters.cb;
+    if unsafe { GetProcessMemoryInfo(process, &mut counters, counter_size) } == 0
+        || unsafe { GetProcessHandleCount(process, &mut handles) } == 0
+    {
+        return Err(error());
+    }
+    Ok((counters.WorkingSetSize, handles))
 }
 
 fn identity(pid: u32, job: &Handle) -> io::Result<(u64, bool)> {
@@ -213,7 +305,13 @@ fn nul_handle() -> io::Result<Handle> {
     })
 }
 
-fn start_root(job: &Handle, dir: &Path, root_first: bool, console_flag: u32) -> io::Result<u32> {
+fn start_root(
+    job: &Handle,
+    dir: &Path,
+    root_first: bool,
+    console_flag: u32,
+    duplicate_job: bool,
+) -> io::Result<(Handle, u32)> {
     let log = log_handle(&dir.join("output.log"))?;
     let input = nul_handle()?;
     let exe = env::current_exe()?;
@@ -250,6 +348,24 @@ fn start_root(job: &Handle, dir: &Path, root_first: bool, console_flag: u32) -> 
     }
     let process = Handle::new(info.hProcess)?;
     let thread_handle = Handle::new(info.hThread)?;
+    if duplicate_job {
+        let mut duplicate = null_mut();
+        if unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                job.0,
+                process.0,
+                &mut duplicate,
+                0,
+                0,
+                2,
+            )
+        } == 0
+        {
+            unsafe { TerminateProcess(process.0, 1) };
+            return Err(error());
+        }
+    }
     if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
         let cause = error();
         unsafe {
@@ -266,7 +382,7 @@ fn start_root(job: &Handle, dir: &Path, root_first: bool, console_flag: u32) -> 
         }
         return Err(cause);
     }
-    Ok(info.dwProcessId)
+    Ok((process, info.dwProcessId))
 }
 
 fn worker(args: &[String]) -> io::Result<()> {
@@ -324,7 +440,7 @@ fn daemon(args: &[String]) -> io::Result<()> {
         DETACHED_PROCESS
     };
     let job = create_job(name)?;
-    let pid = start_root(&job, dir, root_first, console_flag)?;
+    let (_root_process, pid) = start_root(&job, dir, root_first, console_flag, false)?;
     fs::write(
         dir.join("ready.txt"),
         format!("{pid} {}", std::process::id()),
@@ -334,6 +450,490 @@ fn daemon(args: &[String]) -> io::Result<()> {
             return Ok(());
         }
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn spawn_job_holder(job: &Handle, dir: &Path) -> io::Result<(Handle, u32)> {
+    let executable = env::current_exe()?;
+    let command_line = format!("\"{}\" holder \"{}\"", executable.display(), dir.display());
+    let mut command_line = wide(OsStr::new(&command_line));
+    let input = nul_handle()?;
+    let mut startup: STARTUPINFOW = unsafe { zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = input.0;
+    startup.hStdOutput = input.0;
+    startup.hStdError = input.0;
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        CreateProcessW(
+            wide(executable.as_os_str()).as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(error());
+    }
+    let process = Handle::new(info.hProcess)?;
+    let thread_handle = Handle::new(info.hThread)?;
+    if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+        let cause = error();
+        unsafe {
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 5000);
+        }
+        return Err(cause);
+    }
+    if unsafe { ResumeThread(thread_handle.0) } == u32::MAX {
+        let cause = error();
+        unsafe {
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 5000);
+        }
+        return Err(cause);
+    }
+    Ok((process, info.dwProcessId))
+}
+
+fn holder_daemon(args: &[String]) -> io::Result<()> {
+    let dir = Path::new(&args[2]);
+    let name = OsStr::new(&args[3]);
+    let candidate = &args[4];
+    let root_first = args[5] == "true";
+    let job = create_job_with_inheritance(name, candidate == "A")?;
+    let holder = if candidate == "A" {
+        Some(spawn_job_holder(&job, dir)?)
+    } else {
+        None
+    };
+    if candidate == "A" && unsafe { SetHandleInformation(job.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(error());
+    }
+    let (_root_process, root_pid) =
+        start_root(&job, dir, root_first, CREATE_NO_WINDOW, candidate == "B")?;
+    let holder_pid = holder.as_ref().map(|(_, pid)| *pid).unwrap_or(root_pid);
+    fs::write(dir.join("holder-pid.txt"), holder_pid.to_string())?;
+    fs::write(dir.join("ready.txt"), format!("{root_pid} {holder_pid}"))?;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn holder(args: &[String]) -> io::Result<()> {
+    let dir = Path::new(&args[2]);
+    let process = unsafe { GetCurrentProcess() };
+    let (working_set, handles) = process_resources(process)?;
+    let window = unsafe { GetConsoleWindow() };
+    fs::write(
+        dir.join("holder-info.txt"),
+        format!(
+            "pid={} visible={} working_set={working_set} handles={handles}",
+            unsafe { GetCurrentProcessId() },
+            !window.is_null() && unsafe { IsWindowVisible(window) } != 0
+        ),
+    )?;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+struct HolderCleanup {
+    job_name: OsString,
+    job: Option<Handle>,
+    daemon: Option<Child>,
+    known_processes: Vec<(u32, u64)>,
+}
+
+impl Drop for HolderCleanup {
+    fn drop(&mut self) {
+        if self.job.is_none() {
+            self.job = open_job(&self.job_name, ACCESS).ok();
+        }
+        if let Some(job) = &self.job {
+            unsafe {
+                TerminateJobObject(job.0, 0);
+                WaitForSingleObject(job.0, 5000);
+            }
+        }
+        for &(pid, created) in &self.known_processes {
+            if let Ok(process) = Handle::new(unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | 0x0001 | SYNCHRONIZE_ACCESS,
+                    0,
+                    pid,
+                )
+            }) && creation_time(&process).ok() == Some(created)
+                && unsafe { WaitForSingleObject(process.0, 0) } != 0
+            {
+                unsafe {
+                    TerminateProcess(process.0, 0);
+                    WaitForSingleObject(process.0, 5000);
+                }
+            }
+        }
+        if let Some(daemon) = &mut self.daemon {
+            if daemon.try_wait().ok().flatten().is_none() {
+                let _ = daemon.kill();
+            }
+            let _ = daemon.wait();
+        }
+    }
+}
+
+fn inspect_process(pid: u32) -> io::Result<(Handle, u64, usize, u32)> {
+    let process = Handle::new(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | 0x0001 | SYNCHRONIZE_ACCESS,
+            0,
+            pid,
+        )
+    })?;
+    let created = creation_time(&process)?;
+    let (working_set, handles) = process_resources(process.0)?;
+    Ok((process, created, working_set, handles))
+}
+
+fn run_holder_case(root: &Path, candidate: &str, scenario: &str) -> io::Result<()> {
+    let dir = root.join(format!("{candidate}-{scenario}"));
+    fs::create_dir_all(&dir)?;
+    let name = job_name();
+    let mut cleanup = HolderCleanup {
+        job_name: name.clone(),
+        job: None,
+        daemon: None,
+        known_processes: Vec::new(),
+    };
+    let mut daemon = Command::new(env::current_exe()?);
+    daemon.args([
+        "holder-daemon",
+        &dir.display().to_string(),
+        &name.to_string_lossy(),
+        candidate,
+        &(scenario == "root-first").to_string(),
+    ]);
+    daemon.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    cleanup.daemon = Some(daemon.spawn()?);
+    let ready = wait_for(&dir.join("ready.txt"))?;
+    let mut values = ready.split_whitespace();
+    let root_pid: u32 = values.next().unwrap().parse().unwrap();
+    let holder_pid: u32 = values.next().unwrap().parse().unwrap();
+    if candidate == "A" {
+        wait_for(&dir.join("holder-info.txt"))?;
+    }
+    if scenario == "root-first" {
+        let root = Handle::new(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+                0,
+                root_pid,
+            )
+        })?;
+        let result = unsafe { WaitForSingleObject(root.0, 5000) };
+        println!(
+            "candidate={candidate} root_first_root_exit_observed={}",
+            result == 0
+        );
+        if result != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "root 未於期限內退出",
+            ));
+        }
+    }
+    wait_for_lines(&dir.join("pids.txt"), 3)?;
+    let job = open_job(&name, ACCESS)?;
+    let members_before = members(&job)?;
+    let process_log = fs::read_to_string(dir.join("pids.txt")).unwrap_or_default();
+    for pid in process_log
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u32>().ok())
+        .chain([holder_pid])
+    {
+        if members_before.contains(&pid)
+            && !cleanup
+                .known_processes
+                .iter()
+                .any(|(known, _)| *known == pid)
+            && let Ok((_, created, _, _)) = inspect_process(pid)
+        {
+            cleanup.known_processes.push((pid, created));
+        }
+    }
+    if scenario == "root-first" {
+        let descendants: Vec<_> = cleanup
+            .known_processes
+            .iter()
+            .map(|&(pid, created)| {
+                let alive = Handle::new(unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+                        0,
+                        pid,
+                    )
+                })
+                .map(|process| {
+                    creation_time(&process).ok() == Some(created)
+                        && unsafe { WaitForSingleObject(process.0, 0) } != 0
+                })
+                .unwrap_or(false);
+                (pid, alive)
+            })
+            .collect();
+        println!("candidate={candidate} root_first_remaining_members={descendants:?}");
+    }
+    let root_resources = inspect_process(root_pid).map(|(_, _, memory, handles)| (memory, handles));
+    let holder_resources =
+        inspect_process(holder_pid).map(|(_, _, memory, handles)| (memory, handles));
+    println!(
+        "candidate={candidate} scenario={scenario} members_before={members_before:?} root_pid={root_pid} holder_pid={holder_pid} root_resources={root_resources:?} holder_resources={holder_resources:?} holder_info={}",
+        fs::read_to_string(dir.join("holder-info.txt")).unwrap_or_else(|_| "root-is-holder".into())
+    );
+    cleanup.job = Some(job);
+
+    if scenario == "external-holder-kill" {
+        let (holder, _, _, _) = inspect_process(holder_pid)?;
+        unsafe {
+            TerminateProcess(holder.0, 91);
+            let wait = WaitForSingleObject(holder.0, 5000);
+            println!("external_holder_terminated=true pid={holder_pid} process_wait={wait}");
+        }
+    }
+    if scenario == "external-root-kill" {
+        let (root, _, _, _) = inspect_process(root_pid)?;
+        unsafe {
+            TerminateProcess(root.0, 92);
+            let wait = WaitForSingleObject(root.0, 5000);
+            println!("external_root_terminated=true pid={root_pid} process_wait={wait}");
+        }
+    }
+    if scenario == "external-holder-kill" || scenario == "external-root-kill" {
+        println!(
+            "external_holder_loss_live_daemon=true members_after={:?} job_name_open={}",
+            members(cleanup.job.as_ref().unwrap())?,
+            open_job(&name, ACCESS).is_ok()
+        );
+    }
+
+    // 關閉 daemon 對 Job 的 handle 後強制結束 daemon，模擬 daemon 被強殺。
+    cleanup.job.take();
+    let daemon = cleanup.daemon.as_mut().unwrap();
+    daemon.kill()?;
+    daemon.wait()?;
+
+    if scenario == "external-holder-kill" || scenario == "external-root-kill" {
+        let survivors: Vec<_> = cleanup
+            .known_processes
+            .iter()
+            .map(|&(pid, created)| {
+                let alive = Handle::new(unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+                        0,
+                        pid,
+                    )
+                })
+                .map(|process| {
+                    creation_time(&process).ok() == Some(created)
+                        && unsafe { WaitForSingleObject(process.0, 0) } != 0
+                })
+                .unwrap_or(false);
+                (pid, alive)
+            })
+            .collect();
+        println!("external_holder_loss_survivors={survivors:?}");
+    }
+
+    let reopened = open_job(&name, ACCESS);
+    match reopened {
+        Ok(job) => {
+            let current = members(&job)?;
+            println!("candidate={candidate} scenario={scenario} reopen=true members={current:?}");
+            if scenario == "explicit-stop" {
+                let holder = Handle::new(unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+                        0,
+                        holder_pid,
+                    )
+                })?;
+                let stopped = unsafe { TerminateJobObject(job.0, 0) };
+                let holder_wait = unsafe { WaitForSingleObject(holder.0, 5000) };
+                println!(
+                    "explicit_stop_ok={} holder_wait={} holder_signaled={}",
+                    stopped != 0,
+                    holder_wait,
+                    holder_wait == 0
+                );
+            }
+            cleanup.job = Some(job);
+        }
+        Err(cause) => println!(
+            "candidate={candidate} scenario={scenario} reopen=false error={cause} verdict=stoppable_false"
+        ),
+    }
+    Ok(())
+}
+
+fn run_holders(root: &Path) -> io::Result<()> {
+    for candidate in ["A", "B"] {
+        for scenario in [
+            "normal",
+            "root-first",
+            "explicit-stop",
+            if candidate == "A" {
+                "external-holder-kill"
+            } else {
+                "external-root-kill"
+            },
+        ] {
+            run_holder_case(root, candidate, scenario)?;
+        }
+        run_holder_outer_case(root, candidate)?;
+    }
+    Ok(())
+}
+
+fn run_holder_outer_case(root: &Path, candidate: &str) -> io::Result<()> {
+    let dir = root.join(format!("{candidate}-outer-job-forbidden"));
+    fs::create_dir_all(&dir)?;
+    let scope_name = job_name();
+    let outer_name = job_name();
+    let outer = create_job(&outer_name)?;
+    let mut guard = OuterCaseCleanup {
+        outer: Some(outer),
+        daemon: None,
+    };
+    let executable = env::current_exe()?;
+    let command_text = format!(
+        "\"{}\" holder-daemon \"{}\" \"{}\" {candidate} false",
+        executable.display(),
+        dir.display(),
+        scope_name.to_string_lossy()
+    );
+    let mut command = wide(OsStr::new(&command_text));
+    let mut startup: STARTUPINFOW = unsafe { zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        CreateProcessW(
+            wide(executable.as_os_str()).as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(error());
+    }
+    let daemon = Handle::new(info.hProcess)?;
+    let daemon_thread = Handle::new(info.hThread)?;
+    guard.daemon = Some(daemon);
+    if unsafe {
+        AssignProcessToJobObject(
+            guard.outer.as_ref().unwrap().0,
+            guard.daemon.as_ref().unwrap().0,
+        )
+    } == 0
+    {
+        let cause = error();
+        return Err(cause);
+    }
+    if unsafe { ResumeThread(daemon_thread.0) } == u32::MAX {
+        let cause = error();
+        return Err(cause);
+    }
+    let ready = wait_for(&dir.join("ready.txt"))?;
+    let mut values = ready.split_whitespace();
+    let root_pid: u32 = values.next().unwrap().parse().unwrap();
+    let holder_pid: u32 = values.next().unwrap().parse().unwrap();
+    if candidate == "A" {
+        wait_for(&dir.join("holder-info.txt"))?;
+    }
+    wait_for_lines(&dir.join("pids.txt"), 3)?;
+    let root = Handle::new(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+            0,
+            root_pid,
+        )
+    })?;
+    let root_exit = unsafe { WaitForSingleObject(root.0, 5000) } == 0;
+    let scoped = open_job(&scope_name, ACCESS)?;
+    let before = members(&scoped)?;
+    let mut watched = Vec::new();
+    let process_log = fs::read_to_string(dir.join("pids.txt")).unwrap_or_default();
+    for pid in process_log
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u32>().ok())
+        .chain([root_pid, holder_pid])
+    {
+        if before.contains(&pid)
+            && let Ok((process, _, _, _)) = inspect_process(pid)
+        {
+            watched.push((pid, process));
+        }
+    }
+    println!(
+        "candidate={candidate} outer_forbidden daemon_pid={} root_exit={root_exit} outer_members={:?} scope_members={before:?} holder={}",
+        info.dwProcessId,
+        members(guard.outer.as_ref().unwrap())?,
+        fs::read_to_string(dir.join("holder-info.txt")).unwrap_or_else(|_| "root-is-holder".into())
+    );
+    unsafe {
+        TerminateProcess(guard.daemon.as_ref().unwrap().0, 0);
+        WaitForSingleObject(guard.daemon.as_ref().unwrap().0, 5000);
+    }
+    println!(
+        "candidate={candidate} outer_forbidden scope_reopen_after_daemon={}",
+        open_job(&scope_name, ACCESS).is_ok()
+    );
+    let outer_stop = unsafe { TerminateJobObject(guard.outer.as_ref().unwrap().0, 0) };
+    let stopped: Vec<_> = watched
+        .iter()
+        .map(|(pid, process)| (*pid, unsafe { WaitForSingleObject(process.0, 5000) } == 0))
+        .collect();
+    println!(
+        "candidate={candidate} outer_forbidden outer_terminate_ok={} members_stopped={stopped:?}",
+        outer_stop != 0
+    );
+    drop(scoped);
+    drop(watched);
+    Ok(())
+}
+
+struct OuterCaseCleanup {
+    outer: Option<Handle>,
+    daemon: Option<Handle>,
+}
+
+impl Drop for OuterCaseCleanup {
+    fn drop(&mut self) {
+        if let Some(outer) = &self.outer {
+            unsafe {
+                TerminateJobObject(outer.0, 0);
+                WaitForSingleObject(outer.0, 5000);
+            }
+        }
+        if let Some(daemon) = &self.daemon {
+            unsafe {
+                TerminateProcess(daemon.0, 0);
+                WaitForSingleObject(daemon.0, 5000);
+            }
+        }
     }
 }
 
@@ -404,6 +1004,22 @@ fn wait_for(path: &Path) -> io::Result<String> {
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         format!("等待 {} 逾時", path.display()),
+    ))
+}
+
+fn wait_for_lines(path: &Path, count: usize) -> io::Result<String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(WAIT_MS) {
+        if let Ok(data) = fs::read_to_string(path)
+            && data.lines().count() >= count
+        {
+            return Ok(data);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("等待 {} 至少 {count} 行逾時", path.display()),
     ))
 }
 
@@ -720,6 +1336,10 @@ fn observe(dir: &Path, name: &OsStr, cleanup: &mut Cleanup, root_first: bool) ->
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("probe") => probe(),
+        Some("holder") => holder(&args),
+        Some("holder-daemon") => holder_daemon(&args),
+        Some("holders") => run_holders(&PathBuf::from(&args[2])),
         Some("worker") => worker(&args),
         Some("daemon") => daemon(&args),
         Some("actor") => {
