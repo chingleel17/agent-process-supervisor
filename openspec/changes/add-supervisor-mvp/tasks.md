@@ -10,7 +10,7 @@
 
 ## 2. M0 技術驗證
 
-- [ ] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
+- [x] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
 - [ ] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
 - [ ] 2.3 (M0-S2) 忙碌 pane、Ctrl+C 與關閉 pane 行為，記錄身分不符時拒絕停止的判定方式於 `docs/spikes/m0-s2.md`
 - [ ] 2.4 (M0-S3) PowerShell／cmd pane.run quoting：空白、引號、反引號、`$`、中文、argv；產出安全轉換規則表與必須退回 managed 的案例於 `docs/spikes/m0-s3.md`

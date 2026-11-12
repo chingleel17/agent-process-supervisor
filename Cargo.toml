@@ -9,4 +9,5 @@ members = [
     "crates/cli",
     "crates/fixture",
 ]
+exclude = ["spikes/m0-s7"]
 resolver = "3"
