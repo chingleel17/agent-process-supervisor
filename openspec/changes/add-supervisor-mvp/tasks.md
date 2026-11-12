@@ -11,6 +11,10 @@
 ## 2. M0 技術驗證
 
 - [x] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
+- [ ] 2.1a (M0-S7 後續) 實際 Agent 環境外層 Job 探測：分別在 Claude Code、OpenCode 的 shell 與空白 herdr pane 中，記錄目前程序是否位於 Job、該 Job 是否允許 breakaway／silent breakaway、是否設 kill-on-close，補入 `docs/spikes/m0-s7.md`
+- [ ] 2.1b (M0-S7 後續) Job handle 持有方案 spike：比較候選方案在 daemon 被強殺後能否依名稱重開、root 先退出、明確停止時持有者是否一併清除、持有者被外部終止時是否正確降級、是否彈窗、外層 Job 禁止 breakaway 時是否成立；結論須經使用者確認後才修改 `process-boundary` spec
+- [ ] 2.1c (M0-S7 後續) 手動驗證真正關閉終端機視窗（含 Windows Terminal 與 herdr pane）後 daemon 與服務是否存活，記錄於 `docs/spikes/m0-s7.md`
+- [ ] 2.1d (M0-S7 後續) 以第二個 Windows 帳號驗證 Job 與日誌 ACL 的拒絕行為，記錄於 `docs/spikes/m0-s7.md`
 - [x] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
 - [x] 2.3 (M0-S2) 忙碌 pane、Ctrl+C 與關閉 pane 行為，記錄身分不符時拒絕停止的判定方式於 `docs/spikes/m0-s2.md`
 - [x] 2.4 (M0-S3) PowerShell／cmd pane.run quoting：空白、引號、反引號、`$`、中文、argv；產出安全轉換規則表與必須退回 managed 的案例於 `docs/spikes/m0-s3.md`
@@ -50,7 +54,7 @@
 - [ ] 4.5 (M5-05) 完成 `init` CLI 輸出（`--dry-run`、`--json`、摘要分類、同名來源提示、平台重新載入提示、非零退出碼），測試 dry-run 不建立檔案且不啟動 daemon、init 不修改 CLAUDE.md／AGENTS.md／settings
 - [ ] 4.6 更新 README 的安裝與 init 章節，驗證文件中的 init 命令可照抄執行
 
-## 5. M2 平台邊界（依 2.1、3.1、3.5）
+## 5. M2 平台邊界（5.1 依 2.1–2.1d 與 2.9；其餘依 3.1、3.5）
 
 - [ ] 5.1 (M2-01) 依 M0-S7 實作 Windows Job backend（suspended 啟動、具名受限 ACL Job、無 kill-on-close、breakaway、日誌 handle 直寫、重開 Job 驗證 membership、`TerminateJobObject` 停止、降級回報），整合測試驗證 L02、L03
 - [ ] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
