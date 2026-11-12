@@ -300,8 +300,10 @@ fn wide_string(handle: HANDLE, params: &[u8], offset: usize) -> Result<String, M
     }
     let bytes = read_memory(handle, address, length)?;
     let wide = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_ne_bytes(*pair))
         .collect::<Vec<_>>();
     String::from_utf16(&wide).map_err(|_| MissingReason::Unavailable("UTF-16 資料無效".into()))
 }
