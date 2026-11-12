@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+.DS_Store
+node_modules/
+.devloop/
+.claude/settings.local.json

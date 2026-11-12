@@ -1,0 +1,93 @@
+# Tasks
+
+> 依賴順序：1 →（2 M0 ∥ 3 M3）→ 4（M5）∥ 5（M2）∥ 6（M4）→ 7（M6）→ 8。括號內為原工單編號。M3 以 fixture 與 stub backend 推進，不等待 M0；只有標註「依 M0-Sx」的任務（5.1、6.3–6.5）須等該 spike 結論，2.9 須在這些任務開工前完成。
+
+## 1. 專案骨架
+
+- [x] 1.1 建立 Cargo workspace 與 `core`、`registry-sqlite`、`platform-windows`、`platform-posix`、`surface-herdr`、`daemon`、`cli`、`fixture` crate（design D1），驗證 `cargo build --workspace` 與 `cargo test --workspace` 在 Windows 通過
+- [x] 1.2 設定 `cargo fmt`、`cargo clippy -D warnings` 與 CI（Windows、Linux、macOS 三平台皆須建置與單元測試通過；Windows 另跑完整整合測試，Linux／macOS 跑基本功能整合測試），驗證空專案三平台 CI 綠燈
+- [x] 1.3 建立 `.gitignore` 與標準格式 `README.md`（目的、安裝、基本命令、非目標），驗證 README 中的建置命令可照抄執行
+
+## 2. M0 技術驗證
+
+- [ ] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
+- [ ] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
+- [ ] 2.3 (M0-S2) 忙碌 pane、Ctrl+C 與關閉 pane 行為，記錄身分不符時拒絕停止的判定方式於 `docs/spikes/m0-s2.md`
+- [ ] 2.4 (M0-S3) PowerShell／cmd pane.run quoting：空白、引號、反引號、`$`、中文、argv；產出安全轉換規則表與必須退回 managed 的案例於 `docs/spikes/m0-s3.md`
+- [ ] 2.5 (M0-S4) 命令退出後 pane 與 foreground process 的判定證據、exit code 可得性，記錄於 `docs/spikes/m0-s4.md`
+- [ ] 2.6 (M0-S5) events.subscribe 斷線與補送 payload，結論是否需定期 snapshot reconcile，記錄於 `docs/spikes/m0-s5.md`
+- [ ] 2.7 (M0-S6) herdr 最低版本、Windows named pipe 端點與 500ms 降級策略，記錄於 `docs/spikes/m0-s6.md`
+- [ ] 2.8 POSIX 基本功能 spike（非 Windows gate，可並行）：Linux cgroup v2 委派可寫性、systemd-logind `KillUserProcesses`／linger 偵測、macOS 程序 cwd／argv／start time 與 listener PID 取得權限、daemon setsid 脫離終端機、關閉終端機視窗後服務存活、Unix socket 路徑長度；記錄於 `docs/spikes/m0-posix.md`
+- [ ] 2.9 依 M0 結論更新 `process-boundary`、`host-surface` delta spec 與 design.md 受影響段落，並重估各里程碑工期，驗證 `openspec validate add-supervisor-mvp --strict` 通過
+
+## 3. M3 核心、daemon 與 CLI
+
+- [ ] 3.1 (M3-01) 在 `core` 定義 ProjectId、ExecutionDomain、ServiceKey、ScopeId、Ownership、三類狀態、ScopeSummary、錯誤碼列舉與 `ProcessBackend`／`BoundaryReference` trait；單元測試驗證 ServiceKey 不含 port、OBSERVED 的 stoppable 為 false、JSON 為 snake_case
+- [ ] 3.2 (M3-01) 實作 ProjectResolver（`--project` → Git worktree root〔含 `.git` 檔〕→ cwd，canonical 化），單元測試涵蓋大小寫／分隔符、symlink、linked worktree 隔離、非 Git 子目錄、解析不改變程序 cwd
+- [ ] 3.3 (M3-02) 實作 argv 正規化與 fingerprint，以表格測試驗證 dev／加 port 相同、build／test 不同、未知命令位置數字不移除、Windows 路徑正規化
+- [ ] 3.4 (M3-03) 實作 SQLite registry（WAL、migration 版本表、六類資料、存活 ServiceKey 唯一索引），測試 ServiceKey 查詢、交易 rollback、schema 升級與重開機後舊記錄不被誤認
+- [ ] 3.5 (M3-04) 實作跨平台 `fixture` binary（port、漂移、readiness 失敗、慢啟動、定時退出、多層後代、root 先退、忽略優雅停止、特殊 argv），驗證每種模式皆有整合測試且測試結束自行回收
+- [ ] 3.6 (M3-03b) 實作 daemon IPC：單一實例端點（named pipe／UDS、同使用者權限）與版本化 JSON 協定，整合測試驗證端點不依 cwd 改變、端點被占用時有界失敗、版本不相容回錯、無 TCP listener
+- [ ] 3.6a (M3-03b) 實作按需啟動與 `daemon start|stop|status`，整合測試驗證兩專案 10 個並行 client 只有一個 daemon、啟動等待有上限、無 herdr 可運作、client 離開 daemon 持續運行
+- [ ] 3.6b 實作 stub ProcessBackend（一般子程序啟動、無保留保證、標示 PERSISTENCE_UNVERIFIED），供 3.10–3.15 測試使用，第 5 組完成後由真實 backend 取代並驗證 3.15 重跑通過
+- [ ] 3.7 (M3-05) 實作 PortProbe（IPv4／IPv6 有界連線、declared～+10、u16 上限）與 ProcessObserver（PID、start time、argv、cwd、缺失證據），測試 5173→5174、無 listener、不健康服務、權限缺值
+- [ ] 3.8 (M3-06) 實作 discovery 與候選分類（registry → fingerprint → 外部候選，OBSERVED／SUSPECTED、matched_by），測試手動服務為 OBSERVED、相鄰 port 不重用、不同 project／worktree／domain 不合併
+- [ ] 3.9 (M3-07) 實作存活與 readiness 驗證（身分先於 readiness，無 port 為 readiness_unknown），測試 port 被接手不重用、PID 重用不判活、身分有效但不健康為 REUSED_UNHEALTHY
+- [ ] 3.10 (M3-08) 實作 EnsureCoordinator 與 `start`（design D5），測試四種結果與 started_new_process、三次 ensure 一個程序、重用不改 started_by_session_id、SERVICE_CONFLICT、IDENTITY_UNVERIFIED、`start` 同鍵回 SERVICE_CONFLICT、啟動失敗只 rollback 該次新程序
+- [ ] 3.11 (M3-09) 實作 per-ServiceKey 臨界區與等待上限，測試 10 個跨 client ensure 只一個 STARTED、不同鍵不互阻塞、失敗釋鎖不留 STARTING
+- [ ] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
+- [ ] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
+- [ ] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
+- [ ] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
+- [ ] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞
+
+## 4. M5 Skill 與 init（依 3.12、3.12a）
+
+- [ ] 4.1 (M5-01) 撰寫通用 `agent-proc` SKILL.md 模板（frontmatter name／description／template version，流程依 `skill-installation` spec），以測試比對模板內每個命令範例與 CLI `--help`／JSON 欄位一致，並檢查無 Bash 專屬語法、無自動清理指示
+- [ ] 4.2 (M5-02) 實作平台 adapter 與範圍選擇（六組合路徑、依鎖定版本文件解析平台自訂設定根目錄並於 dry-run 顯示、全域安裝不需管理員權限、TTY 互動推薦／複選／取消、非 TTY 與 `--json` 必填、互斥旗標、未知平台寫入前拒絕），以暫存 home fixture 測試
+- [ ] 4.3 (M5-03) 實作雙範圍路徑解析與邊界檢查（canonical、不要求 Git、不向上安裝、symlink／junction 逃逸），測試空白／中文路徑、嵌套專案、不存在 project、全域不污染專案
+- [ ] 4.4 (M5-04) 實作獨立 manifest、per-file atomic replace、冪等、雜湊比對更新、INIT_CONFLICT、`--force` 備份、部分失敗恢復，兩範圍各測新裝、重跑、升級、手改、無 manifest、權限失敗、中斷重跑
+- [ ] 4.5 (M5-05) 完成 `init` CLI 輸出（`--dry-run`、`--json`、摘要分類、同名來源提示、平台重新載入提示、非零退出碼），測試 dry-run 不建立檔案且不啟動 daemon、init 不修改 CLAUDE.md／AGENTS.md／settings
+- [ ] 4.6 更新 README 的安裝與 init 章節，驗證文件中的 init 命令可照抄執行
+
+## 5. M2 平台邊界（依 2.1、3.1、3.5）
+
+- [ ] 5.1 (M2-01) 依 M0-S7 實作 Windows Job backend（suspended 啟動、具名受限 ACL Job、無 kill-on-close、breakaway、日誌 handle 直寫、重開 Job 驗證 membership、`TerminateJobObject` 停止、降級回報），整合測試驗證 L02、L03
+- [ ] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
+- [ ] 5.2a (M2-02，依 2.8) 實作 Linux 專屬部分：cgroup v2 委派偵測與 fallback、systemd-logind 偵測回報 PERSISTENCE_UNVERIFIED，在 Linux CI 測試有／無委派兩種情況
+- [ ] 5.2b (M2-02，依 2.8) 實作 macOS 專屬部分：libproc 取得 cwd／argv／listener PID、boundary 品質標示、Unix socket 路徑長度處理，在 macOS CI 測試欄位不可讀時保守降級
+- [ ] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
+- [ ] 5.4 實作執行中日誌容量提示與已停止服務日誌輪替，測試執行中檔案不被輪替、舊檔依容量與天數清除
+- [ ] 5.5 (M2-04) 執行平台矩陣：單程序、多層後代、shell wrapper、root 先退、拒絕優雅停止、PID 重用、daemon 正常／異常退出、重連與失去控制；Windows 必過 L02–L05；macOS／Linux 必過主規格 §14 的基本功能項目，其餘結果與限制記錄於 `docs/platform-matrix.md`
+
+## 6. M4 Host surface 與 herdr（依 3.1、3.7；真實 herdr 依 M0）
+
+- [ ] 6.1 (M4-01) 實作 `HostSurfaceProvider` 與 managed provider（委派 ProcessBackend），測試 drop／client 離線不清理程序、stoppable 由 boundary 決定
+- [ ] 6.2 (M4-02) 實作 surface 資料與 PlacementEngine（herdr unavailable stub），測試 auto 降級、`--surface herdr` 不可用回 SURFACE_UNAVAILABLE、`--surface managed` 不探測、CI 預設 managed、非 TTY 不視為 CI、不彈窗
+- [ ] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
+- [ ] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
+- [ ] 6.5 (M4-05，依 M0-S4) 接入 herdr readiness、pane 日誌讀取與 herdr discovery 來源，測試只剩 shell 判停止、不可讀 pane、讀日誌不搶焦點
+- [ ] 6.6 (M4-06) 實作失聯／重連（UNREACHABLE、server 重啟判外部 STOPPED、snapshot 校正）與 herdr 明確停止（驗身分 → Ctrl+C → grace → close 專用 pane → 複驗、pane 換工作拒絕），測試 L09、L10
+- [ ] 6.7 (M4-07) 整合驗收：Windows 原生 herdr 與無 herdr 對照組，涵蓋 placement、日誌、外部服務唯讀重用、detach／server restart、pane 換工作、手動停止
+
+## 7. M6 健康檢查、停止 CLI、reconcile 與 TUI（依 5、6）
+
+- [ ] 7.1 (M6-01) 實作背景健康監看（預設 15 秒、可設 0、異常深度驗證、按需 refresh）與 owner 狀態更新（無事件為 UNKNOWN、不續約），測試 L01、L14
+- [ ] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
+- [ ] 7.3 (M6-03) 實作 daemon 啟動 reconcile 與 `doctor`（唯讀診斷、疑似殘留提示、日誌容量提示），測試 L03、L10、重開機與跨 domain 相同 PID 不誤殺、doctor 不終止程序
+- [ ] 7.4 (M6-04) 實作最小 TUI（ratatui；列表、詳情／日誌、目前／全部專案切換、refresh、inspect、logs、停止確認綁定 scope_id、OBSERVED 停用），測試 L13、L16 與刷新重排不改變停止目標、關閉 TUI 服務保留
+- [ ] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、tui、daemon），驗證與 `--help` 輸出一致
+
+## 8. MVP 整體驗收（M6-05、M5-06）
+
+- [ ] 8.1 (M5-06) 真實 OpenCode／Claude Code 分別載入全域與專案 Skill，記錄同名來源的實際載入結果；全域安裝一次後在兩個未 init 專案經 Skill 執行 list／ensure／logs，驗證共用同一 daemon 且 project／cwd／scope 不串錯（L11、L12）
+- [ ] 8.2 (M6-05) 端到端流程：手動先開服務 → ensure 唯讀重用 → 任務結束不影響服務；Agent／TUI 關閉 → 服務保留 → daemon 重啟 reconcile → 使用者明確停止
+- [ ] 8.3 (M6-05) herdr 可用／不可用對照、socket 斷線與 server 重啟分別處置；多 Agent／多專案並行去重、同鍵不同命令、身分不足、PID／port 重用負面案例
+- [ ] 8.4 macOS 與 Linux 基本功能驗收：daemon 單一實例與 IPC 權限、managed ensure 去重、list／inspect／logs、client 與 daemon 結束後服務保留、明確停止、daemon 重啟 reconcile、init、TUI（macOS Terminal／iTerm2、常見 Linux 終端機），並確認 herdr 降級為 managed、doctor 列出平台限制；結果記錄於 `docs/platform-matrix.md`
+- [ ] 8.5 (M6-05) 在 Windows 執行 L01–L16 完整驗收並確認無已知 P0／P1、CLI help／Skill／JSON schema 一致、平台限制與證據完整、測試 fixture 無殘留
+
+## Workflow follow-up
+
+- 完成審查後以 `openspec-archive-change` 封存本變更，並確認 `openspec/specs/` 產生 12 個 capability。
+- 第二階段（M7 MCP、M8 discovery／WSL）與第三階段（M9 Web UI）另立 change。
+- macOS／Linux 完整 L01–L16 驗收與 herdr POSIX shell 支援，於下一版另立 change。

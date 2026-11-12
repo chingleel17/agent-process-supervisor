@@ -1,0 +1,8 @@
+[package]
+name = "agent-proc-fixture"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "agent-proc-fixture"
+path = "src/main.rs"

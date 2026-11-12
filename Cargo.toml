@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/registry-sqlite",
+    "crates/platform-windows",
+    "crates/platform-posix",
+    "crates/surface-herdr",
+    "crates/daemon",
+    "crates/cli",
+    "crates/fixture",
+]
+resolver = "3"

@@ -1,0 +1,8 @@
+[package]
+name = "agent-proc-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "agent-proc"
+path = "src/main.rs"

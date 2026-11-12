@@ -1,0 +1,17 @@
+{
+  "name": "Agent Process Supervisor - Devloop Demo",
+  "port": 4290,
+  "logDir": ".devloop/logs",
+  "processes": [
+    {
+      "id": "demo",
+      "label": "Demo HTTP service (manual start)",
+      "kind": "serve",
+      "command": "node -e \"require('node:http').createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});res.end('Devloop demo is running. Manage this service from http://127.0.0.1:4290');}).listen(8123,'127.0.0.1',()=>console.log('Local: http://127.0.0.1:8123'));\"",
+      "cwd": ".",
+      "preset": "none",
+      "port": 8123,
+      "autostart": false
+    }
+  ]
+}
