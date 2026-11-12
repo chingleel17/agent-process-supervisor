@@ -11,8 +11,8 @@
 ## 2. M0 技術驗證
 
 - [x] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
-- [ ] 2.1a (M0-S7 後續) 實際 Agent 環境外層 Job 探測：分別在 Claude Code、OpenCode 的 shell 與空白 herdr pane 中，記錄目前程序是否位於 Job、該 Job 是否允許 breakaway／silent breakaway、是否設 kill-on-close，補入 `docs/spikes/m0-s7.md`
-- [ ] 2.1b (M0-S7 後續) Job handle 持有方案 spike：比較候選方案在 daemon 被強殺後能否依名稱重開、root 先退出、明確停止時持有者是否一併清除、持有者被外部終止時是否正確降級、是否彈窗、外層 Job 禁止 breakaway 時是否成立；結論須經使用者確認後才修改 `process-boundary` spec
+- [x] 2.1a (M0-S7 後續) 實際 Agent 環境外層 Job 探測：分別在 Claude Code、OpenCode 的 shell 與空白 herdr pane 中，記錄目前程序是否位於 Job、該 Job 是否允許 breakaway／silent breakaway、是否設 kill-on-close，補入 `docs/spikes/m0-s7.md`
+- [x] 2.1b (M0-S7 後續) Job handle 持有方案 spike：比較候選方案在 daemon 被強殺後能否依名稱重開、root 先退出、明確停止時持有者是否一併清除、持有者被外部終止時是否正確降級、是否彈窗、外層 Job 禁止 breakaway 時是否成立；結論須經使用者確認後才修改 `process-boundary` spec
 - [ ] 2.1c (M0-S7 後續) 手動驗證真正關閉終端機視窗（含 Windows Terminal 與 herdr pane）後 daemon 與服務是否存活，記錄於 `docs/spikes/m0-s7.md`
 - [ ] 2.1d (M0-S7 後續) 以第二個 Windows 帳號驗證 Job 與日誌 ACL 的拒絕行為，記錄於 `docs/spikes/m0-s7.md`
 - [x] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
