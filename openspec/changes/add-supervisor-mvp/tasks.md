@@ -5,18 +5,18 @@
 ## 1. 專案骨架
 
 - [x] 1.1 建立 Cargo workspace 與 `core`、`registry-sqlite`、`platform-windows`、`platform-posix`、`surface-herdr`、`daemon`、`cli`、`fixture` crate（design D1），驗證 `cargo build --workspace` 與 `cargo test --workspace` 在 Windows 通過
-- [x] 1.2 設定 `cargo fmt`、`cargo clippy -D warnings` 與 CI（Windows、Linux、macOS 三平台皆須建置與單元測試通過；Windows 另跑完整整合測試，Linux／macOS 跑基本功能整合測試），驗證空專案三平台 CI 綠燈
+- [ ] 1.2 設定 `cargo fmt`、`cargo clippy -D warnings` 與 CI（Windows、Linux、macOS 三平台皆須建置與單元測試通過；Windows 另跑完整整合測試，Linux／macOS 跑基本功能整合測試），驗證空專案三平台 CI 綠燈
 - [x] 1.3 建立 `.gitignore` 與標準格式 `README.md`（目的、安裝、基本命令、非目標），驗證 README 中的建置命令可照抄執行
 
 ## 2. M0 技術驗證
 
 - [x] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
-- [ ] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
-- [ ] 2.3 (M0-S2) 忙碌 pane、Ctrl+C 與關閉 pane 行為，記錄身分不符時拒絕停止的判定方式於 `docs/spikes/m0-s2.md`
-- [ ] 2.4 (M0-S3) PowerShell／cmd pane.run quoting：空白、引號、反引號、`$`、中文、argv；產出安全轉換規則表與必須退回 managed 的案例於 `docs/spikes/m0-s3.md`
-- [ ] 2.5 (M0-S4) 命令退出後 pane 與 foreground process 的判定證據、exit code 可得性，記錄於 `docs/spikes/m0-s4.md`
-- [ ] 2.6 (M0-S5) events.subscribe 斷線與補送 payload，結論是否需定期 snapshot reconcile，記錄於 `docs/spikes/m0-s5.md`
-- [ ] 2.7 (M0-S6) herdr 最低版本、Windows named pipe 端點與 500ms 降級策略，記錄於 `docs/spikes/m0-s6.md`
+- [x] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
+- [x] 2.3 (M0-S2) 忙碌 pane、Ctrl+C 與關閉 pane 行為，記錄身分不符時拒絕停止的判定方式於 `docs/spikes/m0-s2.md`
+- [x] 2.4 (M0-S3) PowerShell／cmd pane.run quoting：空白、引號、反引號、`$`、中文、argv；產出安全轉換規則表與必須退回 managed 的案例於 `docs/spikes/m0-s3.md`
+- [x] 2.5 (M0-S4) 命令退出後 pane 與 foreground process 的判定證據、exit code 可得性，記錄於 `docs/spikes/m0-s4.md`
+- [x] 2.6 (M0-S5) events.subscribe 斷線與補送 payload，結論是否需定期 snapshot reconcile，記錄於 `docs/spikes/m0-s5.md`
+- [x] 2.7 (M0-S6) herdr 最低版本、Windows named pipe 端點與 500ms 降級策略，記錄於 `docs/spikes/m0-s6.md`
 - [ ] 2.8 POSIX 基本功能 spike（非 Windows gate，可並行）：Linux cgroup v2 委派可寫性、systemd-logind `KillUserProcesses`／linger 偵測、macOS 程序 cwd／argv／start time 與 listener PID 取得權限、daemon setsid 脫離終端機、關閉終端機視窗後服務存活、Unix socket 路徑長度；記錄於 `docs/spikes/m0-posix.md`
 - [ ] 2.9 依 M0 結論更新 `process-boundary`、`host-surface` delta spec 與 design.md 受影響段落，並重估各里程碑工期，驗證 `openspec validate add-supervisor-mvp --strict` 通過
 
