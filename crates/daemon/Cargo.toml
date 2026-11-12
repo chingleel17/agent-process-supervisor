@@ -2,3 +2,6 @@
 name = "agent-proc-daemon"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+agent-proc-core = { path = "../core" }
