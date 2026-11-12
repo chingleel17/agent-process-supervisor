@@ -26,7 +26,7 @@
 - [ ] 3.2 (M3-01) 實作 ProjectResolver（`--project` → Git worktree root〔含 `.git` 檔〕→ cwd，canonical 化），單元測試涵蓋大小寫／分隔符、symlink、linked worktree 隔離、非 Git 子目錄、解析不改變程序 cwd
 - [ ] 3.3 (M3-02) 實作 argv 正規化與 fingerprint，以表格測試驗證 dev／加 port 相同、build／test 不同、未知命令位置數字不移除、Windows 路徑正規化
 - [ ] 3.4 (M3-03) 實作 SQLite registry（WAL、migration 版本表、六類資料、存活 ServiceKey 唯一索引），測試 ServiceKey 查詢、交易 rollback、schema 升級與重開機後舊記錄不被誤認
-- [ ] 3.5 (M3-04) 實作跨平台 `fixture` binary（port、漂移、readiness 失敗、慢啟動、定時退出、多層後代、root 先退、忽略優雅停止、特殊 argv），驗證每種模式皆有整合測試且測試結束自行回收
+- [x] 3.5 (M3-04) 實作跨平台 `fixture` binary（port、漂移、readiness 失敗、慢啟動、定時退出、多層後代、root 先退、忽略優雅停止、特殊 argv），驗證每種模式皆有整合測試且測試結束自行回收
 - [ ] 3.6 (M3-03b) 實作 daemon IPC：單一實例端點（named pipe／UDS、同使用者權限）與版本化 JSON 協定，整合測試驗證端點不依 cwd 改變、端點被占用時有界失敗、版本不相容回錯、無 TCP listener
 - [ ] 3.6a (M3-03b) 實作按需啟動與 `daemon start|stop|status`，整合測試驗證兩專案 10 個並行 client 只有一個 daemon、啟動等待有上限、無 herdr 可運作、client 離開 daemon 持續運行
 - [ ] 3.6b 實作 stub ProcessBackend（一般子程序啟動、無保留保證、標示 PERSISTENCE_UNVERIFIED），供 3.10–3.15 測試使用，第 5 組完成後由真實 backend 取代並驗證 3.15 重跑通過

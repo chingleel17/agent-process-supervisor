@@ -6,3 +6,6 @@ edition = "2024"
 [[bin]]
 name = "agent-proc-fixture"
 path = "src/main.rs"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
