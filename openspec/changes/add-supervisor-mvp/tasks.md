@@ -28,12 +28,12 @@
 
 - [x] 3.1 (M3-01) 在 `core` 定義 ProjectId、ExecutionDomain、ServiceKey、ScopeId、Ownership、三類狀態、ScopeSummary、錯誤碼列舉與 `ProcessBackend`／`BoundaryReference` trait；單元測試驗證 ServiceKey 不含 port、OBSERVED 的 stoppable 為 false、JSON 為 snake_case
 - [ ] 3.2 (M3-01) 實作 ProjectResolver（`--project` → Git worktree root〔含 `.git` 檔〕→ cwd，canonical 化），單元測試涵蓋大小寫／分隔符、symlink、linked worktree 隔離、非 Git 子目錄、解析不改變程序 cwd
-- [ ] 3.3 (M3-02) 實作 argv 正規化與 fingerprint，以表格測試驗證 dev／加 port 相同、build／test 不同、未知命令位置數字不移除、Windows 路徑正規化
-- [ ] 3.4 (M3-03) 實作 SQLite registry（WAL、migration 版本表、六類資料、存活 ServiceKey 唯一索引），測試 ServiceKey 查詢、交易 rollback、schema 升級與重開機後舊記錄不被誤認
+- [x] 3.3 (M3-02) 實作 argv 正規化與 fingerprint，以表格測試驗證 dev／加 port 相同、build／test 不同、未知命令位置數字不移除、Windows 路徑正規化
+- [x] 3.4 (M3-03) 實作 SQLite registry（WAL、migration 版本表、六類資料、存活 ServiceKey 唯一索引），測試 ServiceKey 查詢、交易 rollback、schema 升級與重開機後舊記錄不被誤認
 - [x] 3.5 (M3-04) 實作跨平台 `fixture` binary（port、漂移、readiness 失敗、慢啟動、定時退出、多層後代、root 先退、忽略優雅停止、特殊 argv），驗證每種模式皆有整合測試且測試結束自行回收
 - [ ] 3.6 (M3-03b) 實作 daemon IPC：單一實例端點（named pipe／UDS、同使用者權限）與版本化 JSON 協定，整合測試驗證端點不依 cwd 改變、端點被占用時有界失敗、版本不相容回錯、無 TCP listener
 - [ ] 3.6a (M3-03b) 實作按需啟動與 `daemon start|stop|status`，整合測試驗證兩專案 10 個並行 client 只有一個 daemon、啟動等待有上限、無 herdr 可運作、client 離開 daemon 持續運行
-- [ ] 3.6b 實作 stub ProcessBackend（一般子程序啟動、無保留保證、標示 PERSISTENCE_UNVERIFIED），供 3.10–3.15 測試使用，第 5 組完成後由真實 backend 取代並驗證 3.15 重跑通過
+- [x] 3.6b 實作 stub ProcessBackend（一般子程序啟動、無保留保證、標示 PERSISTENCE_UNVERIFIED），供 3.10–3.15 測試使用，第 5 組完成後由真實 backend 取代並驗證 3.15 重跑通過
 - [ ] 3.7 (M3-05) 實作 PortProbe（IPv4／IPv6 有界連線、declared～+10、u16 上限）與 ProcessObserver（PID、start time、argv、cwd、缺失證據），測試 5173→5174、無 listener、不健康服務、權限缺值
 - [ ] 3.8 (M3-06) 實作 discovery 與候選分類（registry → fingerprint → 外部候選，OBSERVED／SUSPECTED、matched_by），測試手動服務為 OBSERVED、相鄰 port 不重用、不同 project／worktree／domain 不合併
 - [ ] 3.9 (M3-07) 實作存活與 readiness 驗證（身分先於 readiness，無 port 為 readiness_unknown），測試 port 被接手不重用、PID 重用不判活、身分有效但不健康為 REUSED_UNHEALTHY
@@ -42,7 +42,7 @@
 - [ ] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
 - [ ] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
 - [ ] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
-- [ ] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
+- [x] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
 - [ ] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞
 
 ## 4. M5 Skill 與 init（依 3.12、3.12a）
