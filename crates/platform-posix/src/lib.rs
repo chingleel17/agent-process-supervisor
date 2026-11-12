@@ -1,2 +1,4 @@
 #![cfg(unix)]
-//! POSIX 平台實作的預留位置。
+//! POSIX 平台實作。
+
+pub mod observer;

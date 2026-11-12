@@ -1,0 +1,158 @@
+//! core 型別序列化與 stoppable 推導的單元測試。
+use super::*;
+use serde_json::{json, to_value};
+
+fn summary(ownership: Ownership) -> ScopeSummary {
+    ScopeSummary {
+        scope_id: ScopeId("scope-1".into()),
+        service_key: ServiceKey {
+            project: ProjectId("C:/work/app".into()),
+            domain: ExecutionDomain("native".into()),
+            service_name: "web".into(),
+        },
+        process_status: ProcessStatus::Running,
+        owner_status: OwnerStatus::Ended,
+        surface_status: SurfaceStatus::Active,
+        readiness: Readiness::Ready,
+        host_surface: "managed".into(),
+        ownership,
+        boundary_quality: BoundaryQuality::Verified,
+        boundary_reference: Some(BoundaryReference::WindowsJob {
+            name: "job-1".into(),
+        }),
+        boundary_verified: true,
+        declared_port: Some(5173),
+        actual_port: Some(5174),
+        port_drifted: true,
+        started_by_session_id: None,
+        last_verified: Some("2026-11-12T00:00:00Z".into()),
+    }
+}
+
+#[test]
+fn service_key_does_not_include_port() {
+    let first = summary(Ownership::Managed);
+    let mut second = first.clone();
+    second.declared_port = Some(5180);
+    assert_eq!(first.service_key, second.service_key);
+    assert!(
+        !to_value(&first.service_key)
+            .unwrap()
+            .to_string()
+            .contains("port")
+    );
+}
+
+#[test]
+fn only_verified_owned_boundaries_are_stoppable() {
+    for ownership in [Ownership::Observed, Ownership::Suspected] {
+        let scope = summary(ownership);
+        assert!(!scope.stoppable());
+        assert_eq!(to_value(&scope).unwrap()["stoppable"], false);
+    }
+    let mut scope = summary(Ownership::Managed);
+    assert!(scope.stoppable());
+    scope.boundary_verified = false;
+    assert!(!scope.stoppable());
+    scope.boundary_verified = true;
+    scope.boundary_reference = None;
+    assert!(!scope.stoppable());
+    scope.boundary_reference = summary(Ownership::Managed).boundary_reference;
+    scope.ownership = Ownership::Descendant;
+    assert!(scope.stoppable());
+}
+
+#[test]
+fn process_and_owner_status_remain_independent() {
+    let scope = summary(Ownership::Managed);
+    assert_eq!(scope.process_status, ProcessStatus::Running);
+    assert_eq!(scope.owner_status, OwnerStatus::Ended);
+}
+
+#[test]
+fn ensure_json_has_snake_case_fields_and_uppercase_values() {
+    let response = EnsureResponse {
+        result: EnsureResult::ReusedExisting,
+        scope: summary(Ownership::Observed),
+        started_new_process: false,
+        readiness_pending: false,
+    };
+    let value = to_value(&response).unwrap();
+    assert_eq!(value["result"], "REUSED_EXISTING");
+    assert_eq!(value["process_status"], "RUNNING");
+    assert_eq!(value["owner_status"], "ENDED");
+    assert_eq!(value["readiness"], "READY");
+    assert_eq!(value["service_key"]["service_name"], "web");
+    assert_eq!(value["execution_domain"], "native");
+    assert_eq!(value["boundary_reference"]["kind"], "WINDOWS_JOB");
+    assert_eq!(value["stoppable"], false);
+    for field in [
+        "scope_id",
+        "host_surface",
+        "ownership",
+        "declared_port",
+        "actual_port",
+        "port_drifted",
+        "started_new_process",
+        "last_verified",
+    ] {
+        assert!(value.get(field).is_some(), "缺少欄位 {field}");
+    }
+    assert_eq!(
+        serde_json::from_value::<EnsureResponse>(value).unwrap(),
+        response
+    );
+}
+
+#[test]
+fn received_stoppable_is_recomputed_from_ownership_and_boundary() {
+    let mut value = to_value(summary(Ownership::Observed)).unwrap();
+    value["stoppable"] = json!(true);
+    let scope: ScopeSummary = serde_json::from_value(value).unwrap();
+    assert!(!scope.stoppable());
+    assert_eq!(to_value(scope).unwrap()["stoppable"], false);
+}
+
+#[test]
+fn ensure_results_match_spec() {
+    for (result, expected) in [
+        (EnsureResult::Started, "STARTED"),
+        (EnsureResult::ReusedExisting, "REUSED_EXISTING"),
+        (EnsureResult::ReusedUnhealthy, "REUSED_UNHEALTHY"),
+        (EnsureResult::PortConflict, "PORT_CONFLICT"),
+    ] {
+        assert_eq!(to_value(result).unwrap(), json!(expected));
+    }
+}
+
+#[test]
+fn error_codes_match_registry_spec() {
+    let cases = [
+        (ErrorCode::InvalidRequest, "INVALID_REQUEST"),
+        (ErrorCode::InitConflict, "INIT_CONFLICT"),
+        (ErrorCode::PolicyDenied, "POLICY_DENIED"),
+        (ErrorCode::PortConflict, "PORT_CONFLICT"),
+        (ErrorCode::ServiceConflict, "SERVICE_CONFLICT"),
+        (ErrorCode::IdentityUnverified, "IDENTITY_UNVERIFIED"),
+        (ErrorCode::BoundaryDegraded, "BOUNDARY_DEGRADED"),
+        (ErrorCode::PersistenceUnverified, "PERSISTENCE_UNVERIFIED"),
+        (ErrorCode::SurfaceUnavailable, "SURFACE_UNAVAILABLE"),
+        (ErrorCode::SurfaceUnreachable, "SURFACE_UNREACHABLE"),
+        (ErrorCode::StartFailed, "START_FAILED"),
+        (ErrorCode::StopTimeout, "STOP_TIMEOUT"),
+        (ErrorCode::CleanupIncomplete, "CLEANUP_INCOMPLETE"),
+        (ErrorCode::Unauthorized, "UNAUTHORIZED"),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(to_value(code).unwrap(), json!(expected));
+        assert_eq!(
+            serde_json::from_value::<ErrorCode>(json!(expected)).unwrap(),
+            code
+        );
+    }
+    let error = CoreError {
+        code: ErrorCode::PolicyDenied,
+        message: "無停止權".into(),
+    };
+    assert_eq!(to_value(error).unwrap()["code"], "POLICY_DENIED");
+}

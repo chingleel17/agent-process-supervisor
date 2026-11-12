@@ -1,2 +1,4 @@
 #![cfg(windows)]
-//! Windows 平台實作的預留位置。
+//! Windows 平台實作。
+
+pub mod observer;
