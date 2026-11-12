@@ -4,6 +4,7 @@
 //! `port_probe`（3.7）、`redact`（3.14）。
 
 pub mod error;
+pub mod evidence;
 pub mod fingerprint;
 pub mod port_probe;
 pub mod project;
