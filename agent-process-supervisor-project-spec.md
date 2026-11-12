@@ -126,6 +126,8 @@ MVP 不提供 `stop_on_session_end`、`--stop-on-session-end` 或自動 orphan s
 - daemon handle 關閉或 daemon 崩潰不應使受管程序連帶死亡。明確停止時使用 `TerminateJobObject`，不是透過關閉 handle 停止。
 - 子程序須脫離呼叫端 console／stdio；避免繼承 Agent 的 kill-on-close Job。必要時以可用的 breakaway 啟動，再納入自身 Job；先 suspended 建立 boundary，再恢復執行，避免後代先逃逸。
 - 保存受限 ACL 的 Job 名稱與程序 start time；daemon 重啟先開啟 Job 並驗證 membership，不能僅憑記錄存在宣稱重新取得完整控制。
+- M0-S7 實測：Job 名稱在最後一個 handle 關閉後即無法依名稱開啟，即使成員仍存活。因此每個 managed scope 另啟動一個不顯示視窗的輔助程序，作為 Job 成員並持有 Job handle；明確停止時隨 Job 一併結束。這是 §3「不為每個 scope 增加程序」原則的明確例外，僅限 Windows、僅用於維持停止權。輔助程序被外部終止時降級為 `stoppable: false`。
+- 不彈視窗以 `CREATE_NO_WINDOW` 達成；`DETACHED_PROCESS` 的後代實測會出現可見 console 視窗，不採用。
 - 無法脫離外層 Job、重新取得 boundary 或確認保留能力時回報 `BOUNDARY_DEGRADED`／`PERSISTENCE_UNVERIFIED`；可驗證基本保留能力前不宣告 Windows MVP 完成。
 - Job 的生命週期、重新開啟權限、root 已退出但後代存活等情境必須實測；若無法重新取得控制，僅保留觀測並回報 `stoppable: false`。
 
@@ -364,6 +366,8 @@ fixture 需涵蓋慢啟動、port 漂移、不健康、外部退出、多層後�
 2026-11-12：v1.5 明確以跨專案共用工具為核心；全域 Skill 安裝優先、專案安裝選配，新增雙範圍路徑與互斥旗標、獨立 manifest、跨來源同名提示、動態服務登記、專案／cwd 解析與 `--all` 查詢驗收。僅修訂規格，不代表已執行全域安裝。
 
 2026-11-12：v1.5 補充平台驗收範圍：MVP 以 Windows 為驗收基準；macOS／Linux 提供基本功能並通過基本功能驗收，herdr 在這兩個平台不列入 MVP 驗收；補充 Linux cgroup 委派、systemd-logind、macOS process group 與 Unix socket 路徑長度等限制。完整跨平台驗收列入下一版。
+
+2026-11-12：M0-S7 spike 結論納入 §5：Windows 具名 Job 需由每個 scope 的輔助程序持有 handle 才能在 daemon 重啟後重連（使用者選定方案 A），並以 `CREATE_NO_WINDOW` 取代 `DETACHED_PROCESS`。證據見 `docs/spikes/m0-s7.md`、`docs/spikes/m0-s7-handle-holder.md`。
 
 平台 skills 路徑依官方文件查核；實作時鎖定並驗證目標版本：
 

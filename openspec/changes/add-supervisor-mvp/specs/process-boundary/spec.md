@@ -28,6 +28,25 @@ managed 服務及其後代 SHALL 在 Agent、CLI、TUI、console 結束，以及
 - **WHEN** daemon 關閉其持有的 Job handle
 - **THEN** Job 內程序不受影響
 
+### Requirement: Windows Job handle 持有程序
+在 Windows 上每個 managed scope SHALL 有一個不顯示視窗的輔助程序，作為該 Job 的成員並持有 Job handle，使 daemon 結束後仍可依名稱重新開啟 Job。明確停止 scope 時該輔助程序 MUST 隨 Job 一併結束；系統 MUST NOT 讓它在 scope 停止後殘留。
+
+#### Scenario: daemon 被強制終止後重連
+- **WHEN** daemon 被強制終止後重新啟動，輔助程序仍存活
+- **THEN** daemon 可依名稱開啟 Job、列出成員並恢復該 scope 的停止權
+
+#### Scenario: root 先退出後重連
+- **WHEN** 服務 root 已退出、後代與輔助程序仍存活，daemon 重新啟動
+- **THEN** scope 仍可停止，停止時後代與輔助程序一併結束
+
+#### Scenario: 輔助程序被外部終止
+- **WHEN** 輔助程序被外部終止，之後 daemon 重新啟動
+- **THEN** 服務持續運行，scope 標示 `stoppable: false` 並說明原因，系統不以記錄的 PID 終止程序
+
+#### Scenario: 明確停止不留殘留
+- **WHEN** 使用者明確停止 scope
+- **THEN** 輔助程序與服務程序樹全部結束
+
 ### Requirement: POSIX process group boundary
 在 macOS／Linux 上每個 managed scope SHALL 建立獨立 session／process group，避免呼叫端或 daemon 離開時以 SIGHUP 連帶終止；明確停止時 MUST 只對已驗證的 group 送出訊號。
 
@@ -79,7 +98,7 @@ Windows SHALL 為 MVP 完整保留、重連與停止保證的驗收基準。macO
 daemon 重啟後 SHALL 重新開啟 boundary（Job 或 group）並驗證 membership、PID 與 start time，驗證通過才恢復停止權；無法驗證時 MUST 只保留觀測並標示 `stoppable: false`。
 
 #### Scenario: 重啟後成功重連
-- **WHEN** daemon 重啟且具名 Job 仍存在、membership 相符
+- **WHEN** daemon 重啟且具名 Job 可依名稱開啟、membership 相符
 - **THEN** scope 恢復為可停止
 
 #### Scenario: root 已退出但後代存活

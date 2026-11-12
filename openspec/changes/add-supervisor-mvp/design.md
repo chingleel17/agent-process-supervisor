@@ -51,9 +51,14 @@ daemon 內以 `ServiceKey → async Mutex` 的 map 實作 per-key 鎖，外加�
 
 ### D7. Windows boundary
 做法：root 以 suspended 建立 → 納入具名 Job → resume；可用時 breakaway 脫離呼叫端 Job；脫離呼叫端 console／stdio；不設 `KILL_ON_JOB_CLOSE`；停止使用 `TerminateJobObject`。Job 名稱含使用者識別與 scope_id 並設定受限 DACL。breakaway 失敗時仍啟動但標示 PERSISTENCE_UNVERIFIED。
-- 具體 CreateProcess 旗標組合（如 `CREATE_SUSPENDED`、`CREATE_BREAKAWAY_FROM_JOB`、`CREATE_NEW_PROCESS_GROUP`、`DETACHED_PROCESS` 或 `CREATE_NO_WINDOW`）為 M0-S7 待驗證候選，尚未查證；須特別確認服務再產生的 console 子程序不會彈出視窗。
-- daemon 本身由 Agent shell 按需啟動時，也要以相同方式脫離 Agent 的 Job／console，否則 Agent 結束可能連帶終止 daemon。
-- 可行性完全依 M0-S7 結果；若具名 Job 無法在 daemon 重啟後重新開啟，降級方案為「重連後僅觀測、`stoppable: false`」，並更新 `process-boundary` spec。
+- 旗標（M0-S7 實測）：root 與輔助程序使用 `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`。不使用 `DETACHED_PROCESS`：實測其後代會彈出可見 console 視窗。`CREATE_NO_WINDOW` 只在 console fixture 驗證過，GUI 程式與自行要求新 console 的子程序不在保證範圍。
+- Job handle 持有（M0-S7 後續實測，使用者選定方案 A）：Job 的名稱在最後一個 handle 關閉後即無法依名稱開啟，即使成員仍存活。因此每個 scope 啟動一個輔助程序（同一執行檔的隱藏子命令），以可繼承 handle 取得 Job handle、加入該 Job 後等待；daemon 隨即清除自己 handle 的 inherit 旗標，避免服務 root 繼承。`TerminateJobObject` 會連同輔助程序一併結束。實測成本約 6.7 MB working set。
+  - 替代方案 B（`DuplicateHandle` 進服務 root）不採用：root 先退出後即失去停止權，而 shell wrapper 啟動後自行結束很常見。
+  - 替代方案 C（每使用者一個集中保管程序）未實測，不採用：有單點故障與 IPC 授權問題。
+  - 「重啟後以記錄的 PID 納入新 Job」不採用：等同以 PID 取代 boundary。
+  - 輔助程序被外部終止且 daemon 不在時，重啟後無法開啟 Job，降級為 `stoppable: false`。
+- daemon 本身由 Agent shell 按需啟動時，也要以 breakaway 脫離 Agent 的 Job／console。外層 Job 禁止 breakaway 時不帶 breakaway 降級啟動並回報 PERSISTENCE_UNVERIFIED；輔助程序無法對抗外層 Job 的終止。實測 Claude Code shell 的外層 Job 允許 breakaway，OpenCode shell 與空白 herdr pane 不在 Job 內。
+- 開發注意：`cargo run`／`cargo test` 會把子程序放進設有 kill-on-close 的 Job，保留相關的整合測試須以 breakaway 或直接執行 binary 的方式啟動 daemon。
 - 參考：可評估 `process-wrap` 作為底層，但不因列出即決定引入。
 
 ### D8. POSIX boundary
