@@ -27,7 +27,7 @@
 ## 3. M3 核心、daemon 與 CLI
 
 - [x] 3.1 (M3-01) 在 `core` 定義 ProjectId、ExecutionDomain、ServiceKey、ScopeId、Ownership、三類狀態、ScopeSummary、錯誤碼列舉與 `ProcessBackend`／`BoundaryReference` trait；單元測試驗證 ServiceKey 不含 port、OBSERVED 的 stoppable 為 false、JSON 為 snake_case
-- [ ] 3.2 (M3-01) 實作 ProjectResolver（`--project` → Git worktree root〔含 `.git` 檔〕→ cwd，canonical 化），單元測試涵蓋大小寫／分隔符、symlink、linked worktree 隔離、非 Git 子目錄、解析不改變程序 cwd
+- [x] 3.2 (M3-01) 實作 ProjectResolver（`--project` → Git worktree root〔含 `.git` 檔〕→ cwd，canonical 化），單元測試涵蓋大小寫／分隔符、symlink、linked worktree 隔離、非 Git 子目錄、解析不改變程序 cwd
 - [x] 3.3 (M3-02) 實作 argv 正規化與 fingerprint，以表格測試驗證 dev／加 port 相同、build／test 不同、未知命令位置數字不移除、Windows 路徑正規化
 - [x] 3.4 (M3-03) 實作 SQLite registry（WAL、migration 版本表、六類資料、存活 ServiceKey 唯一索引），測試 ServiceKey 查詢、交易 rollback、schema 升級與重開機後舊記錄不被誤認
 - [x] 3.5 (M3-04) 實作跨平台 `fixture` binary（port、漂移、readiness 失敗、慢啟動、定時退出、多層後代、root 先退、忽略優雅停止、特殊 argv），驗證每種模式皆有整合測試且測試結束自行回收
