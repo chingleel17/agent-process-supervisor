@@ -98,14 +98,20 @@ struct Case {
     owned: Vec<OwnedProcess>,
 }
 
+/// 平行測試可能取得相同的時間戳，以序號確保暫存目錄名稱唯一。
+static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Case {
     fn new(args: &[&str], grace: Duration) -> Self {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("agent-proc-job-{}-{unique}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "agent-proc-job-{}-{unique}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::create_dir(&dir).unwrap();
         let request = SpawnRequest {
             service_key: ServiceKey {

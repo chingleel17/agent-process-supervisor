@@ -4,6 +4,8 @@ use std::fs;
 use std::io;
 #[cfg(unix)]
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 
 use crate::ipc::{self, Endpoint, Operation, ResultKind};
 
