@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -202,14 +202,20 @@ fn launch_forwards_project_cwd_options_and_argv() {
     let Request::Ensure(request) = area.last() else {
         panic!("預期 ensure");
     };
+    // 預期值交由與 CLI 相同的解析器計算，才能涵蓋 Windows 短檔名、macOS 的 /private
+    // 符號連結與 Linux 區分大小寫等平台差異。
+    let expected = agent_proc_core::project::ProjectResolver::new(
+        agent_proc_core::project::OsProjectFileSystem,
+    )
+    .resolve(Some(&project), Some(&cwd))
+    .unwrap();
+    assert_eq!(request.project, expected.project_id);
     assert_eq!(
-        request.project.0,
-        project.to_string_lossy().to_lowercase().replace('\\', "/")
+        Path::new(&request.cwd),
+        expected.cwd.as_path(),
+        "解析 project 不得改變服務 cwd"
     );
-    assert_eq!(
-        request.cwd.to_lowercase().replace('\\', "/"),
-        cwd.to_string_lossy().to_lowercase().replace('\\', "/")
-    );
+    assert_ne!(request.cwd, request.project_root);
     assert_eq!(request.argv, ["echo", "a b", "\"引號\""]);
     assert!(!request.create_workspace);
     assert_eq!(request.session_id.as_deref(), Some("一次"));
