@@ -91,15 +91,20 @@ pub enum DiscoveryResult {
     },
 }
 
-pub struct Discovery<'a, R, O, C, P> {
+pub struct Discovery<'a, R: ?Sized, O: ?Sized, C: ?Sized, P: ?Sized> {
     registry: &'a R,
     observer: &'a O,
     enumerator: &'a C,
     paths: &'a P,
 }
 
-impl<'a, R: Registry, O: ProcessObserver, C: CandidateEnumerator, P: ProjectPaths>
-    Discovery<'a, R, O, C, P>
+impl<
+    'a,
+    R: Registry + ?Sized,
+    O: ProcessObserver + ?Sized,
+    C: CandidateEnumerator + ?Sized,
+    P: ProjectPaths + ?Sized,
+> Discovery<'a, R, O, C, P>
 {
     pub fn new(registry: &'a R, observer: &'a O, enumerator: &'a C, paths: &'a P) -> Self {
         Self {
@@ -210,7 +215,7 @@ impl<'a, R: Registry, O: ProcessObserver, C: CandidateEnumerator, P: ProjectPath
 }
 
 /// 已落在其他 Git worktree／巢狀專案時，不以外層專案的 cwd 證據重用。
-fn belongs_to_project(paths: &impl ProjectPaths, cwd: &Path, project: &Path) -> bool {
+fn belongs_to_project(paths: &(impl ProjectPaths + ?Sized), cwd: &Path, project: &Path) -> bool {
     if !cwd.starts_with(project) {
         return false;
     }
