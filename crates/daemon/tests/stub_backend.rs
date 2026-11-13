@@ -25,7 +25,7 @@ impl FixtureTest {
         let directory =
             std::env::temp_dir().join(format!("agent-proc-stub-{}-{stamp}", std::process::id()));
         fs::create_dir(&directory).unwrap();
-        let backend = StubBackend::new(directory.join("service.log"));
+        let backend = StubBackend::new();
         Self {
             backend,
             directory,
@@ -46,6 +46,11 @@ impl FixtureTest {
                 },
                 argv,
                 cwd: self.directory.to_string_lossy().into_owned(),
+                log_path: self
+                    .directory
+                    .join("service.log")
+                    .to_string_lossy()
+                    .into_owned(),
             })
             .unwrap();
         self.processes.push(spawned.clone());
@@ -99,10 +104,7 @@ fn spawn_logs_inspect_identity_and_terminate() {
     );
     let process = test.spawn(&["--continuous-output", "--", "a b", "繁體中文"]);
     assert_eq!(process.boundary_quality, BoundaryQuality::Unverified);
-    assert!(matches!(
-        process.boundary,
-        BoundaryReference::ProcessGroup { pgid: 0, .. }
-    ));
+    assert!(matches!(process.boundary, BoundaryReference::Stub { .. }));
     test.until(|| {
         fs::read_to_string(test.directory.join("service.log")).is_ok_and(|log| {
             log.contains("\"argv\":[\"a b\",\"繁體中文\"]") && log.contains("tick ")
@@ -132,8 +134,7 @@ fn spawn_logs_inspect_identity_and_terminate() {
             .code,
         ErrorCode::IdentityUnverified
     );
-    let wrong_boundary = BoundaryReference::ProcessGroup {
-        pgid: 0,
+    let wrong_boundary = BoundaryReference::Stub {
         root_start_time: process.identity.start_time.saturating_add(1),
     };
     assert_eq!(
@@ -143,7 +144,7 @@ fn spawn_logs_inspect_identity_and_terminate() {
             .code,
         ErrorCode::IdentityUnverified
     );
-    let foreign = StubBackend::new(test.directory.join("foreign.log"));
+    let foreign = StubBackend::new();
     assert_eq!(
         foreign
             .terminate(&process.boundary, &process.identity)

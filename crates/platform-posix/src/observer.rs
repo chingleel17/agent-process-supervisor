@@ -28,6 +28,10 @@ impl ProcessObserver for PosixObserver {
             Evidence::Missing(_) => None,
         })
     }
+
+    fn observe(&self, _domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+        PosixObserver::observe(self, pid)
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -61,7 +61,23 @@ discovery 與重用判定 SHALL 記錄 `matched_by` 與所用證據，並可由 
 - **THEN** 探測範圍止於 65535，不溢位
 
 ### Requirement: Readiness 判定
-readiness SHALL 在身分驗證通過後以實際 port 連線判定；無 port 的服務 MUST 標示 `readiness_unknown`，不得解析終端機文字判定存活。
+readiness SHALL 在身分驗證通過後，先以實際 port 的 TCP 連線、再以有界的 HTTP 請求判定：收到 HTTP 回應且狀態碼為 5xx 時 MUST 判為不健康，其他狀態碼判為就緒；連線成功但對方不回應 HTTP 時以 TCP 連線結果為準，並標示判定依據。無 port 的服務 MUST 標示 `readiness_unknown`，不得解析終端機文字判定存活。
+
+#### Scenario: 服務回應 503
+- **WHEN** 既有服務身分有效、port 可連線，但 HTTP 回應 503
+- **THEN** readiness 為不健康，ensure 回傳 REUSED_UNHEALTHY
+
+#### Scenario: 服務回應 404
+- **WHEN** 服務對探測請求回應 404
+- **THEN** readiness 為就緒
+
+#### Scenario: 非 HTTP 服務
+- **WHEN** port 可連線，但對方在時限內沒有回應有效的 HTTP 訊息
+- **THEN** readiness 為就緒，判定依據標示為 TCP
+
+#### Scenario: port 無法連線
+- **WHEN** 身分有效的服務其 port 在時限內無法連線
+- **THEN** readiness 為不健康或 pending，不視為服務已停止
 
 #### Scenario: 無 port 的 watcher
 - **WHEN** ensure 一個未宣告 port 的 watcher

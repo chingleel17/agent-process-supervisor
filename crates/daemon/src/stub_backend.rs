@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
@@ -22,9 +21,8 @@ struct TrackedProcess {
     boundary: BoundaryReference,
 }
 
-/// 每個實例由呼叫端注入單次啟動的日誌路徑；drop 不會停止已啟動的程序。
+/// 日誌路徑由每次 `SpawnRequest` 提供；drop 不會停止已啟動的程序。
 pub struct StubBackend {
-    log_path: PathBuf,
     children: Mutex<HashMap<u32, TrackedProcess>>,
 }
 
@@ -32,9 +30,8 @@ impl StubBackend {
     /// 每次成功啟動都必須連同 `Unverified` 品質向呼叫端顯示此警示。
     pub const PERSISTENCE_WARNING: ErrorCode = ErrorCode::PersistenceUnverified;
 
-    pub fn new(log_path: impl Into<PathBuf>) -> Self {
+    pub fn new() -> Self {
         Self {
-            log_path: log_path.into(),
             children: Mutex::new(HashMap::new()),
         }
     }
@@ -53,7 +50,7 @@ impl ProcessBackend for StubBackend {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let stdout = options.open(&self.log_path).map_err(start_error)?;
+        let stdout = options.open(&request.log_path).map_err(start_error)?;
         let stderr = stdout.try_clone().map_err(start_error)?;
         let mut child = Command::new(program)
             .args(args)
@@ -86,9 +83,7 @@ impl ProcessBackend for StubBackend {
             pid,
             start_time,
         };
-        // pgid=0 僅為目前 core 型別下的暫代識別，絕不可當成真實程序群組。
-        let boundary = BoundaryReference::ProcessGroup {
-            pgid: 0,
+        let boundary = BoundaryReference::Stub {
             root_start_time: start_time,
         };
         let mut children = match self.children.lock() {
@@ -320,6 +315,12 @@ fn process_start_time(_pid: u32) -> io::Result<Option<u64>> {
         io::ErrorKind::Unsupported,
         "目前平台無法驗證程序建立時間",
     ))
+}
+
+impl Default for StubBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]

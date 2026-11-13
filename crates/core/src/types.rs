@@ -86,9 +86,20 @@ pub enum BoundaryQuality {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BoundaryReference {
-    WindowsJob { name: String },
-    ProcessGroup { pgid: i64, root_start_time: u64 },
-    LinuxCgroup { path: String },
+    WindowsJob {
+        name: String,
+    },
+    ProcessGroup {
+        pgid: i64,
+        root_start_time: u64,
+    },
+    LinuxCgroup {
+        path: String,
+    },
+    /// 暫代 backend 的識別，不對應任何作業系統邊界，不可用於取得停止權。
+    Stub {
+        root_start_time: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,4 +179,12 @@ pub struct EnsureResponse {
     pub scope: ScopeSummary,
     pub started_new_process: bool,
     pub readiness_pending: bool,
+}
+
+/// 完整 scope 資料；`ScopeSummary` 之外的欄位供程序身分驗證使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRecord {
+    pub summary: ScopeSummary,
+    pub argv_fingerprint: String,
+    pub pid_start_time: Option<u64>,
 }

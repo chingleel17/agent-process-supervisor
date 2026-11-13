@@ -38,6 +38,10 @@ daemon SHALL 以預設 15 秒週期執行輕量 PID + start time 驗證，週期
 ### Requirement: daemon 重啟 reconcile
 daemon 啟動時 SHALL 以 domain、PID、start time、argv 與 boundary 核對 registry 與作業系統；可證明時才恢復停止權，身分不一致只更新記錄。reconcile MUST NOT 終止任何程序，也不得啟動第二份服務。
 
+#### Scenario: 複驗完成前不授予停止權
+- **WHEN** daemon 在同一次開機內重新啟動，registry 中有先前記錄為存活的 scope，尚未完成複驗
+- **THEN** 該 scope 的 process_status 為 UNKNOWN 且 `stoppable` 為 false，直到身分與 boundary 複驗通過
+
 #### Scenario: 重啟後找回服務
 - **WHEN** daemon 停止期間服務持續運行，daemon 重新啟動
 - **THEN** reconcile 將該 scope 標示 RUNNING 並恢復可停止狀態，不啟動新程序

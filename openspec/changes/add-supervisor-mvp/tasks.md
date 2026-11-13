@@ -22,7 +22,7 @@
 - [x] 2.6 (M0-S5) events.subscribe 斷線與補送 payload，結論是否需定期 snapshot reconcile，記錄於 `docs/spikes/m0-s5.md`
 - [x] 2.7 (M0-S6) herdr 最低版本、Windows named pipe 端點與 500ms 降級策略，記錄於 `docs/spikes/m0-s6.md`
 - [ ] 2.8 POSIX 基本功能 spike（非 Windows gate，可並行）：Linux cgroup v2 委派可寫性、systemd-logind `KillUserProcesses`／linger 偵測、macOS 程序 cwd／argv／start time 與 listener PID 取得權限、daemon setsid 脫離終端機、關閉終端機視窗後服務存活、Unix socket 路徑長度；記錄於 `docs/spikes/m0-posix.md`
-- [ ] 2.9 依 M0 結論更新 `process-boundary`、`host-surface` delta spec 與 design.md 受影響段落，並重估各里程碑工期，驗證 `openspec validate add-supervisor-mvp --strict` 通過
+- [x] 2.9 依 M0 結論更新 `process-boundary`、`host-surface` delta spec 與 design.md 受影響段落，並重估各里程碑工期，驗證 `openspec validate add-supervisor-mvp --strict` 通過
 
 ## 3. M3 核心、daemon 與 CLI
 

@@ -63,6 +63,10 @@ herdr 偵測 SHALL 有時間上限（建議 500ms）；未安裝、未啟動、�
 ### Requirement: 命令 quoting 安全
 herdr pane 命令 MUST 依目標 shell（PowerShell／cmd／POSIX）驗證過的規則轉換；無法安全表示的 argv MUST 改走 managed，不得猜測跳脫。
 
+#### Scenario: cmd 會展開的字元
+- **WHEN** 目標 shell 為 cmd，argv 含有會被展開的 `%` 變數樣式
+- **THEN** 服務改以 managed 啟動並說明原因
+
 #### Scenario: 未驗證的 shell
 - **WHEN** 目標 pane 的 shell 不在已驗證規則清單內（例如 MVP 中的 macOS／Linux shell）
 - **THEN** 服務改以 managed 啟動並說明原因
@@ -80,6 +84,14 @@ herdr surface 的 scope SHALL 標示 `boundary_quality: degraded`；日誌由 pa
 
 ### Requirement: herdr 失聯與重啟
 client detach 或 socket 斷線時 SHALL 只將 surface 標為 UNREACHABLE，不停止服務；herdr server 重啟後 MUST 依實際程序身分判定，還原的空 shell 不代表服務存活，原程序已死時記錄為外部終止並 MUST NOT 自動重啟。
+
+#### Scenario: 斷線期間的變更
+- **WHEN** 與 herdr 的連線中斷期間 pane 或 workspace 發生變更，之後重新連線
+- **THEN** 系統以完整快照與程序身分重新核對，不依賴斷線期間遺失的事件
+
+#### Scenario: 重啟後 pane ID 相同
+- **WHEN** herdr server 重啟後 workspace 與 pane ID 不變，但 pane 內是新的 shell
+- **THEN** 系統不因 ID 相同而視為原服務存活
 
 #### Scenario: socket 斷線
 - **WHEN** 與 herdr 的連線中斷

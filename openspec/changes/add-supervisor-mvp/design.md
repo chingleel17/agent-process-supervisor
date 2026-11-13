@@ -78,6 +78,18 @@ SQLite（WAL），以 `rusqlite` 或 `sqlx` 擇一，內建 migration 版本表�
 ### D11. Surface 抽象與 placement
 `HostSurfaceProvider`：availability、spawn、read_output、liveness、terminate。managed provider 委派 `ProcessBackend`。`PlacementEngine` 依 `host-surface` spec 的順序選擇；herdr 先以「不可用」stub 實作，M0 完成後接真實 adapter。herdr 事件訂閱延後，首版以有界 snapshot／程序輪詢重連。
 
+herdr spike 結論（`docs/spikes/m0-s1.md`～`m0-s6.md`，實測版本 0.9.4-preview、protocol 22）：
+- workspace／pane ID 跨 server 冷重啟不變，但原程序消失、terminal ID 與 shell PID 改變；ID 只作候選定位，身分一律以 `(domain, pid, start_time)` 驗證。
+- pane 存在或 `pane.process-info` 只列出 shell 都不能判定服務存活；herdr 沒有可靠的 exit code 欄位，退出碼維持 unknown。
+- `events.subscribe` 斷線後不補送事件，事件只用來讓快取失效；重連後以 snapshot 加程序驗證 reconcile，並定期校正。
+- quoting 採白名單：只對實測過的 PowerShell／cmd 組合使用 pane，cmd 的 `%` 等會展開的樣式一律退回 managed。
+- Windows 端點為 named pipe；500ms 為整體操作期限。
+
+### D17. Readiness 判定
+身分驗證通過後，先做有界 TCP 連線，再對同一 port 送出 `GET /` 的 HTTP/1.1 請求（有界逾時）：5xx 判為不健康，其他狀態碼判為就緒；無有效 HTTP 回應（含 TLS 或非 HTTP 協定）時以 TCP 結果為準，並記錄判定依據（http／tcp）。使用者已確認要看回應碼。
+- 假設：探測路徑固定為 `/`，MVP 不提供自訂健康檢查路徑或 HTTPS 探測；有需求時再加。
+- 替代方案：只看 TCP。不採用，因為服務可連線但持續回 5xx 時會被誤判為健康。
+
 ### D12. init
 Skill 模板以 `include_str!` 內嵌，渲染只注入模板版本；平台 adapter 回傳全域／專案的目標路徑。寫入採同目錄 temp 檔 + rename，manifest 最後寫入。路徑逃逸檢查：canonicalize 目標根與目標檔父目錄，確認前綴關係，並拒絕 reparse point／symlink 指向根外。
 

@@ -70,13 +70,7 @@ const SCHEMA_V1: &str = "
 
 const SCHEMA_V2: &str = "ALTER TABLE scope ADD COLUMN boot_id TEXT;";
 
-/// 完整 scope 資料；`ScopeSummary` 之外的欄位供程序身分驗證使用。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopeRecord {
-    pub summary: ScopeSummary,
-    pub argv_fingerprint: String,
-    pub pid_start_time: Option<u64>,
-}
+pub use agent_proc_core::ScopeRecord;
 
 pub struct SqliteRegistry {
     connection: Mutex<Connection>,
@@ -229,6 +223,10 @@ impl Registry for SqliteRegistry {
             [&key.project.0, &key.domain.0, &key.service_name],
         )
         .map(|record| record.map(|record| record.summary))
+    }
+
+    fn create(&self, record: &ScopeRecord) -> Result<(), CoreError> {
+        self.save_record(record)
     }
 
     fn save(&self, scope: &ScopeSummary) -> Result<(), CoreError> {

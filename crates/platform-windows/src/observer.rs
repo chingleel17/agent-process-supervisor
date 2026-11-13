@@ -135,6 +135,10 @@ impl ProcessObserver for WindowsObserver {
             Evidence::Missing(_) => None,
         })
     }
+
+    fn observe(&self, _domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+        WindowsObserver::observe(self, pid)
+    }
 }
 
 fn reason(error: io::Error) -> MissingReason {
