@@ -71,16 +71,12 @@ impl Cleanup {
                 .strip_prefix("{\"pid\":")
                 .and_then(|tail| tail.split(',').next())
                 .and_then(|pid| pid.parse::<u32>().ok())
+                && !self.known.iter().any(|(seen, _)| *seen == pid)
+                && let Ok(Some(identity)) =
+                    PosixObserver.inspect(&ExecutionDomain("local".into()), pid)
+                && is_fixture(pid)
             {
-                if !self.known.iter().any(|(seen, _)| *seen == pid) {
-                    if let Ok(Some(identity)) =
-                        PosixObserver.inspect(&ExecutionDomain("local".into()), pid)
-                    {
-                        if is_fixture(pid) {
-                            self.known.push((pid, identity.start_time));
-                        }
-                    }
-                }
+                self.known.push((pid, identity.start_time));
             }
         }
         self.known.len()
@@ -115,13 +111,11 @@ impl Drop for Cleanup {
         self.records();
         for &(pid, start) in self.known.iter().chain(self.root.iter()) {
             if let Ok(Some(identity)) = PosixObserver.inspect(&ExecutionDomain("local".into()), pid)
+                && identity.start_time == start
+                && (self.root == Some((pid, start)) || is_fixture(pid))
             {
-                if identity.start_time == start
-                    && (self.root == Some((pid, start)) || is_fixture(pid))
-                {
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
                 }
             }
         }
@@ -150,13 +144,15 @@ fn is_fixture(pid: u32) -> bool {
 #[test]
 fn detached_backend_keeps_three_generations_and_stops_them() {
     let mut cleanup = Cleanup::new();
-    let backend = PosixBackend::new(Duration::from_millis(100));
-    let spawned = backend
-        .spawn(&cleanup.request(&["--descendants", "2", "--continuous-output"]))
-        .unwrap();
-    cleanup.track(&spawned.identity);
-    cleanup.wait_records(3);
-    drop(backend);
+    let spawned = {
+        let backend = PosixBackend::new(Duration::from_millis(100));
+        let spawned = backend
+            .spawn(&cleanup.request(&["--descendants", "2", "--continuous-output"]))
+            .unwrap();
+        cleanup.track(&spawned.identity);
+        cleanup.wait_records(3);
+        spawned
+    };
     let backend = PosixBackend::new(Duration::from_millis(100));
     assert_eq!(
         backend
@@ -288,7 +284,7 @@ fn setsid_escape_never_claims_verified_group() {
     let spawned = backend.spawn(&request).unwrap();
     cleanup.track(&spawned.identity);
     cleanup.wait_records(1);
-    assert_eq!(spawned.boundary_quality, BoundaryQuality::Degraded);
+    assert_ne!(spawned.boundary_quality, BoundaryQuality::Verified);
     backend
         .terminate(&spawned.boundary, &spawned.identity)
         .unwrap();

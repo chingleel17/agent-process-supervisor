@@ -177,15 +177,14 @@ fn signal_members(path: &Path, signal: libc::c_int) -> Result<(), CoreError> {
             .map_err(|cause| error(ErrorCode::BoundaryDegraded, cause.to_string()))?
             .iter()
             .any(|current| current.pid == member.pid && current.start_time == member.start_time)
+            && unsafe { libc::kill(member.pid as libc::pid_t, signal) } != 0
         {
-            if unsafe { libc::kill(member.pid as libc::pid_t, signal) } != 0 {
-                let cause = io::Error::last_os_error();
-                if cause.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error(
-                        ErrorCode::CleanupIncomplete,
-                        format!("cgroup 成員訊號失敗：{cause}"),
-                    ));
-                }
+            let cause = io::Error::last_os_error();
+            if cause.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error(
+                    ErrorCode::CleanupIncomplete,
+                    format!("cgroup 成員訊號失敗：{cause}"),
+                ));
             }
         }
     }
@@ -232,17 +231,16 @@ pub(super) fn state(
             ));
         }
     } else {
-        if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", identity.pid)) {
-            if parse_stat(&stat)
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", identity.pid))
+            && parse_stat(&stat)
                 .map_err(|cause| error(ErrorCode::IdentityUnverified, cause.to_string()))?
                 .start_time
                 != identity.start_time
-            {
-                return Err(error(
-                    ErrorCode::IdentityUnverified,
-                    "cgroup root PID 已被其他程序重用",
-                ));
-            }
+        {
+            return Err(error(
+                ErrorCode::IdentityUnverified,
+                "cgroup root PID 已被其他程序重用",
+            ));
         }
         if live.iter().any(|member| {
             member.pgid == i64::from(identity.pid) && member.session != i64::from(identity.pid)
