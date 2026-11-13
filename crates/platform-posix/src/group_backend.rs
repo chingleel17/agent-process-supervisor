@@ -84,38 +84,6 @@ fn error(code: ErrorCode, message: impl Into<String>) -> CoreError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    #[test]
-    fn unverified_start_never_executes_child() {
-        let pid = Cell::new(0);
-        let mut command = Command::new("sh");
-        command.args(["-c", "exit 0"]);
-        let result = spawn_identified(
-            command,
-            #[cfg(target_os = "linux")]
-            None,
-            |child_pid| {
-                pid.set(child_pid);
-                None
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(CoreError {
-                code: ErrorCode::IdentityUnverified,
-                ..
-            })
-        ));
-        assert!(pid.get() > 1);
-        assert_eq!(unsafe { libc::kill(pid.get() as libc::pid_t, 0) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-    }
-}
-
 fn system_error(context: &str, cause: io::Error) -> CoreError {
     error(ErrorCode::BoundaryDegraded, format!("{context}：{cause}"))
 }
@@ -526,5 +494,37 @@ impl ProcessBackend for PosixBackend {
                 "不支援的 POSIX boundary",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn unverified_start_never_executes_child() {
+        let pid = Cell::new(0);
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        let result = spawn_identified(
+            command,
+            #[cfg(target_os = "linux")]
+            None,
+            |child_pid| {
+                pid.set(child_pid);
+                None
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(CoreError {
+                code: ErrorCode::IdentityUnverified,
+                ..
+            })
+        ));
+        assert!(pid.get() > 1);
+        assert_eq!(unsafe { libc::kill(pid.get() as libc::pid_t, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }
