@@ -14,6 +14,13 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      # 依 rust-toolchain.toml 安裝固定版本，並在記錄中印出實際使用的版本。
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          rustc --version
+          cargo clippy --version
       - name: Build
         run: cargo build --workspace
       - name: Check formatting

@@ -1,3 +1,4 @@
 [toolchain]
-channel = "stable"
+# 固定版本，讓本機與 CI 使用相同的 rustc 與 clippy；升級時請同時更新此檔並確認三平台 CI 通過。
+channel = "1.99.0"
 components = ["rustfmt", "clippy"]
