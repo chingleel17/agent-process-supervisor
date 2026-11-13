@@ -3,12 +3,14 @@
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::traits::{ProcessBackend, SpawnRequest};
 use agent_proc_core::types::{ExecutionDomain, ProcessStatus, ProjectId, ServiceKey};
 use agent_proc_platform_windows::job_backend::WindowsJobBackend;
+use agent_proc_platform_windows::system::boot_id;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -57,6 +59,20 @@ fn log_acl(path: &std::path::Path) -> String {
 }
 
 static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn boot_identifier_is_stable_across_time_and_processes() {
+    let first = boot_id().unwrap();
+    assert!(!first.is_empty());
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(boot_id().unwrap(), first);
+    let child = Command::new(env!("CARGO_BIN_EXE_shared-holder"))
+        .arg("--boot-id")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "子程序無法讀取開機識別");
+    assert_eq!(String::from_utf8(child.stdout).unwrap().trim(), first);
+}
 
 #[test]
 fn same_image_requires_holder_marker_when_reconnecting() {

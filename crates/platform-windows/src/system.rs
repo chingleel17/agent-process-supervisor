@@ -1,37 +1,58 @@
-//! Windows 開機時間與 Toolhelp 程序快照。
+//! Windows 開機識別與 Toolhelp 程序快照。
 
+use std::ffi::c_void;
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetTickCount64() -> u64;
-}
+// 此資訊類別未公開於 Win32 SDK；不支援時直接失敗，不能以推估時間取代。
+const SYSTEM_BOOT_ENVIRONMENT_INFORMATION: u32 = 90;
+type NtQuerySystemInformation = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
 
-/// 以 UTC 與開機後經過時間推估開機時間；一次 daemon 執行固定同一個結果。
+/// 直接讀取核心的 BootIdentifier；不做時間計算，也不以程序內快取掩蓋不穩定值。
 pub fn boot_id() -> io::Result<String> {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(id) = ID.get() {
-        return Ok(id.clone());
+    let module = unsafe { GetModuleHandleW(windows_sys::w!("ntdll.dll")) };
+    if module.is_null() {
+        return Err(io::Error::last_os_error());
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_millis();
-    let uptime = u128::from(unsafe { GetTickCount64() });
-    let boot = now
-        .checked_sub(uptime)
-        .ok_or_else(|| io::Error::other("開機時間無效"))?;
-    // GetTickCount64 與 UTC 非原子取樣，取分鐘精度避免毫秒抖動。
-    let id = format!("windows-boot-{}", boot / 60_000);
-    Ok(ID.get_or_init(|| id).clone())
+    let address = unsafe { GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast()) }
+        .ok_or_else(io::Error::last_os_error)?;
+    let query: NtQuerySystemInformation = unsafe { std::mem::transmute(address) };
+    let mut buffer = [0_u64; 8];
+    let mut length = 0;
+    let status = unsafe {
+        query(
+            SYSTEM_BOOT_ENVIRONMENT_INFORMATION,
+            buffer.as_mut_ptr().cast(),
+            size_of::<[u64; 8]>() as u32,
+            &mut length,
+        )
+    };
+    if status < 0 || length < 16 {
+        return Err(io::Error::other(format!(
+            "無法取得開機識別：NTSTATUS {status:#x}，長度 {length}"
+        )));
+    }
+    let identifier = buffer[..2]
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .collect::<Vec<_>>();
+    if identifier.iter().all(|&byte| byte == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "開機識別為零"));
+    }
+    Ok(format!(
+        "windows-boot-{}",
+        identifier
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    ))
 }
 
 struct Snapshot(windows_sys::Win32::Foundation::HANDLE);

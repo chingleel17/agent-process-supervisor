@@ -10,6 +10,14 @@ fn main() {
         }
     } else if args.first().is_some_and(|arg| arg == "--service") {
         std::thread::sleep(std::time::Duration::from_secs(30));
+    } else if args.first().is_some_and(|arg| arg == "--boot-id") {
+        match agent_proc_platform_windows::system::boot_id() {
+            Ok(id) => println!("{id}"),
+            Err(error) => {
+                eprintln!("讀取開機識別失敗：{error}");
+                std::process::exit(1);
+            }
+        }
     } else {
         std::process::exit(1);
     }
