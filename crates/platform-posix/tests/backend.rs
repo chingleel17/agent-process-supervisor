@@ -152,6 +152,24 @@ fn is_fixture(pid: u32) -> bool {
         .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("agent-proc-fixt"))
 }
 
+fn original_process_running(pid: u32, start: u64) -> bool {
+    if !PosixObserver
+        .inspect(&ExecutionDomain("local".into()), pid)
+        .unwrap()
+        .is_some_and(|identity| identity.start_time == start)
+    {
+        return false;
+    }
+    let status = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "stat="])
+        .output()
+        .unwrap();
+    status.status.success()
+        && !String::from_utf8_lossy(&status.stdout)
+            .trim_start()
+            .starts_with('Z')
+}
+
 #[test]
 fn detached_backend_keeps_three_generations_and_stops_them() {
     let mut cleanup = Cleanup::new();
@@ -189,23 +207,44 @@ fn detached_backend_keeps_three_generations_and_stops_them() {
 
 #[test]
 fn exited_root_still_has_stoppable_descendants() {
-    let mut cleanup = Cleanup::new();
     let backend = PosixBackend::new(Duration::from_millis(100));
-    let spawned = backend
-        .spawn(&cleanup.request(&["--descendants", "2", "--root-exits"]))
-        .unwrap();
-    cleanup.track(&spawned.identity);
-    cleanup.wait_records(3);
-    thread::sleep(Duration::from_millis(50));
-    assert_eq!(
+    for _ in 0..12 {
+        let mut cleanup = Cleanup::new();
+        let spawned = backend
+            .spawn(&cleanup.request(&["--descendants", "2", "--root-exits"]))
+            .unwrap();
+        cleanup.track(&spawned.identity);
+        cleanup.wait_records(3);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while original_process_running(spawned.identity.pid, spawned.identity.start_time)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !original_process_running(spawned.identity.pid, spawned.identity.start_time),
+            "root 未退出"
+        );
+        assert_eq!(
+            backend
+                .inspect(&spawned.boundary, &spawned.identity)
+                .unwrap(),
+            ProcessStatus::Running
+        );
         backend
-            .inspect(&spawned.boundary, &spawned.identity)
-            .unwrap(),
-        ProcessStatus::Running
-    );
-    backend
-        .terminate(&spawned.boundary, &spawned.identity)
-        .unwrap();
+            .terminate(&spawned.boundary, &spawned.identity)
+            .unwrap();
+        assert_eq!(
+            backend
+                .inspect(&spawned.boundary, &spawned.identity)
+                .unwrap(),
+            ProcessStatus::Stopped
+        );
+        // 逐一核對每一層後代；已被回收或 PID 被重用也視為原程序結束。
+        for &(pid, start) in &cleanup.known {
+            assert!(!original_process_running(pid, start), "後代 {pid} 仍在運行");
+        }
+    }
 }
 
 #[test]
