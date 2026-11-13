@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::CoreError;
 use agent_proc_core::error::ErrorCode;
+use agent_proc_core::evidence::Evidence;
 use agent_proc_core::traits::{ProcessBackend, SpawnRequest, SpawnedProcess};
 use agent_proc_core::types::{BoundaryQuality, BoundaryReference, ProcessIdentity, ProcessStatus};
 use windows_sys::Win32::Foundation::{
@@ -43,6 +44,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
+
+use crate::observer::WindowsObserver;
 
 const JOB_ACCESS: u32 = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const WAIT_TIMEOUT_MS: u32 = 5_000;
@@ -358,9 +361,10 @@ pub struct JobInspection {
     pub reason: Option<String>,
 }
 
-/// helper 的路徑由呼叫端注入；正式打包時可改為 agent-proc 的隱藏子命令。
+/// 持有程序的映像路徑與固定引數前綴由呼叫端注入。
 pub struct WindowsJobBackend {
     holder_executable: PathBuf,
+    holder_prefix: Vec<String>,
     grace: Duration,
 }
 
@@ -368,8 +372,41 @@ impl WindowsJobBackend {
     pub fn new(holder_executable: PathBuf, grace: Duration) -> Self {
         Self {
             holder_executable,
+            holder_prefix: Vec::new(),
             grace,
         }
+    }
+
+    /// 使用隱藏子命令時，須同時驗證映像路徑、引數前綴與 Job 名稱。
+    pub fn with_holder_args(
+        holder_executable: PathBuf,
+        holder_prefix: Vec<String>,
+        grace: Duration,
+    ) -> Self {
+        Self {
+            holder_executable,
+            holder_prefix,
+            grace,
+        }
+    }
+
+    fn is_holder(&self, pid: u32, process: HANDLE, job_name: &str) -> bool {
+        let Ok(image) = process_image(process) else {
+            return false;
+        };
+        if !image
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&self.holder_executable.to_string_lossy())
+        {
+            return false;
+        }
+        if self.holder_prefix.is_empty() {
+            return true;
+        }
+        let Evidence::Present(argv) = WindowsObserver.observe(pid).argv else {
+            return false;
+        };
+        holder_arguments_match(&argv, &self.holder_prefix, job_name)
     }
 
     pub fn spawn_scope(
@@ -400,7 +437,12 @@ impl WindowsJobBackend {
             .map_err(|e| failure(ErrorCode::StartFailed, "建立 Job 失敗", e))?;
         let input = open_file(Path::new("NUL"), FILE_GENERIC_READ, OPEN_EXISTING, None)
             .map_err(|e| failure(ErrorCode::StartFailed, "開啟 NUL 失敗", e))?;
-        let holder_args = vec![format!("{}", job.0 as usize), name.clone()];
+        let holder_args = self
+            .holder_prefix
+            .iter()
+            .cloned()
+            .chain([format!("{}", job.0 as usize), name.clone()])
+            .collect::<Vec<_>>();
         let mut degraded = false;
         let holder_start = start_process(
             &self.holder_executable,
@@ -591,17 +633,16 @@ impl WindowsJobBackend {
                 }
                 root_present = true;
             }
-            let image = process_image(process.0)
-                .map_err(|e| failure(ErrorCode::IdentityUnverified, "無法辨識 Job 成員", e))?;
-            if image
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&self.holder_executable.to_string_lossy())
-            {
+            if self.is_holder(pid, process.0, name) {
                 holder_present = true;
-            } else if !image.file_name().is_some_and(|name| {
-                name.eq_ignore_ascii_case("conhost.exe")
-                    || name.eq_ignore_ascii_case("OpenConsole.exe")
-            }) {
+            } else if !process_image(process.0)
+                .map_err(|e| failure(ErrorCode::IdentityUnverified, "無法辨識 Job 成員", e))?
+                .file_name()
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("conhost.exe")
+                        || name.eq_ignore_ascii_case("OpenConsole.exe")
+                })
+            {
                 result.status = ProcessStatus::Running;
             }
             result.members.push(ProcessIdentity {
@@ -724,7 +765,10 @@ impl ProcessBackend for WindowsJobBackend {
                 .all(|&pid| {
                     inspected.members.iter().any(|member| {
                         member.pid == pid
-                            && process_image_matches_holder(pid, &self.holder_executable)
+                            && Handle::new(unsafe {
+                                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+                            })
+                            .is_ok_and(|process| self.is_holder(pid, process.0, name))
                     })
                 })
             {
@@ -764,14 +808,11 @@ impl ProcessBackend for WindowsJobBackend {
     }
 }
 
-fn process_image_matches_holder(pid: u32, holder: &Path) -> bool {
-    Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
-        .and_then(|process| process_image(process.0))
-        .is_ok_and(|image| {
-            image
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&holder.to_string_lossy())
-        })
+fn holder_arguments_match(argv: &[String], prefix: &[String], job_name: &str) -> bool {
+    argv.len() == prefix.len() + 3
+        && argv.get(1..1 + prefix.len()) == Some(prefix)
+        && argv[prefix.len() + 1].parse::<usize>().is_ok()
+        && argv[prefix.len() + 2] == job_name
 }
 
 /// 持有程序的入口點：驗證繼承的 handle 確實指向指定 Job 後持續持有。
@@ -807,11 +848,36 @@ pub fn run_holder(args: &[String]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::quote;
+    use super::{holder_arguments_match, quote};
 
     #[test]
     fn windows_argument_quoting() {
         assert_eq!(quote("a b\\"), "\"a b\\\\\"");
         assert_eq!(quote("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn holder_marker_needs_exact_prefix_handle_and_job() {
+        let args = ["agent-proc.exe", "__job-holder", "123", "Local\\job"].map(str::to_owned);
+        assert!(holder_arguments_match(
+            &args,
+            &["__job-holder".into()],
+            "Local\\job"
+        ));
+        assert!(!holder_arguments_match(
+            &args,
+            &["daemon".into()],
+            "Local\\job"
+        ));
+        assert!(!holder_arguments_match(
+            &args,
+            &["__job-holder".into()],
+            "Local\\other"
+        ));
+        assert!(!holder_arguments_match(
+            &args[..2],
+            &["__job-holder".into()],
+            "Local\\job"
+        ));
     }
 }
