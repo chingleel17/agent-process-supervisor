@@ -59,12 +59,21 @@ impl StatePaths {
             .map_err(io::Error::other)?
             .as_nanos();
         let timestamp = u64::try_from(timestamp).map_err(io::Error::other)?;
-        let previous = NEXT_LOG
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
-                Some(timestamp.max(previous.saturating_add(1)))
-            })
-            .expect("更新日誌序號不會失敗");
-        Ok(directory.join(format!("{}.log", timestamp.max(previous.saturating_add(1)))))
+        // 以 compare_exchange 迴圈取得嚴格遞增的序號；不使用新舊版 Rust 命名不同的 fetch_update。
+        let mut previous = NEXT_LOG.load(Ordering::Relaxed);
+        let next = loop {
+            let candidate = timestamp.max(previous.saturating_add(1));
+            match NEXT_LOG.compare_exchange_weak(
+                previous,
+                candidate,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break candidate,
+                Err(current) => previous = current,
+            }
+        };
+        Ok(directory.join(format!("{next}.log")))
     }
 }
 
