@@ -57,7 +57,7 @@
 ## 5. M2 平台邊界（5.1 依 2.1–2.1d 與 2.9；其餘依 3.1、3.5）
 
 - [x] 5.1 (M2-01) 依 M0-S7 實作 Windows Job backend（suspended 啟動、具名受限 ACL Job、無 kill-on-close、breakaway、`CREATE_NO_WINDOW`、每個 scope 的 Job handle 持有輔助程序及其失效降級、日誌 handle 直寫、重開 Job 驗證 membership、`TerminateJobObject` 停止、降級回報），整合測試驗證 L02、L03
-- [ ] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
+- [x] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
 - [ ] 5.2a (M2-02，依 2.8) 實作 Linux 專屬部分：cgroup v2 委派偵測與 fallback、systemd-logind 偵測回報 PERSISTENCE_UNVERIFIED，在 Linux CI 測試有／無委派兩種情況
 - [ ] 5.2b (M2-02，依 2.8) 實作 macOS 專屬部分：libproc 取得 cwd／argv／listener PID、boundary 品質標示、Unix socket 路徑長度處理，在 macOS CI 測試欄位不可讀時保守降級
 - [ ] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
