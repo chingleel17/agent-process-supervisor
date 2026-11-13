@@ -10,6 +10,9 @@ use agent_proc_core::{
 };
 use agent_proc_daemon::stub_backend::StubBackend;
 
+/// 平行測試可能取得相同的時間戳，以序號確保暫存目錄名稱唯一。
+static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct FixtureTest {
     backend: StubBackend,
     directory: PathBuf,
@@ -22,8 +25,11 @@ impl FixtureTest {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("agent-proc-stub-{}-{stamp}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!(
+            "agent-proc-stub-{}-{stamp}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::create_dir(&directory).unwrap();
         let backend = StubBackend::new();
         Self {

@@ -1,5 +1,6 @@
 //! 受限於目前使用者的本機 IPC 與版本化訊息框架。
 
+#[allow(unused_imports)]
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(any(windows, target_os = "macos"))]
@@ -34,9 +35,11 @@ impl Endpoint {
         }
         #[cfg(unix)]
         {
+            #[allow(unused_mut)]
             let mut parent = runtime_dir
                 .unwrap_or_else(|| state_dir.clone())
                 .join("agent-proc-ipc");
+            #[allow(unused_mut)]
             let mut socket = parent.join("daemon.sock");
             // macOS sockaddr_un.sun_path 只有 104 bytes（含結尾 NUL）。
             #[cfg(target_os = "macos")]

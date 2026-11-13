@@ -4,6 +4,8 @@ use std::fs;
 use std::io;
 #[cfg(unix)]
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 
 use crate::ipc::{self, Endpoint, Operation, ResultKind};
 
@@ -145,6 +147,8 @@ fn bind_unix(endpoint: Endpoint) -> io::Result<BindResult> {
         .read(true)
         .write(true)
         .create(true)
+        // lock 檔內容記錄既有 socket 的身分，開啟時不可清空。
+        .truncate(false)
         .mode(0o600)
         .open(lock_path)?;
     if lock.metadata()?.permissions().mode() & 0o077 != 0 {

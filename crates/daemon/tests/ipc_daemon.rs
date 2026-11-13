@@ -16,13 +16,20 @@ struct TestArea {
     started: bool,
 }
 
+/// 平行測試可能取得相同的時間戳，以序號確保暫存目錄名稱唯一。
+static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl TestArea {
     fn new() -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("aps-ipc-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "aps-ipc-{}-{stamp}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::create_dir(&root).unwrap();
         #[cfg(unix)]
         {
@@ -81,10 +88,10 @@ impl Drop for TestArea {
         }
         let _ = fs::remove_dir_all(&self.root);
         #[cfg(target_os = "macos")]
-        if let Some(parent) = self.endpoint.socket.parent() {
-            if !parent.starts_with(&self.root) {
-                let _ = fs::remove_dir(parent);
-            }
+        if let Some(parent) = self.endpoint.socket.parent()
+            && !parent.starts_with(&self.root)
+        {
+            let _ = fs::remove_dir(parent);
         }
     }
 }
