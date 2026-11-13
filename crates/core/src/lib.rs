@@ -9,6 +9,7 @@ pub mod evidence;
 pub mod fingerprint;
 pub mod port_probe;
 pub mod project;
+pub mod protocol;
 pub mod readiness;
 pub mod redact;
 pub mod surface;

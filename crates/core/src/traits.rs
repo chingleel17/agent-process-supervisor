@@ -3,8 +3,8 @@
 use crate::error::CoreError;
 use crate::evidence::ProcessEvidence;
 use crate::types::{
-    BoundaryQuality, BoundaryReference, ExecutionDomain, ProcessIdentity, ProcessStatus,
-    ScopeRecord, ScopeSummary, ServiceKey,
+    BoundaryQuality, BoundaryReference, ExecutionDomain, ProcessIdentity, ProcessStatus, ProjectId,
+    ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
 };
 
 /// 平台 backend 僅接受具備明確識別的停止目標，不以 PID 或 port 猜測。
@@ -46,6 +46,48 @@ pub trait Registry {
     fn save(&self, scope: &ScopeSummary) -> Result<(), CoreError>;
     /// 以完整欄位新建 scope。
     fn create(&self, record: &ScopeRecord) -> Result<(), CoreError>;
+
+    /// 依 ServiceKey 取得存活優先的完整記錄。
+    fn get_record(&self, key: &ServiceKey) -> Result<Option<ScopeRecord>, CoreError> {
+        let _ = key;
+        Err(unsupported("get_record"))
+    }
+
+    /// 依 scope_id 取得完整記錄。
+    fn find(&self, scope_id: &ScopeId) -> Result<Option<ScopeRecord>, CoreError> {
+        let _ = scope_id;
+        Err(unsupported("find"))
+    }
+
+    /// 列出 scope；`project` 為 `None` 時列出全部已知專案。
+    fn list(&self, project: Option<&ProjectId>) -> Result<Vec<ScopeSummary>, CoreError> {
+        let _ = project;
+        Err(unsupported("list"))
+    }
+
+    /// 保存啟動補充資料（已遮罩的 argv、cwd、日誌路徑、surface）。
+    fn save_launch(&self, launch: &ScopeLaunch) -> Result<(), CoreError> {
+        let _ = launch;
+        Err(unsupported("save_launch"))
+    }
+
+    fn get_launch(&self, scope_id: &ScopeId) -> Result<Option<ScopeLaunch>, CoreError> {
+        let _ = scope_id;
+        Err(unsupported("get_launch"))
+    }
+
+    /// 追加稽核或診斷事件。
+    fn append_event(&self, event: &ScopeEvent) -> Result<(), CoreError> {
+        let _ = event;
+        Err(unsupported("append_event"))
+    }
+}
+
+fn unsupported(method: &str) -> CoreError {
+    CoreError {
+        code: crate::error::ErrorCode::InvalidRequest,
+        message: format!("此 registry 實作尚未支援 {method}"),
+    }
 }
 
 /// 後續的作業系統觀測實作應以 domain 與 PID 查詢程序身分。

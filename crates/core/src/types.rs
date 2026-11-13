@@ -188,3 +188,25 @@ pub struct ScopeRecord {
     pub argv_fingerprint: String,
     pub pid_start_time: Option<u64>,
 }
+
+/// scope 啟動時的補充資料，供 inspect、logs 與衝突摘要使用；argv 必須先遮罩機密。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeLaunch {
+    pub scope_id: ScopeId,
+    pub argv_redacted: Vec<String>,
+    pub cwd: String,
+    pub log_path: Option<String>,
+    pub root_pid: Option<u32>,
+    pub surface: crate::surface::SurfaceReference,
+}
+
+/// 稽核與診斷事件；details 必須先遮罩機密。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeEvent {
+    pub scope_id: ScopeId,
+    /// 例如 `started`、`reused`、`stop_requested`、`stopped`、`exited`。
+    pub kind: String,
+    /// 呼叫入口，例如 `cli`、`tui`、`daemon`。
+    pub source: String,
+    pub details: String,
+}

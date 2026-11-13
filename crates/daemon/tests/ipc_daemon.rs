@@ -195,6 +195,8 @@ fn foreign_endpoint_fails_within_deadline_without_replacement() {
     };
     #[cfg(windows)]
     let foreign = foreign_pipe(&area.endpoint.address);
+    // 先完成執行檔建置，避免建置時間被計入有界失敗的時限。
+    let _ = binary();
     let before = Instant::now();
     let output = area.invoke("start", &area.root);
     assert!(!output.status.success());
