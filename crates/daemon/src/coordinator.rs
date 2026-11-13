@@ -1,1 +1,854 @@
-//! ensure／start／list／inspect／logs 的協調器，實作 RequestHandler（tasks 3.9–3.11）。
+//! ServiceKey 為單位的啟動協調與唯讀查詢。
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use agent_proc_core::discovery::{
+    CandidateEnumerator, ClassifiedCandidate, Discovery, DiscoveryResult, MatchCriterion,
+    ProjectPaths,
+};
+use agent_proc_core::error::{CoreError, ErrorCode};
+use agent_proc_core::evidence::Evidence;
+use agent_proc_core::fingerprint::fingerprint_argv;
+use agent_proc_core::protocol::{
+    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, ProcessMember, Request,
+    RequestHandler, Response, ScopeDetail, ScopeTarget, SurfacePreference,
+};
+use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
+use agent_proc_core::redact::{redact_argv, redact_text};
+use agent_proc_core::surface::{SurfaceKind, SurfaceReference};
+use agent_proc_core::traits::{ProcessBackend, ProcessObserver, Registry, SpawnRequest};
+use agent_proc_core::types::{
+    BoundaryQuality, BoundaryReference, EnsureResponse, EnsureResult, ExecutionDomain, OwnerStatus,
+    Ownership, ProcessIdentity, ProcessStatus, Readiness, ScopeEvent, ScopeId, ScopeLaunch,
+    ScopeRecord, ScopeSummary, ServiceKey, SurfaceStatus,
+};
+
+use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
+
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 探測器不可將 TCP 回應當作程序身分證據。
+pub trait HealthProbe: Send + Sync {
+    fn probe(&self, address: SocketAddr, timeout: Duration) -> ReadinessResult;
+}
+
+impl<C: agent_proc_core::readiness::ReadinessConnector + Send + Sync> HealthProbe
+    for agent_proc_core::readiness::ReadinessProbe<C>
+{
+    fn probe(&self, address: SocketAddr, timeout: Duration) -> ReadinessResult {
+        self.probe(address, timeout)
+    }
+}
+
+/// 回傳監聽該 port 的 PID；無監聽者回傳 None。
+pub trait PortProbe: Send + Sync {
+    fn owner(&self, domain: &ExecutionDomain, port: u16) -> Result<Option<u32>, CoreError>;
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> String;
+}
+
+pub trait ScopeIdGenerator: Send + Sync {
+    fn next(&self) -> ScopeId;
+}
+
+pub struct Coordinator {
+    registry: Arc<dyn Registry + Send + Sync>,
+    backend: Arc<dyn ProcessBackend + Send + Sync>,
+    observer: Arc<dyn ProcessObserver + Send + Sync>,
+    enumerator: Arc<dyn CandidateEnumerator + Send + Sync>,
+    paths: Arc<dyn ProjectPaths + Send + Sync>,
+    health: Arc<dyn HealthProbe>,
+    ports: Arc<dyn PortProbe>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn ScopeIdGenerator>,
+    log_root: PathBuf,
+    locks: Mutex<HashMap<ServiceKey, Weak<Mutex<()>>>>,
+    readiness: Mutex<HashMap<ScopeId, ReadinessResult>>,
+    matched: Mutex<HashMap<ScopeId, Vec<MatchCriterion>>>,
+    lock_wait: Duration,
+}
+
+impl Coordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        registry: Arc<dyn Registry + Send + Sync>,
+        backend: Arc<dyn ProcessBackend + Send + Sync>,
+        observer: Arc<dyn ProcessObserver + Send + Sync>,
+        enumerator: Arc<dyn CandidateEnumerator + Send + Sync>,
+        paths: Arc<dyn ProjectPaths + Send + Sync>,
+        health: Arc<dyn HealthProbe>,
+        ports: Arc<dyn PortProbe>,
+        log_root: PathBuf,
+        clock: Arc<dyn Clock>,
+        ids: Arc<dyn ScopeIdGenerator>,
+    ) -> Self {
+        Self {
+            registry,
+            backend,
+            observer,
+            enumerator,
+            paths,
+            health,
+            ports,
+            clock,
+            ids,
+            log_root,
+            locks: Mutex::new(HashMap::new()),
+            readiness: Mutex::new(HashMap::new()),
+            matched: Mutex::new(HashMap::new()),
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    /// 供嵌入端依整體 IPC 期限調整同鍵等待上限。
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
+    fn ensure(&self, request: &EnsureRequest) -> Result<Response, CoreError> {
+        if request.argv.is_empty() {
+            return Err(error(ErrorCode::InvalidRequest, "啟動命令不得為空"));
+        }
+        if request.surface == SurfacePreference::Herdr {
+            return Err(error(
+                ErrorCode::SurfaceUnavailable,
+                "Herdr surface 尚未提供",
+            ));
+        }
+        if request.service_name.is_empty() || request.project_root != request.project.0 {
+            return Err(error(ErrorCode::InvalidRequest, "服務名稱或專案識別不正確"));
+        }
+        let key = ServiceKey {
+            project: request.project.clone(),
+            domain: request.domain.clone(),
+            service_name: request.service_name.clone(),
+        };
+        let mutex = {
+            let mut locks = self.locks.lock().map_err(lock_error)?;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks
+                .entry(key.clone())
+                .or_default()
+                .upgrade()
+                .unwrap_or_else(|| {
+                    let mutex = Arc::new(Mutex::new(()));
+                    locks.insert(key.clone(), Arc::downgrade(&mutex));
+                    mutex
+                })
+        };
+        let deadline = Instant::now() + self.lock_wait;
+        let _guard = loop {
+            match mutex.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(lock_error(())),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                    return Err(error(ErrorCode::StartFailed, "等待同鍵啟動逾時"));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
+            }
+        };
+        self.ensure_locked(request, &key)
+    }
+
+    fn ensure_locked(
+        &self,
+        request: &EnsureRequest,
+        key: &ServiceKey,
+    ) -> Result<Response, CoreError> {
+        let fingerprint = fingerprint_argv(&request.argv, windows_domain(key));
+        if let Some(mut record) = self.registry.get_record(key)? {
+            let (alive, _) = self.verify(&mut record)?;
+            if alive {
+                if request.mode == LaunchMode::Start || record.argv_fingerprint != fingerprint {
+                    return Ok(conflict(record.summary));
+                }
+                let mut scope = record.summary;
+                let result = self.check_readiness(&mut scope, false, Duration::ZERO)?;
+                self.registry.save(&scope)?;
+                self.event(&scope.scope_id, "reused", "身分已重新驗證")?;
+                return Ok(ensured(scope, result, false, false));
+            }
+            self.registry.save(&record.summary)?;
+        }
+
+        if request.mode == LaunchMode::Ensure {
+            let discovery = Discovery::new(
+                &EmptyRegistry,
+                self.observer.as_ref(),
+                self.enumerator.as_ref(),
+                self.paths.as_ref(),
+            );
+            if let DiscoveryResult::Candidates { candidates } =
+                discovery.discover(key, &request.argv, windows_domain(key))?
+            {
+                if let Some(candidate) = candidates.iter().find(|candidate| candidate.reusable()) {
+                    return self.observe_candidate(request, key, &fingerprint, candidate);
+                }
+                if candidates
+                    .iter()
+                    .any(|candidate| suspected_target(candidate, request))
+                {
+                    return Err(error(
+                        ErrorCode::IdentityUnverified,
+                        "疑似相同服務的程序缺少完整身分證據",
+                    ));
+                }
+            }
+        }
+
+        if let Some(port) = request.declared_port
+            && self.ports.owner(&key.domain, port)?.is_some()
+        {
+            let mut scope = self.new_summary(key, request, Ownership::Suspected);
+            scope.process_status = ProcessStatus::Unknown;
+            scope.declared_port = Some(port);
+            return Ok(ensured(scope, EnsureResult::PortConflict, false, false));
+        }
+
+        self.spawn(request, key, fingerprint)
+    }
+
+    fn observe_candidate(
+        &self,
+        request: &EnsureRequest,
+        key: &ServiceKey,
+        fingerprint: &str,
+        candidate: &ClassifiedCandidate,
+    ) -> Result<Response, CoreError> {
+        let mut scope = self.new_summary(key, request, Ownership::Observed);
+        scope.process_status = ProcessStatus::Running;
+        scope.actual_port = candidate.candidate.port;
+        scope.port_drifted = scope.actual_port != scope.declared_port;
+        scope.last_verified = Some(self.clock.now());
+        let identity = match &candidate.evidence.identity {
+            Evidence::Present(identity) => identity,
+            Evidence::Missing(_) => {
+                return Err(error(ErrorCode::IdentityUnverified, "程序身分缺失"));
+            }
+        };
+        let record = ScopeRecord {
+            summary: scope.clone(),
+            argv_fingerprint: fingerprint.into(),
+            pid_start_time: Some(identity.start_time),
+        };
+        self.registry.create(&record)?;
+        let launch = ScopeLaunch {
+            scope_id: scope.scope_id.clone(),
+            argv_redacted: redact_argv(&request.argv),
+            cwd: request.cwd.clone(),
+            log_path: None,
+            root_pid: Some(identity.pid),
+            surface: surface(BoundaryQuality::Unverified),
+        };
+        if let Err(cause) = self
+            .registry
+            .save_launch(&launch)
+            .and_then(|()| self.event(&scope.scope_id, "reused", "外部程序：唯讀重用"))
+        {
+            scope.process_status = ProcessStatus::Failed;
+            let _ = self.registry.save(&scope);
+            return Err(cause);
+        }
+        let result = self.check_readiness(&mut scope, false, Duration::ZERO)?;
+        self.registry.save(&scope)?;
+        self.matched
+            .lock()
+            .map_err(lock_error)?
+            .insert(scope.scope_id.clone(), candidate.matched_by.clone());
+        Ok(ensured(scope, result, false, false))
+    }
+
+    fn spawn(
+        &self,
+        request: &EnsureRequest,
+        key: &ServiceKey,
+        fingerprint: String,
+    ) -> Result<Response, CoreError> {
+        let mut scope = self.new_summary(key, request, Ownership::Managed);
+        let directory = self.log_root.join(&scope.scope_id.0);
+        fs::create_dir_all(&directory).map_err(io_error)?;
+        let path = directory.join(format!(
+            "{}.log",
+            self.clock.now().replace(['/', ':', '\\'], "-")
+        ));
+        let log_path = path.to_string_lossy().into_owned();
+        let spawn_request = SpawnRequest {
+            service_key: key.clone(),
+            argv: request.argv.clone(),
+            cwd: request.cwd.clone(),
+            log_path: log_path.clone(),
+        };
+        let process = match self.backend.spawn(&spawn_request) {
+            Ok(process) => process,
+            Err(cause) => {
+                scope.process_status = ProcessStatus::Failed;
+                self.registry.create(&ScopeRecord {
+                    summary: scope,
+                    argv_fingerprint: fingerprint,
+                    pid_start_time: None,
+                })?;
+                return Err(cause);
+            }
+        };
+        scope.process_status = ProcessStatus::Starting;
+        scope.boundary_reference = Some(process.boundary.clone());
+        scope.boundary_quality = process.boundary_quality;
+        scope.boundary_verified = verified_boundary(&process.boundary, process.boundary_quality);
+        scope.last_verified = Some(self.clock.now());
+        let record = ScopeRecord {
+            summary: scope.clone(),
+            argv_fingerprint: fingerprint,
+            pid_start_time: Some(process.identity.start_time),
+        };
+        let launch = ScopeLaunch {
+            scope_id: scope.scope_id.clone(),
+            argv_redacted: redact_argv(&request.argv),
+            cwd: request.cwd.clone(),
+            log_path: Some(log_path),
+            root_pid: Some(process.identity.pid),
+            surface: surface(process.boundary_quality),
+        };
+        let registered = self
+            .registry
+            .create(&record)
+            .and_then(|()| self.registry.save_launch(&launch))
+            .and_then(|()| {
+                self.event(
+                    &scope.scope_id,
+                    "started",
+                    if scope.boundary_verified {
+                        "程序已啟動"
+                    } else {
+                        "程序已啟動；PERSISTENCE_UNVERIFIED：停止邊界未經驗證"
+                    },
+                )
+            });
+        if let Err(cause) = registered {
+            if scope.boundary_verified {
+                let _ = self.backend.terminate(&process.boundary, &process.identity);
+            }
+            scope.process_status = ProcessStatus::Failed;
+            scope.boundary_verified = false;
+            let _ = self.registry.save(&scope);
+            return Err(cause);
+        }
+        let timeout = Duration::from_millis(request.readiness_timeout_ms);
+        let readiness = self.check_readiness(&mut scope, true, timeout);
+        scope.process_status = ProcessStatus::Running;
+        self.registry.save(&scope)?;
+        readiness?;
+        let pending = scope.readiness == Readiness::Pending;
+        Ok(ensured(scope, EnsureResult::Started, true, pending))
+    }
+
+    /// 身分與邊界確認先於 readiness；不明狀態不得視為存活。
+    fn verify(
+        &self,
+        record: &mut ScopeRecord,
+    ) -> Result<(bool, Option<ProcessIdentity>), CoreError> {
+        let scope = &mut record.summary;
+        let launch = self.registry.get_launch(&scope.scope_id)?;
+        let identity = match (
+            launch.and_then(|launch| launch.root_pid),
+            record.pid_start_time,
+        ) {
+            (Some(pid), Some(start_time)) => Some(ProcessIdentity {
+                domain: scope.service_key.domain.clone(),
+                pid,
+                start_time,
+            }),
+            _ => None,
+        };
+        let mut alive = false;
+        if let Some(identity) = &identity
+            && self
+                .observer
+                .inspect(&scope.service_key.domain, identity.pid)?
+                .as_ref()
+                == Some(identity)
+        {
+            alive = if scope.ownership == Ownership::Observed {
+                self.verify_observed(&scope.service_key, &record.argv_fingerprint, identity)
+            } else if let Some(boundary) = &scope.boundary_reference {
+                matches!(
+                    self.backend.inspect(boundary, identity)?,
+                    ProcessStatus::Running | ProcessStatus::Starting
+                )
+            } else {
+                false
+            };
+        }
+        scope.last_verified = Some(self.clock.now());
+        scope.boundary_verified = alive
+            && scope
+                .boundary_reference
+                .as_ref()
+                .is_some_and(|boundary| verified_boundary(boundary, scope.boundary_quality))
+            && scope.ownership != Ownership::Observed;
+        scope.process_status = if alive {
+            ProcessStatus::Running
+        } else {
+            ProcessStatus::Stopped
+        };
+        if !alive {
+            scope.readiness = Readiness::Unknown;
+            scope.actual_port = None;
+            scope.port_drifted = false;
+            self.readiness
+                .lock()
+                .map_err(lock_error)?
+                .remove(&scope.scope_id);
+        }
+        Ok((alive, identity))
+    }
+
+    fn verify_observed(
+        &self,
+        key: &ServiceKey,
+        fingerprint: &str,
+        identity: &ProcessIdentity,
+    ) -> bool {
+        let evidence = self.observer.observe(&identity.domain, identity.pid);
+        let (Evidence::Present(argv), Evidence::Present(cwd), Evidence::Present(start_time)) =
+            (evidence.argv, evidence.cwd, evidence.start_time)
+        else {
+            return false;
+        };
+        if start_time != identity.start_time
+            || fingerprint_argv(&argv, windows_domain(key)) != fingerprint
+        {
+            return false;
+        }
+        let Ok(project) = self.paths.canonicalize(Path::new(&key.project.0)) else {
+            return false;
+        };
+        let Ok(cwd) = self.paths.canonicalize(Path::new(&cwd)) else {
+            return false;
+        };
+        if !cwd.starts_with(&project) {
+            return false;
+        }
+        let mut directory = cwd.as_path();
+        while directory != project {
+            if !matches!(
+                self.paths.project_marker(directory),
+                Evidence::Present(false)
+            ) {
+                return false;
+            }
+            let Some(parent) = directory.parent() else {
+                return false;
+            };
+            directory = parent;
+        }
+        true
+    }
+
+    fn check_readiness(
+        &self,
+        scope: &mut ScopeSummary,
+        wait: bool,
+        timeout: Duration,
+    ) -> Result<EnsureResult, CoreError> {
+        let Some(declared) = scope.declared_port else {
+            scope.readiness = Readiness::Unknown;
+            self.readiness
+                .lock()
+                .map_err(lock_error)?
+                .insert(scope.scope_id.clone(), ReadinessResult::unknown());
+            return Ok(EnsureResult::ReusedExisting);
+        };
+        let started = Instant::now();
+        loop {
+            let pid = self
+                .registry
+                .get_launch(&scope.scope_id)?
+                .and_then(|launch| launch.root_pid);
+            let mut found = None;
+            for port in declared..=declared.saturating_add(10) {
+                if self.ports.owner(&scope.service_key.domain, port)? == pid && pid.is_some() {
+                    found = Some(port);
+                    break;
+                }
+            }
+            let port = found;
+            if let Some(port) = port {
+                scope.actual_port = Some(port);
+                scope.port_drifted = port != declared;
+                let budget = timeout.saturating_sub(started.elapsed());
+                let result = self.health.probe(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                    if wait {
+                        budget.min(PROBE_INTERVAL).max(Duration::from_millis(1))
+                    } else {
+                        PROBE_INTERVAL
+                    },
+                );
+                scope.readiness = result.readiness;
+                self.readiness
+                    .lock()
+                    .map_err(lock_error)?
+                    .insert(scope.scope_id.clone(), result);
+                if result.readiness != Readiness::Pending {
+                    return Ok(if result.readiness == Readiness::Unhealthy {
+                        EnsureResult::ReusedUnhealthy
+                    } else {
+                        EnsureResult::ReusedExisting
+                    });
+                }
+            } else {
+                scope.readiness = Readiness::Pending;
+                scope.actual_port = None;
+                scope.port_drifted = false;
+                self.readiness.lock().map_err(lock_error)?.insert(
+                    scope.scope_id.clone(),
+                    ReadinessResult {
+                        readiness: Readiness::Pending,
+                        basis: ReadinessBasis::None,
+                        http_status: None,
+                    },
+                );
+                if self
+                    .ports
+                    .owner(&scope.service_key.domain, declared)?
+                    .is_some()
+                {
+                    return Ok(EnsureResult::PortConflict);
+                }
+            }
+            if !wait || started.elapsed() >= timeout {
+                return Ok(EnsureResult::ReusedUnhealthy);
+            }
+            thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
+        }
+    }
+
+    fn new_summary(
+        &self,
+        key: &ServiceKey,
+        request: &EnsureRequest,
+        ownership: Ownership,
+    ) -> ScopeSummary {
+        ScopeSummary {
+            scope_id: self.ids.next(),
+            service_key: key.clone(),
+            process_status: ProcessStatus::Created,
+            owner_status: OwnerStatus::Active,
+            surface_status: SurfaceStatus::Active,
+            readiness: Readiness::Unknown,
+            host_surface: "managed".into(),
+            ownership,
+            boundary_quality: BoundaryQuality::Unverified,
+            boundary_reference: None,
+            boundary_verified: false,
+            declared_port: request.declared_port,
+            actual_port: None,
+            port_drifted: false,
+            started_by_session_id: if ownership == Ownership::Managed {
+                request.session_id.clone()
+            } else {
+                None
+            },
+            last_verified: None,
+        }
+    }
+
+    fn event(&self, id: &ScopeId, kind: &str, details: &str) -> Result<(), CoreError> {
+        self.registry.append_event(&ScopeEvent {
+            scope_id: id.clone(),
+            kind: kind.into(),
+            source: "daemon".into(),
+            details: redact_text(details),
+        })
+    }
+
+    fn resolve(&self, target: &ScopeTarget) -> Result<ScopeRecord, CoreError> {
+        match target {
+            ScopeTarget::Id { scope_id } => self.registry.find(scope_id)?,
+            ScopeTarget::Name {
+                project,
+                domain,
+                service_name,
+            } => {
+                let matches: Vec<_> = self
+                    .registry
+                    .list(Some(project))?
+                    .into_iter()
+                    .filter(|scope| {
+                        scope.service_key.domain == *domain
+                            && scope.service_key.service_name == *service_name
+                    })
+                    .collect();
+                if matches.len() > 1 {
+                    return Err(error(
+                        ErrorCode::InvalidRequest,
+                        "服務名稱對應多個 scope，請指定 scope_id",
+                    ));
+                }
+                match matches.first() {
+                    Some(scope) => self.registry.find(&scope.scope_id)?,
+                    None => None,
+                }
+            }
+        }
+        .ok_or_else(|| error(ErrorCode::InvalidRequest, "找不到指定 scope"))
+    }
+
+    fn list(&self, request: &ListRequest) -> Result<Response, CoreError> {
+        let mut scopes = self.registry.list(request.project.as_ref())?;
+        if request.refresh {
+            for scope in &mut scopes {
+                if matches!(
+                    scope.process_status,
+                    ProcessStatus::Stopped | ProcessStatus::Failed
+                ) {
+                    continue;
+                }
+                if let Some(mut record) = self.registry.find(&scope.scope_id)? {
+                    let (alive, _) = self.verify(&mut record)?;
+                    if alive {
+                        self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
+                    }
+                    self.registry.save(&record.summary)?;
+                    *scope = record.summary;
+                }
+            }
+        }
+        Ok(Response::List { scopes })
+    }
+
+    fn inspect(&self, request: &InspectRequest) -> Result<Response, CoreError> {
+        let mut record = self.resolve(&request.target)?;
+        if request.refresh
+            && !matches!(
+                record.summary.process_status,
+                ProcessStatus::Stopped | ProcessStatus::Failed
+            )
+        {
+            let (alive, _) = self.verify(&mut record)?;
+            if alive {
+                self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
+            }
+            self.registry.save(&record.summary)?;
+        }
+        let launch = self.registry.get_launch(&record.summary.scope_id)?;
+        let members = launch
+            .as_ref()
+            .and_then(|launch| launch.root_pid)
+            .map(|pid| {
+                let evidence = self
+                    .observer
+                    .observe(&record.summary.service_key.domain, pid);
+                let start_time = match evidence.start_time {
+                    Evidence::Present(time) => Some(time),
+                    Evidence::Missing(_) => None,
+                };
+                let command = match evidence.argv {
+                    Evidence::Present(argv) => Some(redact_argv(&argv).join(" ")),
+                    Evidence::Missing(_) => None,
+                };
+                vec![ProcessMember {
+                    pid,
+                    start_time,
+                    command,
+                }]
+            })
+            .unwrap_or_default();
+        let result = self
+            .readiness
+            .lock()
+            .map_err(lock_error)?
+            .get(&record.summary.scope_id)
+            .copied()
+            .unwrap_or_else(ReadinessResult::unknown);
+        let reason = (!record.summary.stoppable()).then(|| {
+            match record.summary.ownership {
+                Ownership::Observed | Ownership::Suspected => "外部程序沒有受管理的停止邊界",
+                _ => "程序邊界尚未驗證或品質不足",
+            }
+            .to_owned()
+        });
+        Ok(Response::Inspect(Box::new(ScopeDetail {
+            summary: record.summary.clone(),
+            argv: launch
+                .as_ref()
+                .map(|launch| redact_argv(&launch.argv_redacted))
+                .unwrap_or_default(),
+            cwd: launch.as_ref().map(|launch| redact_text(&launch.cwd)),
+            log_path: launch
+                .as_ref()
+                .and_then(|launch| launch.log_path.as_ref().map(|path| redact_text(path))),
+            root_pid: launch.as_ref().and_then(|launch| launch.root_pid),
+            members,
+            matched_by: self
+                .matched
+                .lock()
+                .map_err(lock_error)?
+                .get(&record.summary.scope_id)
+                .cloned()
+                .unwrap_or_else(|| vec![MatchCriterion::RegistryServiceKey]),
+            unstoppable_reason: reason,
+            readiness_basis: result.basis,
+            http_status: result.http_status,
+        })))
+    }
+
+    fn logs(&self, request: &LogsRequest) -> Result<Response, CoreError> {
+        let record = self.resolve(&request.target)?;
+        let path = self
+            .registry
+            .get_launch(&record.summary.scope_id)?
+            .and_then(|launch| launch.log_path)
+            .ok_or_else(|| error(ErrorCode::InvalidRequest, "此 scope 沒有日誌"))?;
+        if !Path::new(&path).starts_with(&self.log_root) {
+            return Err(error(ErrorCode::InvalidRequest, "日誌路徑不在指定根目錄"));
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = fs::File::open(&path).map_err(io_error)?;
+        let length = file.metadata().map_err(io_error)?.len();
+        let bytes = request.max_bytes.min(MAX_OUTPUT_BYTES);
+        let lines = request.max_lines.min(MAX_OUTPUT_LINES);
+        if bytes == 0 || lines == 0 {
+            return Ok(Response::Logs {
+                text: String::new(),
+                truncated: length > 0,
+            });
+        }
+        let start = length.saturating_sub(bytes as u64);
+        file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+        let mut content = Vec::new();
+        file.take(bytes as u64)
+            .read_to_end(&mut content)
+            .map_err(io_error)?;
+        let text = String::from_utf8_lossy(&content);
+        let skip = if text.ends_with('\n') {
+            lines
+        } else {
+            lines - 1
+        };
+        let offset = text
+            .rmatch_indices('\n')
+            .nth(skip)
+            .map_or(0, |(index, _)| index + 1);
+        // 位元組截斷可能落在機密值中間；略過不完整的第一行，避免遮罩失效。
+        let incomplete = if start > 0 {
+            text.find('\n').map_or(text.len(), |index| index + 1)
+        } else {
+            0
+        };
+        let offset = offset.max(incomplete);
+        Ok(Response::Logs {
+            text: redact_text(&text[offset..]),
+            truncated: start > 0 || offset > 0,
+        })
+    }
+}
+
+impl RequestHandler for Coordinator {
+    fn handle(&self, request: Request) -> Response {
+        let result = match request {
+            Request::Ensure(request) => self.ensure(&request),
+            Request::List(request) => self.list(&request),
+            Request::Inspect(request) => self.inspect(&request),
+            Request::Logs(request) => self.logs(&request),
+            Request::Ping | Request::Status | Request::Shutdown => {
+                Err(error(ErrorCode::InvalidRequest, "此請求由 IPC 層處理"))
+            }
+        };
+        match result {
+            Ok(response) => response,
+            Err(cause) => Response::error(cause.code, redact_text(&cause.message)),
+        }
+    }
+}
+
+fn surface(quality: BoundaryQuality) -> SurfaceReference {
+    SurfaceReference {
+        kind: SurfaceKind::Managed,
+        workspace_id: None,
+        pane_id: None,
+        boundary_quality: quality,
+    }
+}
+
+fn verified_boundary(reference: &BoundaryReference, quality: BoundaryQuality) -> bool {
+    quality != BoundaryQuality::Unverified && !matches!(reference, BoundaryReference::Stub { .. })
+}
+
+fn windows_domain(key: &ServiceKey) -> bool {
+    cfg!(windows) && key.domain.0 == "local"
+}
+
+fn suspected_target(candidate: &ClassifiedCandidate, request: &EnsureRequest) -> bool {
+    candidate
+        .matched_by
+        .contains(&MatchCriterion::ArgvFingerprint)
+        || candidate.matched_by.contains(&MatchCriterion::ProjectCwd)
+            && (request
+                .declared_port
+                .is_some_and(|port| candidate.candidate.port == Some(port))
+                || candidate.candidate.name.as_deref() == Some(&request.service_name))
+}
+
+fn ensured(
+    scope: ScopeSummary,
+    result: EnsureResult,
+    started_new_process: bool,
+    readiness_pending: bool,
+) -> Response {
+    Response::Ensure(Box::new(EnsureResponse {
+        result,
+        scope,
+        started_new_process,
+        readiness_pending,
+    }))
+}
+
+fn conflict(scope: ScopeSummary) -> Response {
+    Response::Error {
+        code: ErrorCode::ServiceConflict,
+        message: "同鍵服務已存活，啟動命令不相容或要求明確啟動".into(),
+        existing: Some(Box::new(scope)),
+    }
+}
+
+fn error(code: ErrorCode, message: impl Into<String>) -> CoreError {
+    CoreError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn io_error(cause: std::io::Error) -> CoreError {
+    error(ErrorCode::StartFailed, cause.to_string())
+}
+
+fn lock_error<T>(_: T) -> CoreError {
+    error(ErrorCode::StartFailed, "同鍵鎖狀態不可用")
+}
+
+/// 避免已確認無效的舊記錄遮蔽外部候選。
+struct EmptyRegistry;
+
+impl Registry for EmptyRegistry {
+    fn get(&self, _: &ServiceKey) -> Result<Option<ScopeSummary>, CoreError> {
+        Ok(None)
+    }
+    fn save(&self, _: &ScopeSummary) -> Result<(), CoreError> {
+        unreachable!()
+    }
+    fn create(&self, _: &ScopeRecord) -> Result<(), CoreError> {
+        unreachable!()
+    }
+}
