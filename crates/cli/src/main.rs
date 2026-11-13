@@ -673,7 +673,17 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
 fn query(endpoint: &Endpoint) -> io::Result<Option<u32>> {
     match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Request::Status) {
         Ok(Response::Status { pid, .. }) => Ok(Some(pid)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // NotFound：端點不存在。ConnectionRefused：daemon 被強制終止後殘留的 Unix socket，
+        // 沒有程序在監聽。兩者都視為 daemon 未運行；是否能安全接手殘留 socket 由 daemon
+        // 啟動時以 lock 檔記錄的 socket 身分判斷，client 不自行刪除。
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
