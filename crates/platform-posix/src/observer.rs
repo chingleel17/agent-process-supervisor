@@ -188,8 +188,134 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use agent_proc_core::evidence::Listener;
     use std::ffi::{c_int, c_void};
     use std::io;
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::ptr;
+
+    // 來源：Apple XNU bsd/sys/proc_info.h、bsd/sys/sysctl.h。
+    const KERN_PROCARGS2: c_int = 49;
+    const PROC_PIDLISTFDS: c_int = 1;
+    const PROC_PIDFDSOCKETINFO: c_int = 3;
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+    const SOCKINFO_TCP: c_int = 2;
+    const TSI_S_LISTEN: c_int = 1;
+    const INI_IPV4: u8 = 1;
+    const INI_IPV6: u8 = 2;
+    const MAX_FD_BYTES: usize = 1024 * 1024;
+
+    // XNU proc_info.h 的 in_sockinfo：兩種位址共用 16 位元組 union，
+    // IPv4 位址位於 in4in6_addr 最後四個位元組。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InAddress {
+        bytes: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct V6Fields {
+        hop_limit: u8,
+        checksum: c_int,
+        interface: u16,
+        hops: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InSockInfo {
+        foreign_port: c_int,
+        local_port: c_int,
+        generation: u64,
+        flags: u32,
+        flow: u32,
+        version: u8,
+        ttl: u8,
+        reserved: u32,
+        foreign_address: InAddress,
+        local_address: InAddress,
+        v4_tos: u8,
+        v6: V6Fields,
+    }
+
+    // 來源：Apple XNU bsd/sys/proc_info.h 的 tcp_sockinfo 與 socket_info.soi_proto。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TcpSockInfo {
+        ip: InSockInfo,
+        state: c_int,
+        timers: [c_int; 4],
+        mss: c_int,
+        flags: u32,
+        reserved: u32,
+        control_block: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union SocketProtocol {
+        tcp: TcpSockInfo,
+        ip: InSockInfo,
+        // 其餘 union 分支可能更大；只讀取 TCP 前綴，不以此型別的大小配置輸出。
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockBufInfo {
+        count: u32,
+        high_water: u32,
+        memory_count: u32,
+        memory_max: u32,
+        low_water: u32,
+        flags: i16,
+        timeout: i16,
+    }
+
+    // 來源：Apple XNU bsd/sys/proc_info.h 的 proc_fileinfo、socket_info、socket_fdinfo。
+    // libc 0.2.191 沒有 socket_fdinfo；這只描述到 TCP union 的可讀前綴。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcFileInfo {
+        open_flags: u32,
+        status: u32,
+        offset: i64,
+        file_type: c_int,
+        guard_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SocketInfo {
+        stat: libc::vinfo_stat,
+        socket: u64,
+        control_block: u64,
+        socket_type: c_int,
+        protocol: c_int,
+        family: c_int,
+        options: i16,
+        linger: i16,
+        state: i16,
+        queue_length: i16,
+        incomplete_queue_length: i16,
+        queue_limit: i16,
+        timeout: i16,
+        error: u16,
+        out_of_band: u32,
+        receive: SockBufInfo,
+        send: SockBufInfo,
+        kind: c_int,
+        reserved: u32,
+        detail: SocketProtocol,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SocketFdPrefix {
+        file: ProcFileInfo,
+        socket: SocketInfo,
+    }
 
     #[link(name = "proc")]
     unsafe extern "C" {
@@ -200,6 +326,202 @@ mod platform {
             buffer: *mut c_void,
             size: c_int,
         ) -> c_int;
+        fn proc_pidfdinfo(
+            pid: c_int,
+            fd: c_int,
+            flavor: c_int,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+    }
+
+    fn reason(error: io::Error) -> MissingReason {
+        match error.raw_os_error() {
+            Some(libc::EPERM | libc::EACCES) => MissingReason::AccessDenied,
+            Some(libc::ESRCH | libc::ENOENT) => MissingReason::ProcessExited,
+            _ => MissingReason::Unavailable(error.to_string()),
+        }
+    }
+
+    fn parse_argv(bytes: &[u8]) -> Result<Vec<String>, MissingReason> {
+        let (count, rest) = bytes
+            .split_at_checked(size_of::<c_int>())
+            .ok_or_else(|| MissingReason::Unavailable("KERN_PROCARGS2 未包含 argc".into()))?;
+        let argc = c_int::from_ne_bytes(count.try_into().unwrap());
+        if argc <= 0 || argc as usize > rest.len() {
+            return Err(MissingReason::Unavailable(
+                "KERN_PROCARGS2 argc 無效".into(),
+            ));
+        }
+        let path_end = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(|| MissingReason::Unavailable("KERN_PROCARGS2 執行檔路徑不完整".into()))?;
+        let mut rest = &rest[path_end + 1..];
+        while rest.first() == Some(&0) {
+            rest = &rest[1..];
+        }
+        let mut args = Vec::with_capacity(argc as usize);
+        for _ in 0..argc {
+            let end = rest
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or_else(|| MissingReason::Unavailable("KERN_PROCARGS2 argv 不完整".into()))?;
+            args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+            rest = &rest[end + 1..];
+        }
+        // 讀完 argc 即停止；其餘位元組是環境變數，不複製或回傳。
+        Ok(args)
+    }
+
+    fn argv(pid: c_int) -> Evidence<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid];
+        for _ in 0..3 {
+            let mut size = 0;
+            if unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    ptr::null_mut(),
+                    &mut size,
+                    ptr::null_mut(),
+                    0,
+                )
+            } != 0
+            {
+                return Evidence::Missing(reason(io::Error::last_os_error()));
+            }
+            if size < size_of::<c_int>() || size > c_int::MAX as usize {
+                return Evidence::Missing(MissingReason::Unavailable(
+                    "KERN_PROCARGS2 長度無效".into(),
+                ));
+            }
+            let mut bytes = vec![0u8; size];
+            let result = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    bytes.as_mut_ptr().cast(),
+                    &mut size,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if result == 0 {
+                return match parse_argv(&bytes[..size]) {
+                    Ok(args) => Evidence::Present(args),
+                    Err(why) => Evidence::Missing(why),
+                };
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOMEM) {
+                return Evidence::Missing(reason(error));
+            }
+        }
+        Evidence::Missing(MissingReason::Unavailable(
+            "KERN_PROCARGS2 大小持續變動".into(),
+        ))
+    }
+
+    fn tcp_address(info: &SocketFdPrefix) -> Option<SocketAddr> {
+        let socket = &info.socket;
+        if socket.kind != SOCKINFO_TCP || socket.protocol != libc::IPPROTO_TCP {
+            return None;
+        }
+        let tcp = unsafe { socket.detail.tcp };
+        if tcp.state != TSI_S_LISTEN {
+            return None;
+        }
+        let port = u16::try_from(tcp.ip.local_port).ok().map(u16::from_be)?;
+        let raw = unsafe { tcp.ip.local_address.bytes };
+        match socket.family {
+            libc::AF_INET if tcp.ip.version & INI_IPV4 != 0 => Some(SocketAddr::from((
+                Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]),
+                port,
+            ))),
+            libc::AF_INET6 if tcp.ip.version & INI_IPV6 != 0 => {
+                Some(SocketAddr::from((Ipv6Addr::from(raw), port)))
+            }
+            _ => None,
+        }
+    }
+
+    fn listeners(pid: c_int) -> Evidence<Vec<Listener>> {
+        let entry_size = size_of::<libc::proc_fdinfo>();
+        for _ in 0..3 {
+            let estimate = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+            if estimate <= 0 {
+                return Evidence::Missing(reason(io::Error::last_os_error()));
+            }
+            let size = (estimate as usize).saturating_add(32 * entry_size);
+            if size > MAX_FD_BYTES {
+                return Evidence::Missing(MissingReason::Unavailable("fd 清單超過上限".into()));
+            }
+            let mut buffer = vec![0u8; size];
+            let read = unsafe {
+                proc_pidinfo(
+                    pid,
+                    PROC_PIDLISTFDS,
+                    0,
+                    buffer.as_mut_ptr().cast(),
+                    size as c_int,
+                )
+            };
+            if read == 0 && matches!(read_info(pid as u32, 3, 136), Ok(_)) {
+                return Evidence::Present(Vec::new());
+            }
+            if read <= 0 {
+                return Evidence::Missing(reason(io::Error::last_os_error()));
+            }
+            if read as usize == size {
+                continue;
+            }
+            if read as usize % entry_size != 0 {
+                return Evidence::Missing(MissingReason::Unavailable("fd 清單長度不完整".into()));
+            }
+            let mut found = Vec::new();
+            for entry in buffer[..read as usize].chunks_exact(entry_size) {
+                let fd = unsafe { ptr::read_unaligned(entry.as_ptr().cast::<libc::proc_fdinfo>()) };
+                if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
+                    continue;
+                }
+                // 真正的 socket_fdinfo union 可能大於 TCP 前綴，配置充足的緩衝區。
+                let mut socket_bytes = vec![0u8; 4096];
+                let length = unsafe {
+                    proc_pidfdinfo(
+                        pid,
+                        fd.proc_fd,
+                        PROC_PIDFDSOCKETINFO,
+                        socket_bytes.as_mut_ptr().cast(),
+                        socket_bytes.len() as c_int,
+                    )
+                };
+                if length <= 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::EBADF)
+                        || error.raw_os_error() == Some(libc::ENOENT)
+                    {
+                        continue; // 快照後關閉的 fd。
+                    }
+                    return Evidence::Missing(reason(error));
+                }
+                if (length as usize) < size_of::<SocketFdPrefix>() {
+                    return Evidence::Missing(MissingReason::Unavailable(
+                        "socket 資料不完整".into(),
+                    ));
+                }
+                let info =
+                    unsafe { ptr::read_unaligned(socket_bytes.as_ptr().cast::<SocketFdPrefix>()) };
+                if let Some(address) = tcp_address(&info) {
+                    found.push(Listener {
+                        pid: pid as u32,
+                        address,
+                    });
+                }
+            }
+            return Evidence::Present(found);
+        }
+        Evidence::Missing(MissingReason::Unavailable("fd 清單持續變動".into()))
     }
 
     fn read_info(pid: u32, flavor: i32, size: usize) -> Result<Vec<u8>, MissingReason> {
@@ -259,9 +581,65 @@ mod platform {
             pid: Evidence::Present(pid),
             start_time,
             cwd,
-            // libproc 無通用 argv API；socket_fdinfo 的 union 布局需依目標 SDK 驗證。
-            argv: Evidence::Missing(MissingReason::Unsupported),
-            listeners: Evidence::Missing(MissingReason::Unsupported),
+            argv: c_int::try_from(pid)
+                .map_or_else(|_| Evidence::Missing(MissingReason::ProcessExited), argv),
+            listeners: c_int::try_from(pid).map_or_else(
+                |_| Evidence::Missing(MissingReason::ProcessExited),
+                listeners,
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn argv_stops_before_environment_and_preserves_empty_argument() {
+            let mut bytes = (3 as c_int).to_ne_bytes().to_vec();
+            bytes
+                .extend_from_slice(b"/bin/app\0\0app\0\0\xe4\xb8\xad\xe6\x96\x87\0SECRET=hidden\0");
+            assert_eq!(parse_argv(&bytes).unwrap(), ["app", "", "中文"]);
+        }
+
+        #[test]
+        fn socket_prefix_matches_xnu_offsets() {
+            assert_eq!(size_of::<InAddress>(), 16);
+            assert_eq!(std::mem::offset_of!(InSockInfo, local_address), 48);
+            assert_eq!(std::mem::offset_of!(TcpSockInfo, state), 80);
+            assert_eq!(std::mem::offset_of!(SocketInfo, detail), 240);
+            assert_eq!(std::mem::offset_of!(SocketFdPrefix, socket), 24);
+        }
+
+        #[test]
+        fn tcp_prefix_decodes_network_order_port_and_both_address_families() {
+            let mut info: SocketFdPrefix = unsafe { std::mem::zeroed() };
+            info.socket.kind = SOCKINFO_TCP;
+            info.socket.protocol = libc::IPPROTO_TCP;
+            let mut tcp: TcpSockInfo = unsafe { std::mem::zeroed() };
+            tcp.state = TSI_S_LISTEN;
+            tcp.ip.local_port = i32::from(5173u16.to_be());
+            tcp.ip.version = INI_IPV4;
+            tcp.ip.local_address = InAddress {
+                bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1],
+            };
+            info.socket.family = libc::AF_INET;
+            info.socket.detail = SocketProtocol { tcp };
+            assert_eq!(
+                tcp_address(&info),
+                Some(SocketAddr::from(([127, 0, 0, 1], 5173)))
+            );
+
+            tcp.ip.version = INI_IPV6;
+            tcp.ip.local_address = InAddress {
+                bytes: Ipv6Addr::LOCALHOST.octets(),
+            };
+            info.socket.family = libc::AF_INET6;
+            info.socket.detail = SocketProtocol { tcp };
+            assert_eq!(
+                tcp_address(&info),
+                Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 5173)))
+            );
         }
     }
 }
