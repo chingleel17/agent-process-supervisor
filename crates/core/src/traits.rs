@@ -15,6 +15,15 @@ pub trait ProcessBackend {
         boundary: &BoundaryReference,
         identity: &ProcessIdentity,
     ) -> Result<ProcessStatus, CoreError>;
+    /// 回傳邊界內目前已驗證身分的程序；不支援盤點的 backend 僅回傳 root。
+    fn members(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        let _ = boundary;
+        Ok(vec![identity.clone()])
+    }
     /// 實作須在停止前重新核對程序身分與邊界。
     fn terminate(
         &self,

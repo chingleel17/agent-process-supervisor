@@ -169,6 +169,28 @@ fn cgroup_members(path: &Path) -> io::Result<Vec<Member>> {
     Ok(all)
 }
 
+pub(super) fn verified_members(
+    parent: Option<&Path>,
+    raw: &str,
+    identity: &ProcessIdentity,
+) -> Result<Vec<ProcessIdentity>, CoreError> {
+    if !state(parent, raw, identity)? {
+        return Ok(Vec::new());
+    }
+    let path = checked_path(parent, raw)?;
+    let list = cgroup_members(&path)
+        .map_err(|cause| error(ErrorCode::BoundaryDegraded, cause.to_string()))?;
+    Ok(list
+        .into_iter()
+        .filter(|member| !member.zombie && member.start_time >= identity.start_time)
+        .map(|member| ProcessIdentity {
+            domain: identity.domain.clone(),
+            pid: member.pid,
+            start_time: member.start_time,
+        })
+        .collect())
+}
+
 fn signal_members(path: &Path, signal: libc::c_int) -> Result<(), CoreError> {
     let list = cgroup_members(path)
         .map_err(|cause| error(ErrorCode::BoundaryDegraded, cause.to_string()))?;

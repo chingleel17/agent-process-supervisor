@@ -633,16 +633,22 @@ impl WindowsJobBackend {
                 }
                 root_present = true;
             }
-            if self.is_holder(pid, process.0, name) {
+            // 成員可能在盤點後立即退出，映像已不可讀時略過該快照成員。
+            let Ok(image) = process_image(process.0) else {
+                continue;
+            };
+            let holder_candidate = pid != identity.pid
+                && image
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&self.holder_executable.to_string_lossy());
+            let holder = holder_candidate && self.is_holder(pid, process.0, name);
+            let console_host = image.file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case("conhost.exe")
+                    || name.eq_ignore_ascii_case("OpenConsole.exe")
+            });
+            if holder {
                 holder_present = true;
-            } else if !process_image(process.0)
-                .map_err(|e| failure(ErrorCode::IdentityUnverified, "無法辨識 Job 成員", e))?
-                .file_name()
-                .is_some_and(|name| {
-                    name.eq_ignore_ascii_case("conhost.exe")
-                        || name.eq_ignore_ascii_case("OpenConsole.exe")
-                })
-            {
+            } else if !console_host && !holder_candidate {
                 result.status = ProcessStatus::Running;
             }
             result.members.push(ProcessIdentity {
@@ -682,6 +688,39 @@ impl WindowsJobBackend {
 }
 
 impl ProcessBackend for WindowsJobBackend {
+    fn members(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        let mut verified = Vec::new();
+        for member in self.inspect_boundary(boundary, identity)?.members {
+            let Ok(process) = Handle::new(unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, member.pid)
+            }) else {
+                continue;
+            };
+            if created(process.0).ok() != Some(member.start_time) {
+                continue;
+            }
+            let Ok(image) = process_image(process.0) else {
+                continue;
+            };
+            let holder_candidate = member.pid != identity.pid
+                && image
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&self.holder_executable.to_string_lossy());
+            let console_host = image.file_name().is_some_and(|file| {
+                file.eq_ignore_ascii_case("conhost.exe")
+                    || file.eq_ignore_ascii_case("OpenConsole.exe")
+            });
+            if !holder_candidate && !console_host {
+                verified.push(member);
+            }
+        }
+        Ok(verified)
+    }
+
     fn spawn(&self, request: &SpawnRequest) -> Result<SpawnedProcess, CoreError> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -763,13 +802,8 @@ impl ProcessBackend for WindowsJobBackend {
                 .map_err(|e| failure(ErrorCode::BoundaryDegraded, "重新盤點 Job 失敗", e))?
                 .iter()
                 .all(|&pid| {
-                    inspected.members.iter().any(|member| {
-                        member.pid == pid
-                            && Handle::new(unsafe {
-                                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-                            })
-                            .is_ok_and(|process| self.is_holder(pid, process.0, name))
-                    })
+                    Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+                        .is_ok_and(|process| self.is_holder(pid, process.0, name))
                 })
             {
                 break;

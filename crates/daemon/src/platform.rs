@@ -266,30 +266,51 @@ impl crate::coordinator::PortProbe for SystemPortProbe {
         &self,
         _domain: &agent_proc_core::types::ExecutionDomain,
         port: u16,
-    ) -> Result<Option<u32>, CoreError> {
+    ) -> Result<Evidence<Option<u32>>, CoreError> {
         #[cfg(windows)]
         {
             match default_observer().listeners() {
-                Evidence::Present(listeners) => Ok(listeners
-                    .iter()
-                    .find(|listener| listener.address.port() == port)
-                    .map(|listener| listener.pid)),
-                Evidence::Missing(_) => Ok(None),
+                Evidence::Present(listeners) => Ok(Evidence::Present(
+                    listeners
+                        .iter()
+                        .find(|listener| listener.address.port() == port)
+                        .map(|listener| listener.pid),
+                )),
+                Evidence::Missing(reason) => Ok(Evidence::Missing(reason)),
             }
         }
         #[cfg(unix)]
         {
-            let observer = default_observer();
-            for pid in system::process_ids().map_err(platform_error)? {
-                if let Evidence::Present(listeners) = observer.observe(pid).listeners
-                    && listeners
-                        .iter()
-                        .any(|listener| listener.address.port() == port)
-                {
-                    return Ok(Some(pid));
-                }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = port;
+                return Ok(Evidence::Missing(MissingReason::Unsupported));
             }
-            Ok(None)
+            #[cfg(not(target_os = "macos"))]
+            {
+                let observer = default_observer();
+                let mut missing_reason = None;
+                let pids = match system::process_ids() {
+                    Ok(pids) => pids,
+                    Err(error) => return Ok(Evidence::Missing(missing(error))),
+                };
+                for pid in pids {
+                    match observer.observe(pid).listeners {
+                        Evidence::Present(listeners)
+                            if listeners
+                                .iter()
+                                .any(|listener| listener.address.port() == port) =>
+                        {
+                            return Ok(Evidence::Present(Some(pid)));
+                        }
+                        Evidence::Missing(reason) if reason != MissingReason::ProcessExited => {
+                            missing_reason = Some(reason);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(missing_reason.map_or(Evidence::Present(None), Evidence::Missing))
+            }
         }
     }
 }
