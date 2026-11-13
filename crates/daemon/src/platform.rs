@@ -279,14 +279,9 @@ impl crate::coordinator::PortProbe for SystemPortProbe {
                 Evidence::Missing(reason) => Ok(Evidence::Missing(reason)),
             }
         }
+        // Linux 讀 /proc，macOS 以 libproc 列舉 socket fd；兩者都由 PosixObserver 提供 listener。
         #[cfg(unix)]
         {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = port;
-                return Ok(Evidence::Missing(MissingReason::Unsupported));
-            }
-            #[cfg(not(target_os = "macos"))]
             {
                 let observer = default_observer();
                 let mut missing_reason = None;
