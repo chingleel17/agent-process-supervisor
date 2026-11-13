@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agent_proc_core::surface::{SurfaceKind, SurfaceReference};
 use agent_proc_core::{
     BoundaryQuality, BoundaryReference, ErrorCode, ExecutionDomain, OwnerStatus, Ownership,
-    ProcessStatus, ProjectId, Readiness, Registry, ScopeId, ScopeSummary, ServiceKey,
-    SurfaceStatus,
+    ProcessStatus, ProjectId, Readiness, Registry, ScopeEvent, ScopeId, ScopeLaunch, ScopeSummary,
+    ServiceKey, SurfaceStatus,
 };
 use agent_proc_registry_sqlite::{ScopeRecord, SqliteRegistry};
 use rusqlite::{Connection, params};
@@ -267,4 +268,181 @@ fn uses_wal_and_updates_the_same_database_file() {
     drop(registry);
     let header = std::fs::read(&database.path).unwrap();
     assert_eq!(&header[..16], b"SQLite format 3\0");
+}
+
+#[test]
+fn trait_queries_distinguish_projects_and_prefer_live_records() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let mut old = record("old", "project-a", "web");
+    old.summary.process_status = ProcessStatus::Stopped;
+    let current = record("current", "project-a", "web");
+    let other = record("other", "project-b", "web");
+    registry.create(&old).unwrap();
+    registry.create(&current).unwrap();
+    registry.create(&other).unwrap();
+
+    assert_eq!(
+        Registry::find(&registry, &old.summary.scope_id).unwrap(),
+        Some(old.clone())
+    );
+    assert_eq!(
+        Registry::get_record(&registry, &current.summary.service_key).unwrap(),
+        Some(current.clone())
+    );
+    assert_eq!(
+        Registry::get_record(&registry, &other.summary.service_key).unwrap(),
+        Some(other.clone())
+    );
+    assert_eq!(
+        Registry::get(&registry, &current.summary.service_key).unwrap(),
+        Some(current.summary)
+    );
+    assert!(
+        Registry::find(&registry, &ScopeId("missing".into()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        Registry::get_record(&registry, &scope("missing", "project-c", "web").service_key)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn list_filters_project_and_orders_all_history_stably() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let b = record("b", "project-b", "web");
+    let mut a_old = record("a-old", "project-a", "web");
+    a_old.summary.process_status = ProcessStatus::Stopped;
+    let a_api = record("a-api", "project-a", "api");
+    let a_new = record("a-new", "project-a", "web");
+    for item in [&b, &a_old, &a_api, &a_new] {
+        registry.create(item).unwrap();
+    }
+    let ids = |items: Vec<ScopeSummary>| {
+        items
+            .into_iter()
+            .map(|item| item.scope_id.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(registry.list(None).unwrap()),
+        ["a-api", "a-old", "a-new", "b"]
+    );
+    assert_eq!(
+        ids(registry.list(Some(&ProjectId("project-a".into()))).unwrap()),
+        ["a-api", "a-old", "a-new"]
+    );
+    assert_eq!(
+        ids(registry.list(Some(&ProjectId("project-b".into()))).unwrap()),
+        ["b"]
+    );
+    assert!(
+        registry
+            .list(Some(&ProjectId("missing".into())))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        ids(registry.list(None).unwrap()),
+        ["a-api", "a-old", "a-new", "b"]
+    );
+}
+
+#[test]
+fn launch_round_trips_updates_and_returns_none_when_missing() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let original = record("first", "project-a", "web");
+    registry.create(&original).unwrap();
+    assert!(
+        registry
+            .get_launch(&original.summary.scope_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        registry
+            .get_launch(&ScopeId("missing".into()))
+            .unwrap()
+            .is_none()
+    );
+    let mut launch = ScopeLaunch {
+        scope_id: original.summary.scope_id.clone(),
+        argv_redacted: vec!["server".into(), "--token=[REDACTED]".into()],
+        cwd: "C:/workspace/project-a".into(),
+        log_path: Some("C:/state/logs/first.log".into()),
+        root_pid: Some(456),
+        surface: SurfaceReference {
+            kind: SurfaceKind::Herdr,
+            workspace_id: Some("workspace-1".into()),
+            pane_id: Some("pane-1".into()),
+            boundary_quality: BoundaryQuality::Degraded,
+        },
+    };
+    registry.save_launch(&launch).unwrap();
+    assert_eq!(
+        registry.get_launch(&launch.scope_id).unwrap(),
+        Some(launch.clone())
+    );
+    launch.log_path = None;
+    launch.root_pid = None;
+    registry.save_launch(&launch).unwrap();
+    assert_eq!(
+        registry.get_launch(&launch.scope_id).unwrap(),
+        Some(launch.clone())
+    );
+    let connection = Connection::open(&database.path).unwrap();
+    let (argv, surface): (String, String) = connection
+        .query_row(
+            "SELECT argv_redacted_json, surface_json FROM scope_launch WHERE scope_id = ?1",
+            [&launch.scope_id.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&argv).unwrap(),
+        launch.argv_redacted
+    );
+    assert_eq!(
+        serde_json::from_str::<SurfaceReference>(&surface).unwrap(),
+        launch.surface
+    );
+    drop(connection);
+    drop(registry);
+    let reopened = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    assert_eq!(reopened.get_launch(&launch.scope_id).unwrap(), Some(launch));
+}
+
+#[test]
+fn append_event_writes_existing_event_table_with_source_and_time() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let original = record("first", "project-a", "web");
+    registry.create(&original).unwrap();
+    let event = ScopeEvent {
+        scope_id: original.summary.scope_id,
+        kind: "started".into(),
+        source: "cli".into(),
+        details: "已遮罩的啟動內容".into(),
+    };
+    registry.append_event(&event).unwrap();
+    let connection = Connection::open(&database.path).unwrap();
+    let (scope_id, occurred_at, kind, details): (String, String, String, String) = connection
+        .query_row(
+            "SELECT scope_id, occurred_at, event_kind, details_json FROM event",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(scope_id, event.scope_id.0);
+    assert_eq!(kind, event.kind);
+    assert!(occurred_at.ends_with('Z'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&details).unwrap(),
+        serde_json::json!({"source": "cli", "details": "已遮罩的啟動內容"})
+    );
 }
