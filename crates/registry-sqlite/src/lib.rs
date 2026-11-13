@@ -4,12 +4,15 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use agent_proc_core::{CoreError, ErrorCode, Registry, ScopeId, ScopeSummary, ServiceKey};
+use agent_proc_core::{
+    CoreError, ErrorCode, ProjectId, Registry, ScopeEvent, ScopeId, ScopeLaunch, ScopeSummary,
+    ServiceKey,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
     CREATE TABLE project (
@@ -69,6 +72,27 @@ const SCHEMA_V1: &str = "
 ";
 
 const SCHEMA_V2: &str = "ALTER TABLE scope ADD COLUMN boot_id TEXT;";
+const SCHEMA_V3: &str = "
+    CREATE TABLE scope_launch (
+        scope_id TEXT PRIMARY KEY REFERENCES scope(scope_id) ON DELETE CASCADE,
+        argv_redacted_json TEXT NOT NULL CHECK(json_valid(argv_redacted_json)),
+        cwd TEXT NOT NULL,
+        log_path TEXT,
+        root_pid INTEGER,
+        surface_json TEXT NOT NULL CHECK(json_valid(surface_json))
+    );
+";
+
+const SERVICE_KEY_PREDICATE: &str =
+    "project_id = ?1 AND execution_domain = ?2 AND service_name = ?3
+    ORDER BY CASE WHEN process_status IN ('CREATED', 'STARTING', 'RUNNING', 'STOPPING', 'UNKNOWN')
+        THEN 0 ELSE 1 END, rowid DESC LIMIT 1";
+
+const SCOPE_COLUMNS: &str =
+    "scope_id, project_id, execution_domain, service_name, argv_fingerprint,
+    started_by_session_id, process_status, owner_status, surface_status, readiness,
+    ownership, host_surface, boundary_quality, boundary_reference, boundary_verified,
+    pid_start_time, last_verified, declared_port, actual_port, port_drifted";
 
 pub use agent_proc_core::ScopeRecord;
 
@@ -214,15 +238,7 @@ impl SqliteRegistry {
 
 impl Registry for SqliteRegistry {
     fn get(&self, key: &ServiceKey) -> Result<Option<ScopeSummary>, CoreError> {
-        let connection = self.connection()?;
-        load_record(
-            &connection,
-            "project_id = ?1 AND execution_domain = ?2 AND service_name = ?3
-             ORDER BY CASE WHEN process_status IN ('CREATED', 'STARTING', 'RUNNING', 'STOPPING', 'UNKNOWN')
-                 THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
-            [&key.project.0, &key.domain.0, &key.service_name],
-        )
-        .map(|record| record.map(|record| record.summary))
+        <Self as Registry>::get_record(self, key).map(|record| record.map(|record| record.summary))
     }
 
     fn create(&self, record: &ScopeRecord) -> Result<(), CoreError> {
@@ -247,6 +263,97 @@ impl Registry for SqliteRegistry {
                 },
                 &self.boot_id,
             )
+        })
+    }
+
+    fn get_record(&self, key: &ServiceKey) -> Result<Option<ScopeRecord>, CoreError> {
+        let connection = self.connection()?;
+        load_record(
+            &connection,
+            SERVICE_KEY_PREDICATE,
+            [&key.project.0, &key.domain.0, &key.service_name],
+        )
+    }
+
+    fn find(&self, scope_id: &ScopeId) -> Result<Option<ScopeRecord>, CoreError> {
+        SqliteRegistry::get_record(self, scope_id)
+    }
+
+    fn list(&self, project: Option<&ProjectId>) -> Result<Vec<ScopeSummary>, CoreError> {
+        let connection = self.connection()?;
+        let sql = format!(
+            "SELECT {SCOPE_COLUMNS} FROM scope
+             WHERE (?1 IS NULL OR project_id = ?1)
+             ORDER BY project_id, service_name, scope.rowid"
+        );
+        let mut statement = connection.prepare(&sql).map_err(database_error)?;
+        let rows = statement
+            .query_map(params![project.map(|id| &id.0)], read_raw_scope)
+            .map_err(database_error)?;
+        rows.map(|row| decode_record(row.map_err(database_error)?).map(|record| record.summary))
+            .collect()
+    }
+
+    fn save_launch(&self, launch: &ScopeLaunch) -> Result<(), CoreError> {
+        let argv = serde_json::to_string(&launch.argv_redacted).map_err(json_error)?;
+        let surface = serde_json::to_string(&launch.surface).map_err(json_error)?;
+        self.with_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO scope_launch(scope_id, argv_redacted_json, cwd, log_path, root_pid, surface_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(scope_id) DO UPDATE SET argv_redacted_json = excluded.argv_redacted_json,
+                     cwd = excluded.cwd, log_path = excluded.log_path, root_pid = excluded.root_pid,
+                     surface_json = excluded.surface_json",
+                params![launch.scope_id.0, argv, launch.cwd, launch.log_path, launch.root_pid, surface],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    fn get_launch(&self, scope_id: &ScopeId) -> Result<Option<ScopeLaunch>, CoreError> {
+        let connection = self.connection()?;
+        let row: Option<RawLaunch> = connection
+            .query_row(
+                "SELECT argv_redacted_json, cwd, log_path, root_pid, surface_json
+                 FROM scope_launch WHERE scope_id = ?1",
+                [&scope_id.0],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(database_error)?;
+        row.map(|(argv, cwd, log_path, root_pid, surface)| {
+            Ok(ScopeLaunch {
+                scope_id: scope_id.clone(),
+                argv_redacted: serde_json::from_str(&argv).map_err(json_error)?,
+                cwd,
+                log_path,
+                root_pid,
+                surface: serde_json::from_str(&surface).map_err(json_error)?,
+            })
+        })
+        .transpose()
+    }
+
+    fn append_event(&self, event: &ScopeEvent) -> Result<(), CoreError> {
+        let details = serde_json::json!({"source": event.source, "details": event.details});
+        let details = serde_json::to_string(&details).map_err(json_error)?;
+        self.with_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO event(scope_id, occurred_at, event_kind, details_json)
+                 VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2, ?3)",
+                params![event.scope_id.0, event.kind, details],
+            )
+            .map_err(database_error)?;
+            Ok(())
         })
     }
 }
@@ -277,6 +384,9 @@ fn migrate(connection: &mut Connection) -> Result<(), CoreError> {
     }
     if version < 2 {
         tx.execute_batch(SCHEMA_V2).map_err(database_error)?;
+    }
+    if version < 3 {
+        tx.execute_batch(SCHEMA_V3).map_err(database_error)?;
     }
     tx.execute(
         "UPDATE schema_version SET version = ?1 WHERE singleton = 1",
@@ -382,104 +492,103 @@ type RawScope = (
     bool,
 );
 
+type RawLaunch = (String, String, Option<String>, Option<u32>, String);
+
 fn load_record<const N: usize>(
     connection: &Connection,
     predicate: &str,
     values: [&String; N],
 ) -> Result<Option<ScopeRecord>, CoreError> {
-    let sql = format!(
-        "SELECT scope_id, project_id, execution_domain, service_name, argv_fingerprint,
-                started_by_session_id, process_status, owner_status, surface_status, readiness,
-                ownership, host_surface, boundary_quality, boundary_reference, boundary_verified,
-                pid_start_time, last_verified, declared_port, actual_port, port_drifted
-         FROM scope WHERE {predicate}"
-    );
+    let sql = format!("SELECT {SCOPE_COLUMNS} FROM scope WHERE {predicate}");
     let raw: Option<RawScope> = connection
-        .query_row(&sql, rusqlite::params_from_iter(values), |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-                row.get(11)?,
-                row.get(12)?,
-                row.get(13)?,
-                row.get(14)?,
-                row.get(15)?,
-                row.get(16)?,
-                row.get(17)?,
-                row.get(18)?,
-                row.get(19)?,
-            ))
-        })
+        .query_row(&sql, rusqlite::params_from_iter(values), read_raw_scope)
         .optional()
         .map_err(database_error)?;
-    raw.map(|raw| {
-        let (
-            id,
-            project,
-            domain,
-            service_name,
-            argv_fingerprint,
-            session,
-            process,
-            owner,
-            surface,
-            readiness,
-            ownership,
+    raw.map(decode_record).transpose()
+}
+
+fn read_raw_scope(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawScope> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
+    ))
+}
+
+fn decode_record(raw: RawScope) -> Result<ScopeRecord, CoreError> {
+    let (
+        id,
+        project,
+        domain,
+        service_name,
+        argv_fingerprint,
+        session,
+        process,
+        owner,
+        surface,
+        readiness,
+        ownership,
+        host_surface,
+        quality,
+        boundary,
+        verified,
+        start_time,
+        last_verified,
+        declared_port,
+        actual_port,
+        drifted,
+    ) = raw;
+    Ok(ScopeRecord {
+        summary: ScopeSummary {
+            scope_id: ScopeId(id),
+            service_key: ServiceKey {
+                project: agent_proc_core::ProjectId(project),
+                domain: agent_proc_core::ExecutionDomain(domain),
+                service_name,
+            },
+            process_status: decode(process)?,
+            owner_status: decode(owner)?,
+            surface_status: decode(surface)?,
+            readiness: decode(readiness)?,
             host_surface,
-            quality,
-            boundary,
-            verified,
-            start_time,
-            last_verified,
+            ownership: decode(ownership)?,
+            boundary_quality: decode(quality)?,
+            boundary_reference: boundary
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .map_err(json_error)?,
+            boundary_verified: verified,
             declared_port,
             actual_port,
-            drifted,
-        ) = raw;
-        Ok(ScopeRecord {
-            summary: ScopeSummary {
-                scope_id: ScopeId(id),
-                service_key: ServiceKey {
-                    project: agent_proc_core::ProjectId(project),
-                    domain: agent_proc_core::ExecutionDomain(domain),
-                    service_name,
-                },
-                process_status: decode(process)?,
-                owner_status: decode(owner)?,
-                surface_status: decode(surface)?,
-                readiness: decode(readiness)?,
-                host_surface,
-                ownership: decode(ownership)?,
-                boundary_quality: decode(quality)?,
-                boundary_reference: boundary
-                    .map(|json| serde_json::from_str(&json))
-                    .transpose()
-                    .map_err(json_error)?,
-                boundary_verified: verified,
-                declared_port,
-                actual_port,
-                port_drifted: drifted,
-                started_by_session_id: session,
-                last_verified,
-            },
-            argv_fingerprint,
-            pid_start_time: start_time
-                .map(|value| {
-                    u64::try_from(value)
-                        .map_err(|_| error(ErrorCode::InvalidRequest, "無效的程序啟動時間"))
-                })
-                .transpose()?,
-        })
+            port_drifted: drifted,
+            started_by_session_id: session,
+            last_verified,
+        },
+        argv_fingerprint,
+        pid_start_time: start_time
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| error(ErrorCode::InvalidRequest, "無效的程序啟動時間"))
+            })
+            .transpose()?,
     })
-    .transpose()
 }
 
 fn encode(value: &impl Serialize) -> Result<String, CoreError> {
@@ -550,7 +659,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(fingerprint, "hash");
         assert!(boot_id.is_none());
         migrate(&mut connection).unwrap();
@@ -584,5 +693,81 @@ mod tests {
             .unwrap();
         assert_eq!((version, name.as_str()), (1, "existing"));
         assert!(connection.prepare("SELECT boot_id FROM scope").is_err());
+    }
+
+    #[test]
+    fn failed_version_three_migration_preserves_version_two_data() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA_V1).unwrap();
+        connection.execute_batch(SCHEMA_V2).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version(singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+                 INSERT INTO schema_version VALUES (1, 2);
+                 INSERT INTO project VALUES ('existing');
+                 CREATE TABLE scope_launch (conflicting TEXT);",
+            )
+            .unwrap();
+        assert!(migrate(&mut connection).is_err());
+        let version: i64 = connection
+            .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+            .unwrap();
+        let project: String = connection
+            .query_row("SELECT project_id FROM project", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(project, "existing");
+        assert!(connection.prepare("SELECT boot_id FROM scope").is_ok());
+    }
+
+    #[test]
+    fn upgrades_version_two_without_losing_records_or_readiness() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA_V1).unwrap();
+        connection.execute_batch(SCHEMA_V2).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_version(singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+                 INSERT INTO schema_version VALUES (1, 2);
+                 INSERT INTO project VALUES ('project');
+                 INSERT INTO scope(scope_id, project_id, execution_domain, service_name, argv_fingerprint,
+                     process_status, owner_status, surface_status, readiness, ownership, host_surface,
+                     boundary_quality, boot_id)
+                 VALUES ('old', 'project', 'local', 'web', 'hash', 'STOPPED', 'UNKNOWN',
+                     'ACTIVE', 'UNHEALTHY', 'MANAGED', 'managed', 'VERIFIED', 'boot-a');",
+            )
+            .unwrap();
+
+        migrate(&mut connection).unwrap();
+        let (version, record) = (
+            connection
+                .query_row("SELECT version FROM schema_version", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            load_record(&connection, "scope_id = ?1", [&"old".to_owned()])
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(version, 3);
+        assert_eq!(record.argv_fingerprint, "hash");
+        assert_eq!(
+            record.summary.readiness,
+            agent_proc_core::Readiness::Unhealthy
+        );
+        let boot: String = connection
+            .query_row(
+                "SELECT boot_id FROM scope WHERE scope_id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(boot, "boot-a");
+        assert!(
+            connection
+                .prepare("SELECT surface_json FROM scope_launch")
+                .is_ok()
+        );
+        migrate(&mut connection).unwrap();
     }
 }
