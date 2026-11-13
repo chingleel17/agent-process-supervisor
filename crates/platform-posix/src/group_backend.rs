@@ -3,12 +3,13 @@
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io;
-#[cfg(target_os = "linux")]
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -239,6 +240,106 @@ fn command_for(
     Ok(command)
 }
 
+fn spawn_identified(
+    mut command: Command,
+    #[cfg(target_os = "linux")] cgroup_fd: Option<libc::c_int>,
+    observe_start: impl FnOnce(u32) -> Option<u64>,
+) -> Result<(Child, u64), CoreError> {
+    let (mut parent, child_channel) =
+        UnixStream::pair().map_err(|cause| system_error("建立啟動握手通道失敗", cause))?;
+    let parent_fd = parent.as_raw_fd();
+    let child_fd = child_channel.as_raw_fd();
+    // spawn 會等待 exec；由另一條執行緒呼叫，父執行緒才能在 exec 前讀取身分並放行。
+    // pre_exec 只使用 close、setsid、getpid、read、write 及既有的 cgroup write。
+    unsafe {
+        command.pre_exec(move || {
+            libc::close(parent_fd);
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = cgroup_fd {
+                linux::join_child(fd)?;
+            }
+            let pid = libc::getpid();
+            if libc::write(child_fd, (&raw const pid).cast(), size_of::<libc::pid_t>())
+                != size_of::<libc::pid_t>() as isize
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut release = 0u8;
+            if libc::read(child_fd, (&raw mut release).cast(), 1) != 1 || release != 1 {
+                return Err(io::Error::from_raw_os_error(libc::EPIPE));
+            }
+            Ok(())
+        });
+    }
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let result = command.spawn();
+            // exec 失敗時關閉通道，讓父執行緒的 read_exact 不會永遠等待。
+            drop(child_channel);
+            result
+        });
+        let identified = (|| -> io::Result<u64> {
+            let mut pid_bytes = [0u8; size_of::<libc::pid_t>()];
+            parent.read_exact(&mut pid_bytes)?;
+            let pid = libc::pid_t::from_ne_bytes(pid_bytes);
+            if pid <= 1 {
+                return Err(io::Error::other("子程序回報的 PID 無效"));
+            }
+            let Some(start) = observe_start(pid as u32) else {
+                return Err(io::Error::other("啟動前無法讀取 root start time"));
+            };
+            if start == 0 {
+                return Err(io::Error::other("root start time 無效"));
+            }
+            parent.write_all(&[1])?;
+            Ok(start)
+        })();
+        if identified.is_err() {
+            // EOF 讓尚未 exec 的子程序直接失敗，不能遺留未確認身分的服務。
+            let _ = parent.shutdown(Shutdown::Write);
+        }
+        let spawned = worker.join().expect("啟動執行緒不應 panic");
+        match (identified, spawned) {
+            (Ok(start), Ok(child)) => Ok((child, start)),
+            (Err(cause), Ok(mut child)) => {
+                // 只對本次新建且仍由 Child 持有 PID 的 session 送訊號。
+                let signaled = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                let signal_error = (signaled != 0).then(io::Error::last_os_error);
+                let waited = child.wait();
+                if let Some(problem) =
+                    signal_error.filter(|err| err.raw_os_error() != Some(libc::ESRCH))
+                {
+                    return Err(error(
+                        ErrorCode::CleanupIncomplete,
+                        format!("回收新建程序群組失敗：{problem}"),
+                    ));
+                }
+                if let Err(problem) = waited {
+                    return Err(error(
+                        ErrorCode::CleanupIncomplete,
+                        format!("回收 root 失敗：{problem}"),
+                    ));
+                }
+                Err(error(
+                    ErrorCode::IdentityUnverified,
+                    format!("啟動身分握手失敗：{cause}"),
+                ))
+            }
+            (Err(cause), Err(spawn_error)) if cause.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(system_error("啟動服務失敗", spawn_error))
+            }
+            (Err(cause), Err(_)) => Err(error(
+                ErrorCode::IdentityUnverified,
+                format!("啟動身分握手失敗：{cause}"),
+            )),
+            (Ok(_), Err(cause)) => Err(system_error("啟動服務失敗", cause)),
+        }
+    })
+}
+
 impl ProcessBackend for PosixBackend {
     fn spawn(&self, request: &SpawnRequest) -> Result<SpawnedProcess, CoreError> {
         let (program, args) = request
@@ -251,7 +352,7 @@ impl ProcessBackend for PosixBackend {
             .mode(0o600)
             .open(&request.log_path)
             .map_err(|cause| system_error("建立專屬日誌失敗", cause))?;
-        let mut command = command_for(request, program, args, &log)?;
+        let command = command_for(request, program, args, &log)?;
 
         #[cfg(target_os = "linux")]
         let cgroup = self
@@ -260,58 +361,47 @@ impl ProcessBackend for PosixBackend {
             .and_then(|parent| linux::prepare(parent).ok());
         #[cfg(target_os = "linux")]
         let cgroup_fd = cgroup.as_ref().map(|(_, file)| file.as_raw_fd());
-        // fork 後只執行 libc 的 async-signal-safe 呼叫；cgroup 的 fd 在 exec 時自動關閉。
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(fd) = cgroup_fd {
-                    linux::join_child(fd)?;
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn();
+        let child = spawn_identified(
+            command,
+            #[cfg(target_os = "linux")]
+            cgroup_fd,
+            |pid| match PosixObserver.observe(pid).start_time {
+                Evidence::Present(start) => Some(start),
+                Evidence::Missing(_) => None,
+            },
+        );
         #[cfg(target_os = "linux")]
         let mut child = child;
         #[cfg(target_os = "linux")]
-        let fallback_used = child.is_err() && cgroup.is_some();
+        let fallback_used = cgroup.is_some()
+            && child
+                .as_ref()
+                .is_err_and(|cause| cause.code == ErrorCode::BoundaryDegraded);
         #[cfg(target_os = "linux")]
         if fallback_used {
             if let Some((path, _)) = &cgroup {
                 let _ = fs::remove_dir(path);
             }
-            let mut fallback = command_for(request, program, args, &log)?;
-            unsafe {
-                fallback.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            child = fallback.spawn();
+            let fallback = command_for(request, program, args, &log)?;
+            child = spawn_identified(fallback, None, |pid| {
+                match PosixObserver.observe(pid).start_time {
+                    Evidence::Present(start) => Some(start),
+                    Evidence::Missing(_) => None,
+                }
+            });
         }
-        let child = child.map_err(|cause| system_error("啟動服務失敗", cause))?;
+        let (child, start_time) = match child {
+            Ok(spawned) => spawned,
+            Err(cause) => {
+                #[cfg(target_os = "linux")]
+                if let Some((path, _)) = &cgroup {
+                    let _ = fs::remove_dir(path);
+                }
+                return Err(cause);
+            }
+        };
         let pid = child.id();
         // 不保留 Child；daemon／client 離開不會停止服務。
-        drop(child);
-        let mut start_time = None;
-        for _ in 0..50 {
-            if let Evidence::Present(value) = PosixObserver.observe(pid).start_time {
-                start_time = Some(value);
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let start_time = start_time.ok_or_else(|| {
-            error(
-                ErrorCode::IdentityUnverified,
-                "啟動後無法讀取 root start time",
-            )
-        })?;
         let identity = ProcessIdentity {
             domain: request.service_key.domain.clone(),
             pid,
@@ -404,5 +494,37 @@ impl ProcessBackend for PosixBackend {
                 "不支援的 POSIX boundary",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn unverified_start_never_executes_child() {
+        let pid = Cell::new(0);
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        let result = spawn_identified(
+            command,
+            #[cfg(target_os = "linux")]
+            None,
+            |child_pid| {
+                pid.set(child_pid);
+                None
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(CoreError {
+                code: ErrorCode::IdentityUnverified,
+                ..
+            })
+        ));
+        assert!(pid.get() > 1);
+        assert_eq!(unsafe { libc::kill(pid.get() as libc::pid_t, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }
