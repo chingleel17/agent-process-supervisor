@@ -1,6 +1,6 @@
 //! 受限於目前使用者的本機 IPC 與版本化訊息框架。
 
-#[allow(unused_imports)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(any(windows, target_os = "macos"))]
@@ -10,10 +10,11 @@ use std::time::Duration;
 #[cfg(windows)]
 use std::time::Instant;
 
+use agent_proc_core::protocol::{Request, RequestHandler, Response};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_FRAME: usize = 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
@@ -140,25 +141,9 @@ unsafe extern "C" {
 pub enum Message {
     Hello { version: u32 },
     Welcome { version: u32 },
-    Request { operation: Operation },
-    Reply { result: ResultKind },
+    Request { request: Request },
+    Reply { response: Response },
     Error { code: String, message: String },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Operation {
-    Ping,
-    Status,
-    Shutdown,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ResultKind {
-    Pong,
-    Status { pid: u32, version: u32 },
-    Shutdown,
 }
 
 pub fn send(stream: &mut impl Write, message: &Message) -> io::Result<()> {
@@ -186,20 +171,36 @@ pub fn receive(stream: &mut impl Read) -> io::Result<Message> {
     serde_json::from_slice(&data).map_err(io::Error::other)
 }
 
-pub fn call(endpoint: &Endpoint, version: u32, operation: Operation) -> io::Result<ResultKind> {
+pub fn call(endpoint: &Endpoint, version: u32, request: Request) -> io::Result<Response> {
     // 外部端點即使接收連線但不回應，client 也必須有界結束。
+    let timeout = if matches!(request, Request::Ensure(_)) {
+        Duration::from_millis(agent_proc_core::protocol::DEFAULT_READINESS_TIMEOUT_MS)
+            + IO_TIMEOUT
+            + Duration::from_secs(2)
+    } else {
+        IO_TIMEOUT + Duration::from_millis(500)
+    };
     let endpoint = endpoint.clone();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let _ = sender.send(call_inner(&endpoint, version, operation));
+        let _ = sender.send(call_inner(&endpoint, version, request, timeout));
     });
     receiver
-        .recv_timeout(IO_TIMEOUT + Duration::from_millis(500))
+        .recv_timeout(timeout)
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC 回應逾時"))?
 }
 
-fn call_inner(endpoint: &Endpoint, version: u32, operation: Operation) -> io::Result<ResultKind> {
+fn call_inner(
+    endpoint: &Endpoint,
+    version: u32,
+    request: Request,
+    timeout: Duration,
+) -> io::Result<Response> {
     let mut stream = connect(endpoint)?;
+    #[cfg(unix)]
+    stream.set_read_timeout(Some(timeout))?;
+    #[cfg(windows)]
+    let _ = timeout; // Windows 同步 named pipe 由外層有界等待。
     send(&mut stream, &Message::Hello { version })?;
     match receive(&mut stream)? {
         Message::Welcome { version: server } if server == version => {}
@@ -216,9 +217,9 @@ fn call_inner(endpoint: &Endpoint, version: u32, operation: Operation) -> io::Re
             ));
         }
     }
-    send(&mut stream, &Message::Request { operation })?;
+    send(&mut stream, &Message::Request { request })?;
     match receive(&mut stream)? {
-        Message::Reply { result } => Ok(result),
+        Message::Reply { response } => Ok(response),
         Message::Error { code, message } => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{code}: {message}"),
@@ -281,7 +282,7 @@ pub fn connect(endpoint: &Endpoint) -> io::Result<Stream> {
 }
 
 /// 首個回合先確認版本，否則絕不執行命令。
-pub fn serve_connection(stream: &mut Stream) -> io::Result<bool> {
+pub fn serve_connection(stream: &mut Stream, handler: &dyn RequestHandler) -> io::Result<bool> {
     let Message::Hello { version } = receive(stream)? else {
         send(
             stream,
@@ -308,7 +309,7 @@ pub fn serve_connection(stream: &mut Stream) -> io::Result<bool> {
             version: PROTOCOL_VERSION,
         },
     )?;
-    let Message::Request { operation } = receive(stream)? else {
+    let Message::Request { request } = receive(stream)? else {
         send(
             stream,
             &Message::Error {
@@ -318,18 +319,19 @@ pub fn serve_connection(stream: &mut Stream) -> io::Result<bool> {
         )?;
         return Ok(false);
     };
-    let (result, shutdown) = match operation {
-        Operation::Ping => (ResultKind::Pong, false),
-        Operation::Status => (
-            ResultKind::Status {
+    let (response, shutdown) = match request {
+        Request::Ping => (Response::Pong, false),
+        Request::Status => (
+            Response::Status {
                 pid: std::process::id(),
-                version: PROTOCOL_VERSION,
+                protocol_version: PROTOCOL_VERSION,
             },
             false,
         ),
-        Operation::Shutdown => (ResultKind::Shutdown, true),
+        Request::Shutdown => (Response::Shutdown, true),
+        business => (handler.handle(business), false),
     };
-    send(stream, &Message::Reply { result })?;
+    send(stream, &Message::Reply { response })?;
     Ok(shutdown)
 }
 

@@ -6,8 +6,11 @@ use std::io;
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+use std::sync::Arc;
 
-use crate::ipc::{self, Endpoint, Operation, ResultKind};
+use agent_proc_core::protocol::{Request, RequestHandler, Response};
+
+use crate::ipc::{self, Endpoint};
 
 pub enum BindResult {
     Acquired(Listener),
@@ -32,8 +35,8 @@ fn occupied() -> io::Error {
 }
 
 fn existing(endpoint: &Endpoint) -> io::Result<BindResult> {
-    match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Operation::Ping) {
-        Ok(ResultKind::Pong) => Ok(BindResult::AlreadyRunning),
+    match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Request::Ping) {
+        Ok(Response::Pong) => Ok(BindResult::AlreadyRunning),
         _ => Err(occupied()),
     }
 }
@@ -50,7 +53,7 @@ impl Listener {
         }
     }
 
-    pub fn run(self) -> io::Result<()> {
+    pub fn run(self, handler: Arc<dyn RequestHandler>) -> io::Result<()> {
         loop {
             #[cfg(unix)]
             let mut stream = {
@@ -83,7 +86,7 @@ impl Listener {
                 // SAFETY: 只借用 handle；ManuallyDrop 不會將其二次關閉。
                 std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_handle(raw) })
             };
-            let response = ipc::serve_connection(&mut stream);
+            let response = ipc::serve_connection(&mut stream, handler.as_ref());
             let shutdown = response.as_ref().copied().unwrap_or(false);
             #[cfg(windows)]
             {

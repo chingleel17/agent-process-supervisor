@@ -1,96 +1,632 @@
 use std::io;
+use std::path::Path;
+use std::process::Command;
 #[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agent_proc_daemon::ipc::{self, Endpoint, Operation, ResultKind};
+use agent_proc_core::error::ErrorCode;
+use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
+use agent_proc_core::protocol::{
+    DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS, EnsureRequest,
+    InspectRequest, LaunchMode, ListRequest, LogsRequest, Request, RequestHandler, Response,
+    ScopeTarget, SurfacePreference,
+};
+use agent_proc_core::types::{ExecutionDomain, Ownership, ScopeId};
+use agent_proc_daemon::ipc::{self, Endpoint};
 use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::{Value, json};
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_LOG_BYTES: usize = 128 * 1024;
+const MAX_LOG_LINES: usize = 10_000;
 
-fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let json_output = args.iter().any(|arg| arg == "--json");
-    if let Err(error) = execute(&args, json_output) {
-        if json_output {
-            let code = if error.to_string().contains("PROTOCOL_VERSION_MISMATCH") {
-                "PROTOCOL_VERSION_MISMATCH"
-            } else if error.kind() == io::ErrorKind::AddrInUse {
-                "ENDPOINT_OCCUPIED"
-            } else {
-                "DAEMON_UNAVAILABLE"
-            };
-            println!(
-                "{}",
-                json!({"error": {"code": code, "message": error.to_string()}})
-            );
-        } else {
-            eprintln!("agent-proc: {error}");
+#[derive(Debug)]
+struct CliError {
+    code: String,
+    message: String,
+    existing: Option<Box<agent_proc_core::types::ScopeSummary>>,
+}
+
+impl CliError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: "INVALID_REQUEST".into(),
+            message: message.into(),
+            existing: None,
         }
-        std::process::exit(1);
     }
 }
 
-fn execute(args: &[String], json_output: bool) -> io::Result<()> {
-    if args == ["--help"] || args == ["-h"] {
-        println!("用法：agent-proc daemon start|stop|status [--json]");
-        return Ok(());
+impl From<io::Error> for CliError {
+    fn from(error: io::Error) -> Self {
+        let code = if error.to_string().contains("PROTOCOL_VERSION_MISMATCH") {
+            "PROTOCOL_VERSION_MISMATCH"
+        } else if error.kind() == io::ErrorKind::AddrInUse {
+            "ENDPOINT_OCCUPIED"
+        } else {
+            "DAEMON_UNAVAILABLE"
+        };
+        Self {
+            code: code.into(),
+            message: error.to_string(),
+            existing: None,
+        }
     }
-    let [daemon, command, options @ ..] = args else {
-        return Err(invalid("預期 daemon start|stop|status"));
+}
+
+impl From<agent_proc_core::error::CoreError> for CliError {
+    fn from(error: agent_proc_core::error::CoreError) -> Self {
+        Self {
+            code: code_name(error.code),
+            message: error.message,
+            existing: None,
+        }
+    }
+}
+
+fn code_name(code: ErrorCode) -> String {
+    serde_json::to_value(code)
+        .expect("錯誤碼可序列化")
+        .as_str()
+        .expect("錯誤碼為字串")
+        .to_owned()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Help,
+    Daemon {
+        command: String,
+    },
+    Launch {
+        mode: LaunchMode,
+        name: String,
+        project: Option<String>,
+        domain: String,
+        cwd: Option<String>,
+        port: Option<u16>,
+        surface: SurfacePreference,
+        create_workspace: bool,
+        session: Option<String>,
+        argv: Vec<String>,
+    },
+    Run(Vec<String>),
+    List {
+        project: Option<String>,
+        all: bool,
+        refresh: bool,
+    },
+    Inspect {
+        scope: String,
+        project: Option<String>,
+        domain: String,
+        refresh: bool,
+    },
+    Logs {
+        scope: String,
+        project: Option<String>,
+        domain: String,
+        lines: usize,
+        bytes: usize,
+    },
+}
+
+#[derive(Debug)]
+struct Parsed {
+    action: Action,
+    json_output: bool,
+}
+
+fn parse(args: &[String]) -> Result<Parsed, CliError> {
+    let Some(command) = args.first() else {
+        return Err(CliError::invalid("缺少命令"));
     };
-    if daemon != "daemon"
-        || options.iter().any(|option| option != "--json")
-        || (command == "run" && !options.is_empty())
-    {
-        return Err(invalid("預期 daemon start|stop|status [--json]"));
+    if command == "--help" || command == "-h" {
+        return Ok(Parsed {
+            action: Action::Help,
+            json_output: false,
+        });
     }
-    let endpoint = Endpoint::for_user()?;
-    match command.as_str() {
-        "run" => match Listener::bind(endpoint)? {
-            BindResult::Acquired(listener) => listener.run(),
-            BindResult::AlreadyRunning => Ok(()),
+    let (options, argv) = if let Some(index) = args.iter().position(|arg| arg == "--") {
+        (&args[1..index], Some(args[index + 1..].to_vec()))
+    } else {
+        (&args[1..], None)
+    };
+    let requires_argv = matches!(command.as_str(), "ensure" | "start" | "run");
+    if requires_argv && argv.as_ref().is_none_or(Vec::is_empty) {
+        return Err(CliError::invalid("啟動命令需要 -- 與其後的 argv"));
+    }
+    if !requires_argv && argv.is_some() {
+        return Err(CliError::invalid("此命令不接受 -- 後的 argv"));
+    }
+    let mut name = None;
+    let mut project = None;
+    let mut domain = "local".to_owned();
+    let mut cwd = None;
+    let mut port = None;
+    let mut surface = SurfacePreference::Auto;
+    let mut create_workspace = true;
+    let mut session = None;
+    let mut all = false;
+    let mut refresh = false;
+    let mut lines = DEFAULT_LOG_LINES;
+    let mut bytes = DEFAULT_LOG_BYTES;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        let option = options[index].as_str();
+        if !option.starts_with('-') {
+            if name.replace(option.to_owned()).is_some() {
+                return Err(CliError::invalid("多餘的位置參數"));
+            }
+            index += 1;
+            continue;
+        }
+        let takes_value = matches!(
+            option,
+            "--project"
+                | "--domain"
+                | "--cwd"
+                | "--port"
+                | "--surface"
+                | "--session"
+                | "--lines"
+                | "--bytes"
+        );
+        let value = if takes_value {
+            index += 1;
+            Some(
+                options
+                    .get(index)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| CliError::invalid(format!("{option} 缺少值")))?
+                    .as_str(),
+            )
+        } else {
+            None
+        };
+        match option {
+            "--project" => project = value.map(str::to_owned),
+            "--domain" => domain = value.expect("已驗證值").to_owned(),
+            "--cwd" => cwd = value.map(str::to_owned),
+            "--port" => {
+                port = Some(
+                    value
+                        .expect("已驗證值")
+                        .parse::<u16>()
+                        .map_err(|_| CliError::invalid("--port 必須是有效埠號"))?,
+                )
+            }
+            "--surface" => {
+                surface = match value.expect("已驗證值") {
+                    "auto" => SurfacePreference::Auto,
+                    "managed" => SurfacePreference::Managed,
+                    "herdr" => SurfacePreference::Herdr,
+                    _ => return Err(CliError::invalid("--surface 須為 auto、managed 或 herdr")),
+                }
+            }
+            "--no-create-workspace" => create_workspace = false,
+            "--session" => session = value.map(str::to_owned),
+            "--all" => all = true,
+            "--refresh" => refresh = true,
+            "--lines" => {
+                lines = value
+                    .expect("已驗證值")
+                    .parse()
+                    .map_err(|_| CliError::invalid("--lines 必須是整數"))?
+            }
+            "--bytes" => {
+                bytes = value
+                    .expect("已驗證值")
+                    .parse()
+                    .map_err(|_| CliError::invalid("--bytes 必須是整數"))?
+            }
+            "--json" => json_output = true,
+            "--follow" | "--since" => return Err(CliError::invalid(format!("{option} 尚未支援"))),
+            "--stop-on-session-end" => {
+                return Err(CliError::invalid(
+                    "不支援自動停止旗標 --stop-on-session-end",
+                ));
+            }
+            _ => return Err(CliError::invalid(format!("未知旗標：{option}"))),
+        }
+        index += 1;
+    }
+    let has_launch_options = cwd.is_some()
+        || port.is_some()
+        || surface != SurfacePreference::Auto
+        || !create_workspace
+        || session.is_some();
+    let action = match command.as_str() {
+        "ensure" | "start"
+            if !all && !refresh && lines == DEFAULT_LOG_LINES && bytes == DEFAULT_LOG_BYTES =>
+        {
+            Action::Launch {
+                mode: if command == "ensure" {
+                    LaunchMode::Ensure
+                } else {
+                    LaunchMode::Start
+                },
+                name: name.ok_or_else(|| CliError::invalid("缺少服務名稱"))?,
+                project,
+                domain,
+                cwd,
+                port,
+                surface,
+                create_workspace,
+                session,
+                argv: argv.expect("已驗證 argv"),
+            }
+        }
+        "run"
+            if name.is_none()
+                && project.is_none()
+                && domain == "local"
+                && !has_launch_options
+                && !all
+                && !refresh =>
+        {
+            Action::Run(argv.expect("已驗證 argv"))
+        }
+        "list"
+            if name.is_none()
+                && domain == "local"
+                && !has_launch_options
+                && lines == DEFAULT_LOG_LINES
+                && bytes == DEFAULT_LOG_BYTES =>
+        {
+            if all && project.is_some() {
+                return Err(CliError::invalid("--all 與 --project 互斥"));
+            }
+            Action::List {
+                project,
+                all,
+                refresh,
+            }
+        }
+        "inspect"
+            if !all
+                && !has_launch_options
+                && lines == DEFAULT_LOG_LINES
+                && bytes == DEFAULT_LOG_BYTES =>
+        {
+            Action::Inspect {
+                scope: name.ok_or_else(|| CliError::invalid("缺少 scope"))?,
+                project,
+                domain,
+                refresh,
+            }
+        }
+        "logs" if !all && !refresh && !has_launch_options => {
+            if lines == 0 || lines > MAX_LOG_LINES || bytes == 0 || bytes > MAX_LOG_BYTES {
+                return Err(CliError::invalid("日誌行數或位元組數超出上限"));
+            }
+            Action::Logs {
+                scope: name.ok_or_else(|| CliError::invalid("缺少 scope"))?,
+                project,
+                domain,
+                lines,
+                bytes,
+            }
+        }
+        "daemon"
+            if project.is_none()
+                && domain == "local"
+                && !has_launch_options
+                && !all
+                && !refresh
+                && lines == DEFAULT_LOG_LINES
+                && bytes == DEFAULT_LOG_BYTES =>
+        {
+            let command = name.ok_or_else(|| CliError::invalid("缺少 daemon 子命令"))?;
+            if !matches!(command.as_str(), "run" | "start" | "stop" | "status")
+                || (command == "run" && json_output)
+            {
+                return Err(CliError::invalid("預期 daemon start|stop|status [--json]"));
+            }
+            Action::Daemon { command }
+        }
+        _ => return Err(CliError::invalid("未知命令或此命令不支援所指定的選項")),
+    };
+    Ok(Parsed {
+        action,
+        json_output,
+    })
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    // `--` 之後的字串屬於子程序，不得誤認為 CLI 的 --json。
+    let json_output = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    match parse(&args).and_then(execute) {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"error": {"code": error.code, "message": error.message,
+                    "existing": error.existing}})
+                );
+            } else {
+                eprintln!("agent-proc [{}]: {}", error.code, error.message);
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+fn execute(parsed: Parsed) -> Result<i32, CliError> {
+    let json_output = parsed.json_output;
+    match parsed.action {
+        Action::Help => {
+            println!(
+                "用法：agent-proc ensure|start <name> [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；daemon start|stop|status"
+            );
+            Ok(0)
+        }
+        Action::Run(argv) => {
+            let status = Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .map_err(|error| CliError::invalid(format!("無法執行前景命令：{error}")))?;
+            Ok(status.code().unwrap_or(1))
+        }
+        Action::Daemon { command } => daemon_command(&command, json_output),
+        action => {
+            let resolver = ProjectResolver::new(OsProjectFileSystem);
+            let request = match action {
+                Action::Launch {
+                    mode,
+                    name,
+                    project,
+                    domain,
+                    cwd,
+                    port,
+                    surface,
+                    create_workspace,
+                    session,
+                    argv,
+                } => {
+                    let resolved = resolver.resolve(
+                        project.as_deref().map(Path::new),
+                        cwd.as_deref().map(Path::new),
+                    )?;
+                    Request::Ensure(Box::new(EnsureRequest {
+                        project: resolved.project_id,
+                        project_root: resolved.project_root.to_string_lossy().into_owned(),
+                        domain: ExecutionDomain(domain),
+                        service_name: name,
+                        argv,
+                        cwd: resolved.cwd.to_string_lossy().into_owned(),
+                        declared_port: port,
+                        surface,
+                        create_workspace,
+                        session_id: session,
+                        mode,
+                        readiness_timeout_ms: DEFAULT_READINESS_TIMEOUT_MS,
+                    }))
+                }
+                Action::List {
+                    project,
+                    all,
+                    refresh,
+                } => Request::List(ListRequest {
+                    project: if all {
+                        None
+                    } else {
+                        Some(
+                            resolver
+                                .resolve(project.as_deref().map(Path::new), None)?
+                                .project_id,
+                        )
+                    },
+                    refresh,
+                }),
+                Action::Inspect {
+                    scope,
+                    project,
+                    domain,
+                    refresh,
+                } => Request::Inspect(InspectRequest {
+                    target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
+                    refresh,
+                }),
+                Action::Logs {
+                    scope,
+                    project,
+                    domain,
+                    lines,
+                    bytes,
+                } => Request::Logs(LogsRequest {
+                    target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
+                    max_lines: lines,
+                    max_bytes: bytes,
+                }),
+                _ => unreachable!(),
+            };
+            let endpoint = Endpoint::for_user()?;
+            start(&endpoint)?;
+            let response = ipc::call(&endpoint, ipc::PROTOCOL_VERSION, request)?;
+            render(response, json_output)
+        }
+    }
+}
+
+fn target(
+    resolver: &ProjectResolver<OsProjectFileSystem>,
+    scope: &str,
+    project: Option<&str>,
+    domain: &str,
+) -> Result<ScopeTarget, CliError> {
+    // 具識別前綴或 UUID 外形的 scope 視為 ID；其他字串是服務名稱。
+    let uuid = scope.len() == 36
+        && [8, 13, 18, 23]
+            .iter()
+            .all(|&at| scope.as_bytes()[at] == b'-')
+        && scope
+            .bytes()
+            .enumerate()
+            .all(|(at, byte)| [8, 13, 18, 23].contains(&at) || byte.is_ascii_hexdigit());
+    if scope.starts_with("scope-") || uuid {
+        Ok(ScopeTarget::Id {
+            scope_id: ScopeId(scope.into()),
+        })
+    } else {
+        let resolved = resolver.resolve(project.map(Path::new), None)?;
+        Ok(ScopeTarget::Name {
+            project: resolved.project_id,
+            domain: ExecutionDomain(domain.into()),
+            service_name: scope.into(),
+        })
+    }
+}
+
+fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
+    match response {
+        Response::Error {
+            code,
+            message,
+            existing,
+        } => Err(CliError {
+            code: code_name(code),
+            message,
+            existing,
+        }),
+        Response::Ensure(result) => {
+            if json_output {
+                println!("{}", serde_json::to_string(&result).expect("回應可序列化"));
+            } else {
+                summary(&result.scope);
+                println!(
+                    "結果：{:?}{}",
+                    result.result,
+                    if result.readiness_pending {
+                        "（就緒檢查仍在等待）"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(0)
+        }
+        Response::List { scopes } => {
+            if json_output {
+                println!("{}", json!({"scopes": scopes}));
+            } else {
+                for scope in &scopes {
+                    summary(scope);
+                }
+            }
+            Ok(0)
+        }
+        Response::Inspect(detail) => {
+            if json_output {
+                println!("{}", serde_json::to_string(&detail).expect("回應可序列化"));
+            } else {
+                summary(&detail.summary);
+                println!(
+                    "cwd: {:?}；root PID: {:?}；成員: {:?}；matched_by: {:?}",
+                    detail.cwd, detail.root_pid, detail.members, detail.matched_by
+                );
+            }
+            Ok(0)
+        }
+        Response::Logs { text, truncated } => {
+            if json_output {
+                println!("{}", json!({"text": text, "truncated": truncated}));
+            } else {
+                print!("{text}");
+                if truncated {
+                    eprintln!("日誌已截斷");
+                }
+            }
+            Ok(0)
+        }
+        _ => Err(CliError::invalid("daemon 回傳非預期回應")),
+    }
+}
+
+fn summary(scope: &agent_proc_core::types::ScopeSummary) {
+    println!(
+        "{} [{}] {:?} port={:?} surface={} stoppable={}{} last_verified={:?}",
+        scope.scope_id.0,
+        scope.service_key.project.0,
+        scope.process_status,
+        scope.actual_port,
+        scope.host_surface,
+        scope.stoppable(),
+        if scope.ownership == Ownership::Observed || !scope.stoppable() {
+            "（不可由工具停止）"
+        } else {
+            ""
         },
-        "status" => {
-            let status = query(&endpoint)?;
-            output(status_document(&endpoint, status), json_output);
-            Ok(())
-        }
-        "start" => {
-            let status = start(&endpoint)?;
-            output(status_document(&endpoint, Some(status)), json_output);
-            Ok(())
-        }
+        scope.last_verified
+    );
+}
+
+struct UnwiredHandler;
+
+impl RequestHandler for UnwiredHandler {
+    fn handle(&self, _request: Request) -> Response {
+        Response::error(
+            ErrorCode::StartFailed,
+            "daemon 業務處理尚未接線；等待 Coordinator 注入",
+        )
+    }
+}
+
+/// daemon 組裝點：主控端合併 Coordinator 後，於此注入正式 RequestHandler。
+fn daemon_handler() -> Arc<dyn RequestHandler> {
+    Arc::new(UnwiredHandler)
+}
+
+fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
+    let endpoint = Endpoint::for_user()?;
+    match command {
+        "run" => match Listener::bind(endpoint)? {
+            BindResult::Acquired(listener) => listener.run(daemon_handler())?,
+            BindResult::AlreadyRunning => {}
+        },
+        "status" => output(status_document(&endpoint, query(&endpoint)?), json_output),
+        "start" => output(
+            status_document(&endpoint, Some(start(&endpoint)?)),
+            json_output,
+        ),
         "stop" => {
             if query(&endpoint)?.is_some() {
-                ipc::call(&endpoint, ipc::PROTOCOL_VERSION, Operation::Shutdown)?;
+                ipc::call(&endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown)?;
                 let deadline = Instant::now() + START_TIMEOUT;
                 while query(&endpoint)?.is_some() {
                     if Instant::now() >= deadline {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "daemon 停止逾時"));
+                        return Err(
+                            io::Error::new(io::ErrorKind::TimedOut, "daemon 停止逾時").into()
+                        );
                     }
                     thread::sleep(Duration::from_millis(30));
                 }
             }
             output(status_document(&endpoint, None), json_output);
-            Ok(())
         }
-        _ => Err(invalid("未知的 daemon 子命令")),
+        _ => unreachable!(),
     }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+    Ok(0)
 }
 
 fn query(endpoint: &Endpoint) -> io::Result<Option<u32>> {
-    match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Operation::Status) {
-        Ok(ResultKind::Status { pid, .. }) => Ok(Some(pid)),
+    match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Request::Status) {
+        Ok(Response::Status { pid, .. }) => Ok(Some(pid)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
-        _ => Err(invalid("daemon 回傳非預期狀態")),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daemon 回傳非預期狀態",
+        )),
     }
 }
 
@@ -142,7 +678,7 @@ unsafe extern "C" {
 }
 
 #[cfg(windows)]
-fn start_windows(endpoint: &Endpoint, executable: &std::path::Path) -> io::Result<u32> {
+fn start_windows(endpoint: &Endpoint, executable: &Path) -> io::Result<u32> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -171,7 +707,7 @@ fn start_windows(endpoint: &Endpoint, executable: &std::path::Path) -> io::Resul
     };
     let mut spawn = |flags| -> io::Result<OwnedHandle> {
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: 所有字串 NUL 結尾，命令列在此呼叫中可寫；不繼承任何呼叫端 handle。
+        // SAFETY: 字串 NUL 結尾，命令列可寫；不繼承呼叫端 handle。
         if unsafe {
             CreateProcessW(
                 application.as_ptr(),
@@ -213,7 +749,7 @@ fn start_windows(endpoint: &Endpoint, executable: &std::path::Path) -> io::Resul
             return Err(io::Error::other("daemon 啟動失敗（子程序已退出）"));
         }
         if Instant::now() >= deadline {
-            // SAFETY: 只停止這次 CreateProcessW 所建立的子程序。
+            // SAFETY: 只停止這次 CreateProcessW 建立的子程序。
             unsafe {
                 TerminateProcess(child.as_raw_handle(), 1);
                 WaitForSingleObject(child.as_raw_handle(), 1000);
@@ -278,5 +814,80 @@ fn output(document: Value, json_output: bool) {
             },
             document["endpoint"].as_str().unwrap_or_default()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_words(words: &[&str]) -> Result<Parsed, CliError> {
+        parse(
+            &words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn launch_preserves_quoted_spaces_and_chinese_paths() {
+        let parsed = parse_words(&[
+            "ensure",
+            "網站",
+            "--cwd",
+            "D:\\專案 A\\web",
+            "--project",
+            "D:\\程式 B",
+            "--json",
+            "--",
+            "a b",
+            "\"引號\"",
+            "--json",
+        ])
+        .unwrap();
+        assert!(parsed.json_output);
+        let Action::Launch {
+            argv,
+            cwd,
+            project,
+            mode,
+            ..
+        } = parsed.action
+        else {
+            panic!("預期 launch");
+        };
+        assert_eq!(mode, LaunchMode::Ensure);
+        assert_eq!(argv, ["a b", "\"引號\"", "--json"]);
+        assert_eq!(cwd.as_deref(), Some("D:\\專案 A\\web"));
+        assert_eq!(project.as_deref(), Some("D:\\程式 B"));
+    }
+
+    #[test]
+    fn rejects_missing_delimiter_argv_and_unknown_flags() {
+        for args in [
+            vec!["ensure", "web", "npm"],
+            vec!["start", "web", "--"],
+            vec!["run", "--"],
+            vec!["ensure", "web", "--bad", "--", "npm"],
+            vec!["ensure", "web", "--stop-on-session-end", "--", "npm"],
+        ] {
+            assert_eq!(parse_words(&args).unwrap_err().code, "INVALID_REQUEST");
+        }
+        assert!(parse_words(&["ensure", "web", "--", "npm"]).is_ok());
+    }
+
+    #[test]
+    fn list_project_and_all_are_exclusive() {
+        assert_eq!(
+            parse_words(&["list", "--project", "a", "--all"])
+                .unwrap_err()
+                .code,
+            "INVALID_REQUEST"
+        );
+        assert!(matches!(
+            parse_words(&["list", "--all"]).unwrap().action,
+            Action::List { all: true, .. }
+        ));
     }
 }
