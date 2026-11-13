@@ -88,10 +88,10 @@ impl Drop for TestArea {
         }
         let _ = fs::remove_dir_all(&self.root);
         #[cfg(target_os = "macos")]
-        if let Some(parent) = self.endpoint.socket.parent() {
-            if !parent.starts_with(&self.root) {
-                let _ = fs::remove_dir(parent);
-            }
+        if let Some(parent) = self.endpoint.socket.parent()
+            && !parent.starts_with(&self.root)
+        {
+            let _ = fs::remove_dir(parent);
         }
     }
 }
