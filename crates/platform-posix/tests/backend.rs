@@ -67,13 +67,24 @@ impl Cleanup {
     fn records(&mut self) -> usize {
         let text = fs::read_to_string(&self.log).unwrap_or_default();
         for line in text.lines() {
-            if let Some(pid) = line
+            let Some(pid) = line
                 .strip_prefix("{\"pid\":")
                 .and_then(|tail| tail.split(',').next())
                 .and_then(|pid| pid.parse::<u32>().ok())
-                && !self.known.iter().any(|(seen, _)| *seen == pid)
-                && let Ok(Some(identity)) =
-                    PosixObserver.inspect(&ExecutionDomain("local".into()), pid)
+            else {
+                continue;
+            };
+            if self.known.iter().any(|(seen, _)| *seen == pid) {
+                continue;
+            }
+            // root 已由 spawn 核對 start time；它退出後不必再能從程序表查到。
+            if let Some((root_pid, start)) = self.root
+                && root_pid == pid
+            {
+                self.known.push((pid, start));
+                continue;
+            }
+            if let Ok(Some(identity)) = PosixObserver.inspect(&ExecutionDomain("local".into()), pid)
                 && is_fixture(pid)
             {
                 self.known.push((pid, identity.start_time));

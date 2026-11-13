@@ -37,10 +37,10 @@ pub(crate) struct Member {
 use linux::members;
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn members() -> io::Result<Vec<Member>> {
+pub(crate) fn members(pgid: i64) -> io::Result<Vec<Member>> {
     use std::process::Command;
     let output = Command::new("ps")
-        .args(["-axo", "pid=,pgid=,sess=,stat="])
+        .args(["-axo", "pid=,pgid=,stat="])
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other("ps 無法盤點程序"));
@@ -48,14 +48,29 @@ pub(crate) fn members() -> io::Result<Vec<Member>> {
     let mut result = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let parts: Vec<_> = line.split_whitespace().collect();
-        if parts.len() != 4 {
+        if parts.len() != 3 {
             return Err(io::Error::other("ps 輸出格式無法辨識"));
         }
+        let member_pgid: i64 = parts[1].parse().map_err(io::Error::other)?;
+        if member_pgid != pgid || parts[2].starts_with('Z') {
+            continue;
+        }
+        let pid: u32 = parts[0].parse().map_err(io::Error::other)?;
+        let pid_t = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+        // macOS 的 ps sess 欄其實是核心 session 指標；用 getsid 取得真正的 SID。
+        let session = unsafe { libc::getsid(pid_t) };
+        if session < 0 {
+            let cause = io::Error::last_os_error();
+            if cause.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(cause);
+        }
         result.push(Member {
-            pid: parts[0].parse().map_err(io::Error::other)?,
-            pgid: parts[1].parse().map_err(io::Error::other)?,
-            session: parts[2].parse().map_err(io::Error::other)?,
-            zombie: parts[3].starts_with('Z'),
+            pid,
+            pgid: member_pgid,
+            session: i64::from(session),
+            zombie: false,
         });
     }
     Ok(result)
@@ -112,7 +127,15 @@ impl PosixBackend {
                 "程序群組與 root 識別不符",
             ));
         }
+        #[cfg(target_os = "linux")]
         let list = members().map_err(|cause| system_error("盤點程序群組失敗", cause))?;
+        #[cfg(not(target_os = "linux"))]
+        let list = members(pgid).map_err(|cause| system_error("盤點程序群組失敗", cause))?;
+        if let Evidence::Present(observed) = PosixObserver.observe(identity.pid).start_time
+            && observed != start
+        {
+            return Err(error(ErrorCode::IdentityUnverified, "root PID 已被重用"));
+        }
         let in_group: Vec<_> = list
             .iter()
             .filter(|member| member.pgid == pgid && !member.zombie)
