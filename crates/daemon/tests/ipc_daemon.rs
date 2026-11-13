@@ -2,11 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_proc_core::protocol::{LogsRequest, Request, RequestHandler, Response, ScopeTarget};
+use agent_proc_core::types::ScopeId;
 use agent_proc_daemon::ipc::{self, Endpoint, Message};
-#[cfg(unix)]
 use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::Value;
 
@@ -183,6 +185,30 @@ fn incompatible_version_returns_both_versions_and_daemon_survives() {
 }
 
 #[test]
+fn cli_starts_daemon_on_demand_and_unwired_handler_reports_business_error() {
+    let mut area = TestArea::new();
+    // 只有測試專用的獨立端點會被啟動與回收。
+    area.started = true;
+    let output = Command::new(binary())
+        .args(["ensure", "web", "--json", "--", "echo"])
+        .env("AGENT_PROC_STATE_DIR", &area.endpoint.state_dir)
+        .env("AGENT_PROC_RUNTIME_DIR", area.root.join("runtime"))
+        .current_dir(&area.root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "START_FAILED");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("尚未接線")
+    );
+    assert!(area.invoke("status", &area.root).status.success());
+}
+
+#[test]
 fn foreign_endpoint_fails_within_deadline_without_replacement() {
     let area = TestArea::new();
     #[cfg(unix)]
@@ -219,6 +245,52 @@ fn foreign_endpoint_fails_within_deadline_without_replacement() {
     }
     #[cfg(windows)]
     drop(foreign);
+}
+
+struct EchoHandler(Arc<Mutex<Vec<Request>>>);
+
+impl RequestHandler for EchoHandler {
+    fn handle(&self, request: Request) -> Response {
+        self.0.lock().unwrap().push(request);
+        Response::Logs {
+            text: "日".repeat(40_000),
+            truncated: false,
+        }
+    }
+}
+
+#[test]
+fn injected_handler_receives_business_requests_and_large_bounded_reply() {
+    let area = TestArea::new();
+    let listener = match Listener::bind(area.endpoint.clone()).unwrap() {
+        BindResult::Acquired(listener) => listener,
+        BindResult::AlreadyRunning => panic!("測試端點不應已有 daemon"),
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(EchoHandler(seen.clone()));
+    let worker = thread::spawn(move || listener.run(handler).unwrap());
+    assert!(matches!(
+        ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Ping).unwrap(),
+        Response::Pong
+    ));
+    let request = Request::Logs(LogsRequest {
+        target: ScopeTarget::Id {
+            scope_id: ScopeId("scope-test".into()),
+        },
+        max_lines: 200,
+        max_bytes: 128 * 1024,
+    });
+    let result = ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, request.clone()).unwrap();
+    let Response::Logs { text, .. } = result else {
+        panic!("預期日誌回應");
+    };
+    assert_eq!(text.chars().count(), 40_000);
+    assert_eq!(*seen.lock().unwrap(), vec![request]);
+    assert!(matches!(
+        ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown).unwrap(),
+        Response::Shutdown
+    ));
+    worker.join().unwrap();
 }
 
 #[cfg(unix)]

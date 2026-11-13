@@ -1,0 +1,286 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agent_proc_core::error::ErrorCode;
+use agent_proc_core::protocol::{
+    ProcessMember, Request, RequestHandler, Response, ScopeDetail, ScopeTarget,
+};
+use agent_proc_core::readiness::ReadinessBasis;
+use agent_proc_core::types::{
+    BoundaryQuality, EnsureResponse, EnsureResult, ExecutionDomain, OwnerStatus, Ownership,
+    ProcessStatus, ProjectId, Readiness, ScopeId, ScopeSummary, ServiceKey, SurfaceStatus,
+};
+use agent_proc_daemon::ipc::{self, Endpoint};
+use agent_proc_daemon::server::{BindResult, Listener};
+use serde_json::Value;
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn summary() -> ScopeSummary {
+    ScopeSummary {
+        scope_id: ScopeId("scope-fixture".into()),
+        service_key: ServiceKey {
+            project: ProjectId("fixture".into()),
+            domain: ExecutionDomain("local".into()),
+            service_name: "網站".into(),
+        },
+        process_status: ProcessStatus::Running,
+        owner_status: OwnerStatus::Active,
+        surface_status: SurfaceStatus::Active,
+        readiness: Readiness::Ready,
+        host_surface: "managed".into(),
+        ownership: Ownership::Observed,
+        boundary_quality: BoundaryQuality::Unverified,
+        boundary_reference: None,
+        boundary_verified: false,
+        declared_port: Some(5173),
+        actual_port: Some(5173),
+        port_drifted: false,
+        started_by_session_id: None,
+        last_verified: Some("now".into()),
+    }
+}
+
+struct FakeHandler(Arc<Mutex<Vec<Request>>>);
+
+impl RequestHandler for FakeHandler {
+    fn handle(&self, request: Request) -> Response {
+        self.0.lock().unwrap().push(request.clone());
+        match request {
+            Request::Ensure(ensure) if ensure.service_name == "失敗" => Response::Error {
+                code: ErrorCode::ServiceConflict,
+                message: "服務已存在".into(),
+                existing: Some(Box::new(summary())),
+            },
+            Request::Ensure(_) => Response::Ensure(Box::new(EnsureResponse {
+                result: EnsureResult::ReusedExisting,
+                scope: summary(),
+                started_new_process: false,
+                readiness_pending: false,
+            })),
+            Request::List(_) => Response::List {
+                scopes: vec![summary()],
+            },
+            Request::Inspect(_) => Response::Inspect(Box::new(ScopeDetail {
+                summary: summary(),
+                argv: vec!["程式".into()],
+                cwd: Some("工作目錄".into()),
+                log_path: None,
+                root_pid: Some(123),
+                members: vec![ProcessMember {
+                    pid: 123,
+                    start_time: Some(42),
+                    command: Some("程式".into()),
+                }],
+                matched_by: vec![],
+                unstoppable_reason: Some("外部服務".into()),
+                readiness_basis: ReadinessBasis::None,
+                http_status: None,
+            })),
+            Request::Logs(_) => Response::Logs {
+                text: "日誌內容\n".into(),
+                truncated: false,
+            },
+            _ => panic!("IPC 層應直接處理控制請求"),
+        }
+    }
+}
+
+struct Area {
+    root: PathBuf,
+    endpoint: Endpoint,
+    requests: Arc<Mutex<Vec<Request>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Area {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "aps-cli-{}-{stamp}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let state = root.join("state");
+        fs::create_dir(&state).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let endpoint = Endpoint::new(state, Some(root.join("runtime"))).unwrap();
+        let listener = match Listener::bind(endpoint.clone()).unwrap() {
+            BindResult::Acquired(listener) => listener,
+            BindResult::AlreadyRunning => panic!("專用端點已有 daemon"),
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(FakeHandler(requests.clone()));
+        let worker = std::thread::spawn(move || listener.run(handler).unwrap());
+        Self {
+            root,
+            endpoint,
+            requests,
+            worker: Some(worker),
+        }
+    }
+
+    fn invoke(&self, cwd: &std::path::Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_agent-proc"))
+            .args(args)
+            .current_dir(cwd)
+            .env("AGENT_PROC_STATE_DIR", &self.endpoint.state_dir)
+            .env("AGENT_PROC_RUNTIME_DIR", self.root.join("runtime"))
+            .output()
+            .unwrap()
+    }
+
+    fn last(&self) -> Request {
+        self.requests.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+impl Drop for Area {
+    fn drop(&mut self) {
+        let response = ipc::call(&self.endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown).unwrap();
+        assert!(matches!(response, Response::Shutdown));
+        self.worker.take().unwrap().join().unwrap();
+        fs::remove_dir_all(&self.root).unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = self.endpoint.socket.parent()
+            && !parent.starts_with(&self.root)
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+#[test]
+fn launch_forwards_project_cwd_options_and_argv() {
+    let area = Area::new();
+    let project = area.root.join("專案 A");
+    let cwd = area.root.join("工作 B");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    let output = area.invoke(
+        &area.root,
+        &[
+            "ensure",
+            "網站",
+            "--project",
+            project.to_str().unwrap(),
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--domain",
+            "local",
+            "--port",
+            "5173",
+            "--surface",
+            "managed",
+            "--no-create-workspace",
+            "--session",
+            "一次",
+            "--json",
+            "--",
+            "echo",
+            "a b",
+            "\"引號\"",
+        ],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["result"], "REUSED_EXISTING");
+    assert_eq!(json["stoppable"], false);
+    let Request::Ensure(request) = area.last() else {
+        panic!("預期 ensure");
+    };
+    assert_eq!(
+        request.project.0,
+        project.to_string_lossy().to_lowercase().replace('\\', "/")
+    );
+    assert_eq!(
+        request.cwd.to_lowercase().replace('\\', "/"),
+        cwd.to_string_lossy().to_lowercase().replace('\\', "/")
+    );
+    assert_eq!(request.argv, ["echo", "a b", "\"引號\""]);
+    assert!(!request.create_workspace);
+    assert_eq!(request.session_id.as_deref(), Some("一次"));
+    assert_eq!(request.declared_port, Some(5173));
+    let output = area.invoke(&area.root, &["start", "網站", "--", "echo"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("不可由工具停止"));
+    let Request::Ensure(request) = area.last() else {
+        panic!("預期 start");
+    };
+    assert_eq!(request.mode, agent_proc_core::protocol::LaunchMode::Start);
+    let output = area.invoke(&area.root, &["ensure", "失敗", "--json", "--", "echo"]);
+    assert!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "SERVICE_CONFLICT");
+    assert_eq!(json["error"]["existing"]["scope_id"], "scope-fixture");
+}
+
+#[test]
+fn list_inspect_and_logs_forward_scopes_and_bounds() {
+    let area = Area::new();
+    let output = area.invoke(&area.root, &["list", "--refresh", "--json"]);
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["scopes"][0]["last_verified"], "now");
+    let Request::List(request) = area.last() else {
+        panic!("預期 list");
+    };
+    assert!(request.project.is_some() && request.refresh);
+    let output = area.invoke(&area.root, &["list", "--all", "--json"]);
+    assert!(output.status.success());
+    let Request::List(request) = area.last() else {
+        panic!("預期 list");
+    };
+    assert!(request.project.is_none());
+    let output = area.invoke(
+        &area.root,
+        &["inspect", "scope-fixture", "--refresh", "--json"],
+    );
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["members"][0]["pid"], 123);
+    let Request::Inspect(request) = area.last() else {
+        panic!("預期 inspect");
+    };
+    assert!(request.refresh && matches!(request.target, ScopeTarget::Id { .. }));
+    let output = area.invoke(
+        &area.root,
+        &["logs", "網站", "--lines", "12", "--bytes", "1024", "--json"],
+    );
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["text"], "日誌內容\n");
+    let Request::Logs(request) = area.last() else {
+        panic!("預期 logs");
+    };
+    assert_eq!((request.max_lines, request.max_bytes), (12, 1024));
+    assert!(matches!(request.target, ScopeTarget::Name { .. }));
+}
+
+#[test]
+fn run_propagates_child_exit_code_without_daemon() {
+    let area = Area::new();
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("cmd", &["/C", "exit 37"])
+    } else {
+        ("sh", &["-c", "exit 37"])
+    };
+    let mut command = vec!["run", "--", program];
+    command.extend(args);
+    let output = area.invoke(&area.root, &command);
+    assert_eq!(output.status.code(), Some(37));
+    assert!(area.requests.lock().unwrap().is_empty());
+}
