@@ -841,9 +841,43 @@ pub fn run_holder(args: &[String]) -> io::Result<()> {
         ));
     }
     drop(opened);
+    // 服務程序樹全部結束後持有程序也必須退出，否則每個自行退出的服務都會留下孤兒程序。
+    // 只依 Job 成員判斷，不以 PID 或 port 推論；console host 是系統為 console 程式附帶建立的成員。
     loop {
-        thread::sleep(Duration::from_secs(60));
+        thread::sleep(HOLDER_POLL);
+        match service_members_remain(job.0) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // 暫時無法查詢時保守地繼續持有，避免服務仍在時失去重連能力。
+            Err(_) => {}
+        }
     }
+}
+
+/// 持有程序檢查服務是否仍存活的間隔。
+const HOLDER_POLL: Duration = Duration::from_secs(2);
+
+/// Job 內是否仍有持有程序與 console host 以外的成員。
+fn service_members_remain(job: HANDLE) -> io::Result<bool> {
+    let own = std::process::id();
+    for pid in members(job)? {
+        if pid == own {
+            continue;
+        }
+        // 無法開啟通常表示程序剛結束；保守視為仍存在，下一輪再確認。
+        let Ok(process) =
+            Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+        else {
+            return Ok(true);
+        };
+        let console_host = process_image(process.0)?.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe")
+        });
+        if !console_host {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

@@ -339,6 +339,15 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // Windows Job handle 持有程序：必須在一般命令解析之前處理。
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some(agent_proc_daemon::platform::JOB_HOLDER_COMMAND) {
+        if let Err(error) = agent_proc_platform_windows::job_backend::run_holder(&args[1..]) {
+            eprintln!("agent-proc: Job 持有程序失敗：{error}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     // `--` 之後的字串屬於子程序，不得誤認為 CLI 的 --json。
     let json_output = args
         .iter()
@@ -504,8 +513,8 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
             } else {
                 summary(&result.scope);
                 println!(
-                    "結果：{:?}{}",
-                    result.result,
+                    "結果：{}{}",
+                    enum_name(&result.result),
                     if result.readiness_pending {
                         "（就緒檢查仍在等待）"
                     } else {
@@ -531,9 +540,23 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
             } else {
                 summary(&detail.summary);
                 println!(
-                    "cwd: {:?}；root PID: {:?}；成員: {:?}；matched_by: {:?}",
-                    detail.cwd, detail.root_pid, detail.members, detail.matched_by
+                    "    cwd {}  root PID {}",
+                    detail.cwd.as_deref().unwrap_or("-"),
+                    detail
+                        .root_pid
+                        .map_or_else(|| "-".to_owned(), |pid| pid.to_string()),
                 );
+                println!("    命令 {}", detail.argv.join(" "));
+                for member in &detail.members {
+                    println!(
+                        "    成員 PID {}  {}",
+                        member.pid,
+                        member.command.as_deref().unwrap_or("-")
+                    );
+                }
+                if let Some(reason) = &detail.unstoppable_reason {
+                    println!("    不可停止原因 {reason}");
+                }
             }
             Ok(0)
         }
@@ -553,46 +576,75 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
 }
 
 fn summary(scope: &agent_proc_core::types::ScopeSummary) {
+    let port = scope
+        .actual_port
+        .map_or_else(|| "-".to_owned(), |port| port.to_string());
+    let stop = if scope.stoppable() {
+        "可停止"
+    } else if scope.ownership == Ownership::Observed {
+        "外部服務，不可由工具停止"
+    } else {
+        "不可由工具停止"
+    };
     println!(
-        "{} [{}] {:?} port={:?} surface={} stoppable={}{} last_verified={:?}",
+        "{}  {}  port={}  {}  {}  {}",
+        scope.service_key.service_name,
+        enum_name(&scope.process_status),
+        port,
+        enum_name(&scope.ownership),
+        stop,
         scope.scope_id.0,
+    );
+    println!(
+        "    專案 {}  surface {}  最後驗證 {}",
         scope.service_key.project.0,
-        scope.process_status,
-        scope.actual_port,
         scope.host_surface,
-        scope.stoppable(),
-        if scope.ownership == Ownership::Observed || !scope.stoppable() {
-            "（不可由工具停止）"
-        } else {
-            ""
-        },
-        scope.last_verified
+        scope.last_verified.as_deref().unwrap_or("-"),
     );
 }
 
-struct UnwiredHandler;
+/// 以 JSON 相同的大寫名稱顯示列舉值，讓文字與 JSON 輸出一致。
+fn enum_name(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
 
-impl RequestHandler for UnwiredHandler {
+/// 組裝失敗時仍讓 daemon 回應 client，避免 client 只看到逾時而不知原因。
+struct FailedHandler(String);
+
+impl RequestHandler for FailedHandler {
     fn handle(&self, _request: Request) -> Response {
         Response::error(
             ErrorCode::StartFailed,
-            "daemon 業務處理尚未接線；等待 Coordinator 注入",
+            format!("daemon 初始化失敗：{}", self.0),
         )
     }
 }
 
-/// daemon 組裝點：主控端合併 Coordinator 後，於此注入正式 RequestHandler。
-fn daemon_handler() -> Arc<dyn RequestHandler> {
-    Arc::new(UnwiredHandler)
+/// daemon 組裝點：以使用者 state 目錄建立協調器與平台相依。
+fn daemon_handler(state_dir: &Path) -> Arc<dyn RequestHandler> {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => return Arc::new(FailedHandler(format!("無法取得執行檔路徑：{error}"))),
+    };
+    match agent_proc_daemon::platform::build_handler(state_dir, executable) {
+        Ok(handler) => handler,
+        Err(error) => Arc::new(FailedHandler(error.message)),
+    }
 }
 
 fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
     let endpoint = Endpoint::for_user()?;
     match command {
-        "run" => match Listener::bind(endpoint)? {
-            BindResult::Acquired(listener) => listener.run(daemon_handler())?,
-            BindResult::AlreadyRunning => {}
-        },
+        "run" => {
+            let state_dir = endpoint.state_dir.clone();
+            match Listener::bind(endpoint)? {
+                BindResult::Acquired(listener) => listener.run(daemon_handler(&state_dir))?,
+                BindResult::AlreadyRunning => {}
+            }
+        }
         "status" => output(status_document(&endpoint, query(&endpoint)?), json_output),
         "start" => output(
             status_document(&endpoint, Some(start(&endpoint)?)),

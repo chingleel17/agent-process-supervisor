@@ -184,28 +184,114 @@ fn incompatible_version_returns_both_versions_and_daemon_survives() {
     assert!(area.invoke("status", &area.root).status.success());
 }
 
-#[test]
-fn cli_starts_daemon_on_demand_and_unwired_handler_reports_business_error() {
-    let mut area = TestArea::new();
-    // 只有測試專用的獨立端點會被啟動與回收。
-    area.started = true;
+/// 以 CLI 對測試專用 daemon 執行命令，回傳 JSON 與是否成功。
+fn cli(area: &TestArea, project: &Path, args: &[&str]) -> (bool, Value) {
     let output = Command::new(binary())
-        .args(["ensure", "web", "--json", "--", "echo"])
+        .args(args)
         .env("AGENT_PROC_STATE_DIR", &area.endpoint.state_dir)
         .env("AGENT_PROC_RUNTIME_DIR", area.root.join("runtime"))
-        .current_dir(&area.root)
+        .current_dir(project)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["error"]["code"], "START_FAILED");
-    assert!(
-        response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("尚未接線")
-    );
-    assert!(area.invoke("status", &area.root).status.success());
+    let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "輸出不是 JSON：{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.success(), value)
+}
+
+fn fixture_binary() -> PathBuf {
+    let status = Command::new("cargo")
+        .args(["build", "-p", "agent-proc-fixture"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    binary().with_file_name(format!(
+        "agent-proc-fixture{}",
+        std::env::consts::EXE_SUFFIX
+    ))
+}
+
+/// 測試只回收自己透過 ensure 建立、且仍為 fixture 的程序。
+fn kill_pid(pid: u64) {
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+}
+
+#[test]
+fn ensure_reuses_service_and_reconnects_after_daemon_is_killed() {
+    let mut area = TestArea::new();
+    area.started = true;
+    let project = area.root.join("project");
+    fs::create_dir(&project).unwrap();
+    let fixture = fixture_binary();
+    let fixture = fixture.to_string_lossy();
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    // 30 秒後 fixture 自行退出，作為測試失敗時的安全網。
+    let ensure = [
+        "ensure",
+        "web",
+        "--port",
+        &port,
+        "--json",
+        "--",
+        &fixture,
+        "--port",
+        &port,
+        "--exit-after-secs",
+        "30",
+    ];
+
+    let (ok, first) = cli(&area, &project, &ensure);
+    assert!(ok, "{first}");
+    assert_eq!(first["result"], "STARTED");
+    assert_eq!(first["started_new_process"], true);
+    assert_eq!(first["owner_status"], "UNKNOWN");
+    let scope_id = first["scope_id"].as_str().unwrap().to_owned();
+    let (ok, detail) = cli(&area, &project, &["inspect", &scope_id, "--json"]);
+    assert!(ok, "{detail}");
+    let root_pid = detail["root_pid"].as_u64().unwrap();
+
+    let (ok, second) = cli(&area, &project, &ensure);
+    assert!(ok, "{second}");
+    assert_eq!(second["result"], "REUSED_EXISTING");
+    assert_eq!(second["scope_id"], first["scope_id"]);
+    assert_eq!(second["started_new_process"], false);
+
+    // 強制終止 daemon：服務必須保留，下一次 ensure 按需重啟 daemon 後重用同一服務。
+    let status: Value = serde_json::from_slice(&area.invoke("status", &area.root).stdout).unwrap();
+    kill_pid(status["pid"].as_u64().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while serde_json::from_slice::<Value>(&area.invoke("status", &area.root).stdout).unwrap()["running"]
+        == true
+    {
+        assert!(Instant::now() < deadline, "daemon 未被終止");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (ok, third) = cli(&area, &project, &ensure);
+    assert!(ok, "{third}");
+    assert_eq!(third["result"], "REUSED_EXISTING");
+    assert_eq!(third["scope_id"], first["scope_id"]);
+    assert_eq!(third["started_new_process"], false);
+
+    let (ok, list) = cli(&area, &project, &["list", "--json"]);
+    assert!(ok, "{list}");
+    assert_eq!(list["scopes"].as_array().unwrap().len(), 1);
+
+    kill_pid(root_pid);
 }
 
 #[test]

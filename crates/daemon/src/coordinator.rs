@@ -126,7 +126,12 @@ impl Coordinator {
                 "Herdr surface 尚未提供",
             ));
         }
-        if request.service_name.is_empty() || request.project_root != request.project.0 {
+        // ProjectId 是正規化後的識別（Windows 會轉小寫與正斜線），與 project_root 的
+        // 原始路徑表示不同；兩者皆須存在，比對由 discovery 以 canonical 路徑進行。
+        if request.service_name.is_empty()
+            || request.project.0.is_empty()
+            || request.project_root.is_empty()
+        {
             return Err(error(ErrorCode::InvalidRequest, "服務名稱或專案識別不正確"));
         }
         let key = ServiceKey {
@@ -544,7 +549,8 @@ impl Coordinator {
             scope_id: self.ids.next(),
             service_key: key.clone(),
             process_status: ProcessStatus::Created,
-            owner_status: OwnerStatus::Active,
+            // MVP 沒有可信的 session 事件來源；session ID 只是來源標籤，不能證明 owner 存活。
+            owner_status: OwnerStatus::Unknown,
             surface_status: SurfaceStatus::Active,
             readiness: Readiness::Unknown,
             host_surface: "managed".into(),

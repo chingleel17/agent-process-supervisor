@@ -36,11 +36,11 @@
 - [x] 3.6b 實作 stub ProcessBackend（一般子程序啟動、無保留保證、標示 PERSISTENCE_UNVERIFIED），供 3.10–3.15 測試使用，第 5 組完成後由真實 backend 取代並驗證 3.15 重跑通過
 - [x] 3.7 (M3-05) 實作 PortProbe（IPv4／IPv6 有界連線、declared～+10、u16 上限）與 ProcessObserver（PID、start time、argv、cwd、缺失證據），測試 5173→5174、無 listener、不健康服務、權限缺值
 - [x] 3.8 (M3-06) 實作 discovery 與候選分類（registry → fingerprint → 外部候選，OBSERVED／SUSPECTED、matched_by），測試手動服務為 OBSERVED、相鄰 port 不重用、不同 project／worktree／domain 不合併
-- [ ] 3.9 (M3-07) 實作存活與 readiness 驗證（身分先於 readiness，無 port 為 readiness_unknown），測試 port 被接手不重用、PID 重用不判活、身分有效但不健康為 REUSED_UNHEALTHY
-- [ ] 3.10 (M3-08) 實作 EnsureCoordinator 與 `start`（design D5），測試四種結果與 started_new_process、三次 ensure 一個程序、重用不改 started_by_session_id、SERVICE_CONFLICT、IDENTITY_UNVERIFIED、`start` 同鍵回 SERVICE_CONFLICT、啟動失敗只 rollback 該次新程序
-- [ ] 3.11 (M3-09) 實作 per-ServiceKey 臨界區與等待上限，測試 10 個跨 client ensure 只一個 STARTED、不同鍵不互阻塞、失敗釋鎖不留 STARTING
-- [ ] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
-- [ ] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
+- [x] 3.9 (M3-07) 實作存活與 readiness 驗證（身分先於 readiness，無 port 為 readiness_unknown），測試 port 被接手不重用、PID 重用不判活、身分有效但不健康為 REUSED_UNHEALTHY
+- [x] 3.10 (M3-08) 實作 EnsureCoordinator 與 `start`（design D5），測試四種結果與 started_new_process、三次 ensure 一個程序、重用不改 started_by_session_id、SERVICE_CONFLICT、IDENTITY_UNVERIFIED、`start` 同鍵回 SERVICE_CONFLICT、啟動失敗只 rollback 該次新程序
+- [x] 3.11 (M3-09) 實作 per-ServiceKey 臨界區與等待上限，測試 10 個跨 client ensure 只一個 STARTED、不同鍵不互阻塞、失敗釋鎖不留 STARTING
+- [x] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
+- [x] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
 - [ ] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
 - [x] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
 - [ ] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞

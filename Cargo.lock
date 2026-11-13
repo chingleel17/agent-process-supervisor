@@ -8,6 +8,8 @@ version = "0.1.0"
 dependencies = [
  "agent-proc-core",
  "agent-proc-daemon",
+ "agent-proc-platform-windows",
+ "serde",
  "serde_json",
  "windows-sys",
 ]

@@ -316,6 +316,28 @@ fn holder_loss_degrades_without_killing_service() {
     assert!(case.owned.iter().any(|process| process.alive()));
 }
 
+#[test]
+fn holder_exits_after_service_exits_on_its_own() {
+    let mut case = Case::new(&["--exit-after-secs", "1"], Duration::ZERO);
+    case.capture(2);
+    let holder_path = PathBuf::from(env!("CARGO_BIN_EXE_job-holder"));
+    let holder = case
+        .owned
+        .iter()
+        .find(|process| image(process.handle).eq_ignore_ascii_case(&holder_path.to_string_lossy()))
+        .expect("找不到持有程序");
+    // 服務 1 秒後自行退出；持有程序每 2 秒檢查一次，給足餘裕。
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while holder.alive() {
+        assert!(
+            Instant::now() < deadline,
+            "服務已退出但持有程序仍存活，會成為孤兒程序"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(case.owned.iter().all(|process| !process.alive()));
+}
+
 fn image(handle: HANDLE) -> String {
     let mut text = vec![0_u16; 32768];
     let mut len = text.len() as u32;

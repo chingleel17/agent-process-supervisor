@@ -248,3 +248,167 @@ fn missing(error: io::Error) -> MissingReason {
         _ => MissingReason::Unavailable(error.to_string()),
     }
 }
+
+/// 以系統 listener 快照查詢某個 port 的監聽者 PID；只回報觀測結果，不判定身分。
+pub struct SystemPortProbe;
+
+impl crate::coordinator::PortProbe for SystemPortProbe {
+    fn owner(
+        &self,
+        _domain: &agent_proc_core::types::ExecutionDomain,
+        port: u16,
+    ) -> Result<Option<u32>, CoreError> {
+        #[cfg(windows)]
+        {
+            match default_observer().listeners() {
+                Evidence::Present(listeners) => Ok(listeners
+                    .iter()
+                    .find(|listener| listener.address.port() == port)
+                    .map(|listener| listener.pid)),
+                Evidence::Missing(_) => Ok(None),
+            }
+        }
+        #[cfg(unix)]
+        {
+            let observer = default_observer();
+            for pid in system::process_ids().map_err(platform_error)? {
+                if let Evidence::Present(listeners) = observer.observe(pid).listeners
+                    && listeners
+                        .iter()
+                        .any(|listener| listener.address.port() == port)
+                {
+                    return Ok(Some(pid));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// 以 UTC 的 RFC 3339 格式輸出目前時間。
+pub struct SystemClock;
+
+impl crate::coordinator::Clock for SystemClock {
+    fn now(&self) -> String {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        format_utc(seconds)
+    }
+}
+
+/// 將 Unix 秒數轉為 `YYYY-MM-DDTHH:MM:SSZ`（公曆，Howard Hinnant 的 civil_from_days）。
+fn format_utc(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+/// 產生 `scope-` 開頭的唯一識別；CLI 以此前綴區分 scope_id 與服務名稱。
+pub struct SystemScopeIds {
+    counter: AtomicU64,
+}
+
+impl Default for SystemScopeIds {
+    fn default() -> Self {
+        Self {
+            counter: AtomicU64::new(0),
+        }
+    }
+}
+
+impl crate::coordinator::ScopeIdGenerator for SystemScopeIds {
+    fn next(&self) -> agent_proc_core::types::ScopeId {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let sequence = self.counter.fetch_add(1, Ordering::Relaxed);
+        agent_proc_core::types::ScopeId(format!(
+            "scope-{nanos:x}-{:x}-{sequence:x}",
+            std::process::id()
+        ))
+    }
+}
+
+/// daemon 的組裝點：以使用者 state 目錄建立 registry、backend 與協調器。
+/// `executable` 為目前的 agent-proc 執行檔，Windows 用它擔任 Job handle 持有程序。
+pub fn build_handler(
+    state_root: &Path,
+    executable: PathBuf,
+) -> Result<std::sync::Arc<dyn agent_proc_core::protocol::RequestHandler>, CoreError> {
+    use std::sync::Arc;
+    let paths = StatePaths::new(state_root);
+    let registry = Arc::new(open_registry(&paths)?);
+    let logs = state_root.join("logs");
+    private_directory(&logs).map_err(platform_error)?;
+    let backend = Arc::new(
+        default_backend(BackendConfig {
+            grace: DEFAULT_GRACE,
+            holder_executable: Some(executable),
+            holder_prefix: vec![JOB_HOLDER_COMMAND.into()],
+        })
+        .map_err(platform_error)?,
+    );
+    Ok(Arc::new(crate::coordinator::Coordinator::new(
+        registry,
+        backend,
+        Arc::new(default_observer()),
+        Arc::new(SystemEnumerator),
+        Arc::new(SystemProjectPaths),
+        Arc::new(agent_proc_core::readiness::ReadinessProbe::new()),
+        Arc::new(SystemPortProbe),
+        logs,
+        Arc::new(SystemClock),
+        Arc::new(SystemScopeIds::default()),
+    )))
+}
+
+/// Windows Job handle 持有程序的隱藏子命令名稱。
+pub const JOB_HOLDER_COMMAND: &str = "__job-holder";
+
+/// 明確停止時的優雅停止等待時間。
+pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+    use crate::coordinator::ScopeIdGenerator;
+
+    #[test]
+    fn format_utc_matches_known_dates() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_utc(1_794_528_000), "2026-11-13T00:00:00Z");
+    }
+
+    #[test]
+    fn scope_ids_are_unique_and_prefixed() {
+        let ids = SystemScopeIds::default();
+        let first = ids.next();
+        let second = ids.next();
+        assert!(first.0.starts_with("scope-"));
+        assert_ne!(first, second);
+        assert!(
+            first
+                .0
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        );
+    }
+}
