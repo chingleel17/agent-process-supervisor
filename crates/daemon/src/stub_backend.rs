@@ -38,6 +38,20 @@ impl StubBackend {
 }
 
 impl ProcessBackend for StubBackend {
+    fn members(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        Ok(
+            if self.inspect(boundary, identity)? == ProcessStatus::Running {
+                vec![identity.clone()]
+            } else {
+                Vec::new()
+            },
+        )
+    }
+
     fn spawn(&self, request: &SpawnRequest) -> Result<SpawnedProcess, CoreError> {
         let (program, args) = request.argv.split_first().ok_or_else(|| CoreError {
             code: ErrorCode::StartFailed,

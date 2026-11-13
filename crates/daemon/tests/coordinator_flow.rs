@@ -123,6 +123,7 @@ impl Registry for MemoryRegistry {
 #[derive(Default)]
 struct FakeBackend {
     processes: Mutex<HashMap<u32, ProcessIdentity>>,
+    descendants: Mutex<HashMap<u32, Vec<ProcessIdentity>>>,
     next_pid: AtomicU32,
     spawns: AtomicUsize,
     fail: AtomicBool,
@@ -132,6 +133,23 @@ struct FakeBackend {
 }
 
 impl ProcessBackend for FakeBackend {
+    fn members(
+        &self,
+        _: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        let mut result = vec![identity.clone()];
+        result.extend(
+            self.descendants
+                .lock()
+                .unwrap()
+                .get(&identity.pid)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        Ok(result)
+    }
+
     fn spawn(&self, request: &SpawnRequest) -> Result<SpawnedProcess, CoreError> {
         if self.slow.load(Ordering::SeqCst) && request.service_key.service_name == "slow" {
             self.entered.store(true, Ordering::SeqCst);
@@ -239,10 +257,15 @@ impl ProjectPaths for Paths {
 }
 
 #[derive(Default)]
-struct Ports(Mutex<HashMap<u16, u32>>);
+struct Ports(Mutex<HashMap<u16, u32>>, AtomicBool);
 impl PortProbe for Ports {
-    fn owner(&self, _: &ExecutionDomain, port: u16) -> Result<Option<u32>, CoreError> {
-        Ok(self.0.lock().unwrap().get(&port).copied())
+    fn owner(&self, _: &ExecutionDomain, port: u16) -> Result<Evidence<Option<u32>>, CoreError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Ok(Evidence::Missing(MissingReason::Unsupported));
+        }
+        Ok(Evidence::Present(
+            self.0.lock().unwrap().get(&port).copied(),
+        ))
     }
 }
 
@@ -601,6 +624,68 @@ fn port_conflict_unhealthy_pending_and_identity_priority() {
         EnsureResult::PortConflict
     );
     assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn descendant_listener_is_reused_and_foreign_listener_conflicts() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut request = fixture.request("web");
+    request.declared_port = Some(port);
+    let first = result(fixture.ensure(request.clone()));
+    let root = fixture
+        .registry
+        .get_launch(&first.scope.scope_id)
+        .unwrap()
+        .unwrap()
+        .root_pid
+        .unwrap();
+    let descendant = root + 100;
+    fixture.backend.descendants.lock().unwrap().insert(
+        root,
+        vec![ProcessIdentity {
+            domain: request.domain.clone(),
+            pid: descendant,
+            start_time: u64::from(descendant),
+        }],
+    );
+    fixture.ports.0.lock().unwrap().insert(port, descendant);
+    let second = result(fixture.ensure(request.clone()));
+    assert_eq!(second.result, EnsureResult::ReusedExisting);
+    assert_eq!(second.scope.actual_port, Some(port));
+    fixture.ports.0.lock().unwrap().insert(port, 99);
+    assert_eq!(
+        result(fixture.ensure(request)).result,
+        EnsureResult::PortConflict
+    );
+}
+
+#[test]
+fn unknown_owner_uses_readiness_without_port_conflict() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut request = fixture.request("web");
+    request.declared_port = Some(port);
+    fixture.ports.1.store(true, Ordering::SeqCst);
+    let first = result(fixture.ensure(request.clone()));
+    assert_eq!(first.result, EnsureResult::Started);
+    let second = result(fixture.ensure(request.clone()));
+    assert_eq!(second.result, EnsureResult::ReusedExisting);
+    assert_eq!(second.scope.actual_port, Some(port));
+    fixture.health.0.store(true, Ordering::SeqCst);
+    let unhealthy = result(fixture.ensure(request));
+    assert_eq!(unhealthy.result, EnsureResult::ReusedUnhealthy);
+    assert!(
+        fixture
+            .registry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "port_ownership_unverified")
+    );
 }
 
 #[test]

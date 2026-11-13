@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::protocol::{LogsRequest, Request, RequestHandler, Response, ScopeTarget};
-use agent_proc_core::types::ScopeId;
+use agent_proc_core::traits::ProcessObserver;
+use agent_proc_core::types::{ExecutionDomain, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint, Message};
 use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::Value;
@@ -229,6 +230,35 @@ fn kill_pid(pid: u64) {
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
 }
 
+fn tracked_member(detail: &Value, pid: u64) -> (u64, u64) {
+    let start_time = detail["members"]
+        .as_array()
+        .and_then(|members| members.iter().find(|member| member["pid"] == pid))
+        .and_then(|member| member["start_time"].as_u64())
+        .expect("測試建立的程序必須有可驗證的建立時間");
+    (pid, start_time)
+}
+
+struct OwnedPids(Vec<(u64, u64)>);
+
+impl Drop for OwnedPids {
+    fn drop(&mut self) {
+        let observer = agent_proc_daemon::platform::default_observer();
+        let domain = ExecutionDomain("local".into());
+        for &(pid, start_time) in self.0.iter().rev() {
+            if let Ok(pid) = u32::try_from(pid)
+                && observer
+                    .inspect(&domain, pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|identity| identity.start_time == start_time)
+            {
+                kill_pid(u64::from(pid));
+            }
+        }
+    }
+}
+
 #[test]
 fn ensure_reuses_service_and_reconnects_after_daemon_is_killed() {
     let mut area = TestArea::new();
@@ -267,6 +297,7 @@ fn ensure_reuses_service_and_reconnects_after_daemon_is_killed() {
     let (ok, detail) = cli(&area, &project, &["inspect", &scope_id, "--json"]);
     assert!(ok, "{detail}");
     let root_pid = detail["root_pid"].as_u64().unwrap();
+    let _cleanup = OwnedPids(vec![tracked_member(&detail, root_pid)]);
 
     let (ok, second) = cli(&area, &project, &ensure);
     assert!(ok, "{second}");
@@ -293,8 +324,65 @@ fn ensure_reuses_service_and_reconnects_after_daemon_is_killed() {
     let (ok, list) = cli(&area, &project, &["list", "--json"]);
     assert!(ok, "{list}");
     assert_eq!(list["scopes"].as_array().unwrap().len(), 1);
+}
 
-    kill_pid(root_pid);
+#[test]
+fn ensure_reuses_service_whose_descendant_listens() {
+    let mut area = TestArea::new();
+    area.started = true;
+    let project = area.root.join("project");
+    fs::create_dir(&project).unwrap();
+    let fixture = fixture_binary();
+    let fixture = fixture.to_string_lossy();
+    let reserved = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reserved.local_addr().unwrap().port().to_string();
+    drop(reserved);
+    let ensure = [
+        "ensure",
+        "web",
+        "--port",
+        &port,
+        "--json",
+        "--",
+        &fixture,
+        "--port",
+        &port,
+        "--descendants",
+        "1",
+        "--descendant-listens",
+        "--exit-after-secs",
+        "20",
+    ];
+    let (ok, first) = cli(&area, &project, &ensure);
+    assert!(ok, "{first}");
+    assert_eq!(first["result"], "STARTED");
+    let scope = first["scope_id"].as_str().unwrap();
+    let (ok, detail) = cli(&area, &project, &["inspect", scope, "--json"]);
+    assert!(ok, "{detail}");
+    let root_pid = detail["root_pid"].as_u64().unwrap();
+    let mut cleanup = OwnedPids(vec![tracked_member(&detail, root_pid)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let descendant = loop {
+        let (ok, detail) = cli(&area, &project, &["inspect", scope, "--json"]);
+        assert!(ok, "{detail}");
+        if let Some(pid) = detail["members"].as_array().and_then(|members| {
+            members
+                .iter()
+                .filter_map(|member| member["pid"].as_u64())
+                .find(|pid| *pid != cleanup.0[0].0)
+        }) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "後代未出現在程序邊界");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let (ok, detail) = cli(&area, &project, &["inspect", scope, "--json"]);
+    assert!(ok, "{detail}");
+    cleanup.0.push(tracked_member(&detail, descendant));
+    let (ok, second) = cli(&area, &project, &ensure);
+    assert!(ok, "{second}");
+    assert_eq!(second["result"], "REUSED_EXISTING");
+    assert_eq!(second["scope_id"], first["scope_id"]);
 }
 
 #[test]

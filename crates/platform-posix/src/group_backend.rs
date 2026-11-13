@@ -341,6 +341,56 @@ fn spawn_identified(
 }
 
 impl ProcessBackend for PosixBackend {
+    fn members(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        match boundary {
+            BoundaryReference::ProcessGroup {
+                pgid,
+                root_start_time,
+            } => {
+                if !self.group_state(*pgid, *root_start_time, identity)? {
+                    return Ok(Vec::new());
+                }
+                #[cfg(target_os = "linux")]
+                let list = members().map_err(|cause| system_error("盤點程序群組失敗", cause))?;
+                #[cfg(not(target_os = "linux"))]
+                let list =
+                    members(*pgid).map_err(|cause| system_error("盤點程序群組失敗", cause))?;
+                let mut verified = Vec::new();
+                for member in list.into_iter().filter(|member| {
+                    member.pgid == *pgid && member.session == *pgid && !member.zombie
+                }) {
+                    #[cfg(target_os = "linux")]
+                    let start_time = member.start_time;
+                    #[cfg(not(target_os = "linux"))]
+                    let start_time = match PosixObserver.observe(member.pid).start_time {
+                        Evidence::Present(time) => time,
+                        Evidence::Missing(_) => continue,
+                    };
+                    if start_time >= identity.start_time {
+                        verified.push(ProcessIdentity {
+                            domain: identity.domain.clone(),
+                            pid: member.pid,
+                            start_time,
+                        });
+                    }
+                }
+                Ok(verified)
+            }
+            #[cfg(target_os = "linux")]
+            BoundaryReference::LinuxCgroup { path } => {
+                linux::verified_members(self.cgroup_parent.as_deref(), path, identity)
+            }
+            _ => Err(error(
+                ErrorCode::IdentityUnverified,
+                "不支援的 POSIX boundary",
+            )),
+        }
+    }
+
     fn spawn(&self, request: &SpawnRequest) -> Result<SpawnedProcess, CoreError> {
         let (program, args) = request
             .argv

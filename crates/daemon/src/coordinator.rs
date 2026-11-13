@@ -48,9 +48,13 @@ impl<C: agent_proc_core::readiness::ReadinessConnector + Send + Sync> HealthProb
     }
 }
 
-/// 回傳監聽該 port 的 PID；無監聽者回傳 None。
+/// 已盤點的 port 回傳監聽者 PID（無監聽者為 None）；缺失時不可推斷為空。
 pub trait PortProbe: Send + Sync {
-    fn owner(&self, domain: &ExecutionDomain, port: u16) -> Result<Option<u32>, CoreError>;
+    fn owner(
+        &self,
+        domain: &ExecutionDomain,
+        port: u16,
+    ) -> Result<Evidence<Option<u32>>, CoreError>;
 }
 
 pub trait Clock: Send + Sync {
@@ -213,7 +217,10 @@ impl Coordinator {
         }
 
         if let Some(port) = request.declared_port
-            && self.ports.owner(&key.domain, port)?.is_some()
+            && matches!(
+                self.ports.owner(&key.domain, port)?,
+                Evidence::Present(Some(_))
+            )
         {
             let mut scope = self.new_summary(key, request, Ownership::Suspected);
             scope.process_status = ProcessStatus::Unknown;
@@ -475,20 +482,63 @@ impl Coordinator {
             return Ok(EnsureResult::ReusedExisting);
         };
         let started = Instant::now();
+        let record = self.registry.find(&scope.scope_id)?;
+        let launch = self.registry.get_launch(&scope.scope_id)?;
+        let identity = launch
+            .and_then(|launch| launch.root_pid)
+            .zip(record.and_then(|record| record.pid_start_time))
+            .map(|(pid, start_time)| ProcessIdentity {
+                domain: scope.service_key.domain.clone(),
+                pid,
+                start_time,
+            });
         loop {
-            let pid = self
-                .registry
-                .get_launch(&scope.scope_id)?
-                .and_then(|launch| launch.root_pid);
+            let members = match (scope.boundary_reference.as_ref(), identity.as_ref()) {
+                (Some(boundary), Some(identity)) if scope.ownership == Ownership::Managed => {
+                    self.backend.members(boundary, identity)?
+                }
+                (_, Some(identity)) => vec![identity.clone()],
+                _ => Vec::new(),
+            };
             let mut found = None;
+            let mut unknown = None;
+            let mut foreign_declared = false;
             for port in declared..=declared.saturating_add(10) {
-                if self.ports.owner(&scope.service_key.domain, port)? == pid && pid.is_some() {
-                    found = Some(port);
-                    break;
+                match self.ports.owner(&scope.service_key.domain, port)? {
+                    Evidence::Present(Some(pid))
+                        if members.iter().any(|member| member.pid == pid) =>
+                    {
+                        found = Some(port);
+                        break;
+                    }
+                    Evidence::Present(Some(_)) if port == declared => foreign_declared = true,
+                    Evidence::Missing(_) if port == declared => unknown = Some(port),
+                    _ => {}
                 }
             }
-            let port = found;
+            if foreign_declared {
+                scope.readiness = Readiness::Pending;
+                scope.actual_port = None;
+                scope.port_drifted = false;
+                self.readiness.lock().map_err(lock_error)?.insert(
+                    scope.scope_id.clone(),
+                    ReadinessResult {
+                        readiness: Readiness::Pending,
+                        basis: ReadinessBasis::None,
+                        http_status: None,
+                    },
+                );
+                return Ok(EnsureResult::PortConflict);
+            }
+            let port = found.or(unknown);
             if let Some(port) = port {
+                if found.is_none() {
+                    self.event(
+                        &scope.scope_id,
+                        "port_ownership_unverified",
+                        "port 歸屬未驗證；依 readiness 探測判定",
+                    )?;
+                }
                 scope.actual_port = Some(port);
                 scope.port_drifted = port != declared;
                 let budget = timeout.saturating_sub(started.elapsed());
@@ -524,13 +574,6 @@ impl Coordinator {
                         http_status: None,
                     },
                 );
-                if self
-                    .ports
-                    .owner(&scope.service_key.domain, declared)?
-                    .is_some()
-                {
-                    return Ok(EnsureResult::PortConflict);
-                }
             }
             if !wait || started.elapsed() >= timeout {
                 return Ok(EnsureResult::ReusedUnhealthy);
@@ -649,28 +692,42 @@ impl Coordinator {
             self.registry.save(&record.summary)?;
         }
         let launch = self.registry.get_launch(&record.summary.scope_id)?;
-        let members = launch
+        let root_identity = launch
             .as_ref()
             .and_then(|launch| launch.root_pid)
-            .map(|pid| {
-                let evidence = self
-                    .observer
-                    .observe(&record.summary.service_key.domain, pid);
+            .zip(record.pid_start_time)
+            .map(|(pid, start_time)| ProcessIdentity {
+                domain: record.summary.service_key.domain.clone(),
+                pid,
+                start_time,
+            });
+        let identities = match (record.summary.boundary_reference.as_ref(), root_identity) {
+            (Some(boundary), Some(identity)) if record.summary.ownership == Ownership::Managed => {
+                self.backend.members(boundary, &identity)?
+            }
+            (_, Some(identity)) => vec![identity],
+            _ => Vec::new(),
+        };
+        let members = identities
+            .into_iter()
+            .map(|identity| {
+                let evidence = self.observer.observe(&identity.domain, identity.pid);
                 let start_time = match evidence.start_time {
-                    Evidence::Present(time) => Some(time),
+                    Evidence::Present(time) if time == identity.start_time => Some(time),
                     Evidence::Missing(_) => None,
+                    _ => None,
                 };
                 let command = match evidence.argv {
                     Evidence::Present(argv) => Some(redact_argv(&argv).join(" ")),
                     Evidence::Missing(_) => None,
                 };
-                vec![ProcessMember {
-                    pid,
+                ProcessMember {
+                    pid: identity.pid,
                     start_time,
                     command,
-                }]
+                }
             })
-            .unwrap_or_default();
+            .collect();
         let result = self
             .readiness
             .lock()

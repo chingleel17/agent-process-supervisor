@@ -21,6 +21,7 @@ struct Options {
     descendants: u8,
     generation: u8,
     root_exits: bool,
+    descendant_listens: bool,
     ignore_stop: bool,
     continuous_output: bool,
     argv: Vec<String>,
@@ -49,6 +50,10 @@ fn parse_options() -> Result<Options, String> {
             }
             "--root-exits" => {
                 options.root_exits = true;
+                None
+            }
+            "--descendant-listens" => {
+                options.descendant_listens = true;
                 None
             }
             "--ignore-stop" => {
@@ -83,6 +88,9 @@ fn parse_options() -> Result<Options, String> {
     }
     if options.root_exits && options.descendants == 0 {
         return Err("--root-exits 需要 --descendants".into());
+    }
+    if options.descendant_listens && (options.port.is_none() || options.descendants == 0) {
+        return Err("--descendant-listens 需要 --port 與 --descendants".into());
     }
     Ok(options)
 }
@@ -135,6 +143,9 @@ fn mode(options: &Options) -> String {
     }
     if options.root_exits {
         modes.push("root_exits");
+    }
+    if options.descendant_listens {
+        modes.push("descendant_listens");
     }
     if options.ignore_stop {
         modes.push("ignore_stop");
@@ -196,6 +207,14 @@ fn spawn_descendant(options: &Options) -> io::Result<Option<process::Child>> {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if options.descendant_listens {
+        command.args(["--port", &options.port.expect("已驗證 port").to_string()]);
+    }
+    if options.descendant_listens
+        && let Some(seconds) = options.exit_after_secs
+    {
+        command.args(["--exit-after-secs", &seconds.to_string()]);
+    }
     if options.ignore_stop {
         command.arg("--ignore-stop");
     }
@@ -249,7 +268,11 @@ fn run(options: Options) -> io::Result<i32> {
     if options.delay_secs > 0 {
         thread::sleep(Duration::from_secs(options.delay_secs));
     }
-    let listener = bind_listener(&options)?;
+    let listener = if options.descendant_listens {
+        None
+    } else {
+        bind_listener(&options)?
+    };
     let actual_port = listener
         .as_ref()
         .map(|listener| listener.local_addr().map(|address| address.port()))
@@ -304,6 +327,12 @@ fn run(options: Options) -> io::Result<i32> {
             .exit_after_secs
             .is_some_and(|seconds| start.elapsed() >= Duration::from_secs(seconds))
         {
+            if options.descendant_listens
+                && let Some(child) = &mut child
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Ok(options.exit_code);
         }
         thread::sleep(Duration::from_millis(10));
