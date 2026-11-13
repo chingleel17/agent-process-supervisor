@@ -654,7 +654,23 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
             if query(&endpoint)?.is_some() {
                 ipc::call(&endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown)?;
                 let deadline = Instant::now() + START_TIMEOUT;
-                while query(&endpoint)?.is_some() {
+                // daemon 關閉期間新連線可能被重設或中斷，這正表示 daemon 正在離開。
+                let still_running = |endpoint: &Endpoint| match query(endpoint) {
+                    Ok(pid) => Ok(pid.is_some()),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        Ok(true)
+                    }
+                    Err(error) => Err(error),
+                };
+                while still_running(&endpoint)? {
                     if Instant::now() >= deadline {
                         return Err(
                             io::Error::new(io::ErrorKind::TimedOut, "daemon 停止逾時").into()
