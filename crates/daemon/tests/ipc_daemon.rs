@@ -99,14 +99,13 @@ fn binary() -> &'static Path {
             .parent()
             .unwrap()
             .join(format!("agent-proc{}", std::env::consts::EXE_SUFFIX));
-        if !path.exists() {
-            let status = Command::new("cargo")
-                .args(["build", "-p", "agent-proc-cli"])
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
+        // 一律重新建置：只在檔案不存在時才建置會誤用過期的執行檔。
+        let status = Command::new("cargo")
+            .args(["build", "-p", "agent-proc-cli"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .status()
+            .unwrap();
+        assert!(status.success());
         path
     })
 }
