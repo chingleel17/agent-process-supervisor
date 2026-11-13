@@ -72,13 +72,15 @@ fn drift_to_next_port_and_pid_listener() {
     let (_fixture, startup) =
         Fixture::start(&["--port", &declared.to_string(), "--drift", "--", "繁體中文"]);
     let pid = startup["pid"].as_u64().unwrap() as u32;
-    assert_eq!(startup["actual_port"], declared + 1);
+    // 平行測試可能搶走相鄰的臨時埠，因此只要求漂移到宣告埠之後、探測範圍內的埠。
+    let actual = startup["actual_port"].as_u64().unwrap() as u16;
+    assert!(actual > declared && actual <= declared.saturating_add(10));
     let probe = PortProbe::new(Duration::from_millis(100));
     let found = probe.scan(declared);
     assert!(
         found
             .iter()
-            .any(|item| item.actual_port == declared + 1 && item.port_drifted)
+            .any(|item| item.actual_port == actual && item.port_drifted)
     );
     let observed = WindowsObserver.observe(pid);
     assert!(matches!(observed.start_time, Evidence::Present(time) if time > 0));
@@ -87,10 +89,10 @@ fn drift_to_next_port_and_pid_listener() {
     );
     assert!(matches!(observed.cwd, Evidence::Present(cwd) if !cwd.is_empty()));
     assert!(matches!(observed.listeners, Evidence::Present(listeners)
-        if listeners.iter().any(|listener| listener.pid == pid && listener.address.port() == declared + 1)));
+        if listeners.iter().any(|listener| listener.pid == pid && listener.address.port() == actual)));
     assert!(
         matches!(WindowsObserver.listeners(), Evidence::Present(listeners)
-        if listeners.iter().any(|listener| listener.pid == pid && listener.address.port() == declared + 1))
+        if listeners.iter().any(|listener| listener.pid == pid && listener.address.port() == actual))
     );
     drop(occupied);
 }

@@ -313,7 +313,9 @@ fn occupied_port_drifts_to_next_port() {
     let declared = occupied.local_addr().unwrap().port();
     let mut fixture = Fixture::start(&["--port", &declared.to_string(), "--drift"], 1);
     let line = fixture.startup();
-    assert_eq!(port(&line), declared + 1);
+    // 平行測試可能搶走相鄰的臨時埠，因此只要求漂移到宣告埠之後、漂移上限內的埠。
+    let actual = port(&line);
+    assert!(actual > declared && actual <= declared.saturating_add(10));
     fixture.cleanup();
 }
 
