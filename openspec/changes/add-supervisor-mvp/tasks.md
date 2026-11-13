@@ -5,7 +5,7 @@
 ## 1. 專案骨架
 
 - [x] 1.1 建立 Cargo workspace 與 `core`、`registry-sqlite`、`platform-windows`、`platform-posix`、`surface-herdr`、`daemon`、`cli`、`fixture` crate（design D1），驗證 `cargo build --workspace` 與 `cargo test --workspace` 在 Windows 通過
-- [ ] 1.2 設定 `cargo fmt`、`cargo clippy -D warnings` 與 CI（Windows、Linux、macOS 三平台皆須建置與單元測試通過；Windows 另跑完整整合測試，Linux／macOS 跑基本功能整合測試），驗證空專案三平台 CI 綠燈
+- [x] 1.2 設定 `cargo fmt`、`cargo clippy -D warnings` 與 CI（Windows、Linux、macOS 三平台皆須建置與單元測試通過；Windows 另跑完整整合測試，Linux／macOS 跑基本功能整合測試），驗證空專案三平台 CI 綠燈
 - [x] 1.3 建立 `.gitignore` 與標準格式 `README.md`（目的、安裝、基本命令、非目標），驗證 README 中的建置命令可照抄執行
 
 ## 2. M0 技術驗證
