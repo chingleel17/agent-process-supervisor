@@ -6,3 +6,10 @@ edition = "2024"
 [[bin]]
 name = "agent-proc"
 path = "src/main.rs"
+
+[dependencies]
+agent-proc-daemon = { version = "0.1.0", path = "../daemon" }
+serde_json = "1.0.154"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }

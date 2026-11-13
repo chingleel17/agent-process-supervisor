@@ -5,6 +5,11 @@ version = 4
 [[package]]
 name = "agent-proc-cli"
 version = "0.1.0"
+dependencies = [
+ "agent-proc-daemon",
+ "serde_json",
+ "windows-sys",
+]
 
 [[package]]
 name = "agent-proc-core"
@@ -20,6 +25,9 @@ name = "agent-proc-daemon"
 version = "0.1.0"
 dependencies = [
  "agent-proc-core",
+ "serde",
+ "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

@@ -1,1 +1,677 @@
-//! 同專案 discovery 與候選分類（tasks 3.8）。
+//! 同專案服務探索與外部候選的保守分類。
+
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, ErrorCode};
+use crate::evidence::{Evidence, MissingReason, ProcessEvidence};
+use crate::fingerprint::fingerprint_argv;
+use crate::traits::{ProcessObserver, Registry};
+use crate::types::{ExecutionDomain, Ownership, ProcessIdentity, ScopeSummary, ServiceKey};
+
+/// 候選來源僅供診斷，不作為身分或命令相符的依據。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSource {
+    Herdr,
+    Process,
+    Listener,
+}
+
+/// 列舉器可由平台或 surface 實作；PID 必須由觀測器重新核對。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessCandidate {
+    pub domain: ExecutionDomain,
+    pub pid: u32,
+    pub source: CandidateSource,
+    pub name: Option<String>,
+    pub port: Option<u16>,
+}
+
+pub trait CandidateEnumerator {
+    fn enumerate(&self, key: &ServiceKey) -> Result<Vec<ProcessCandidate>, CoreError>;
+}
+
+/// 由外部注入 canonical 路徑與巢狀專案標記，discovery 不直接存取檔案系統。
+pub trait ProjectPaths {
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf, MissingReason>;
+    /// 回傳該目錄是否為其他專案／worktree 的根；不可讀時保守降級。
+    fn project_marker(&self, directory: &Path) -> Evidence<bool>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchCriterion {
+    RegistryServiceKey,
+    ProjectCwd,
+    ArgvFingerprint,
+    ProcessIdentity,
+}
+
+/// 保留原始缺失原因與 canonical 路徑，供 inspect 呈現比對依據。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateEvidence {
+    pub process: ProcessEvidence,
+    pub canonical_cwd: Evidence<String>,
+    pub argv_fingerprint: Evidence<String>,
+    pub identity: Evidence<ProcessIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifiedCandidate {
+    pub candidate: ProcessCandidate,
+    pub ownership: Ownership,
+    pub matched_by: Vec<MatchCriterion>,
+    pub evidence: CandidateEvidence,
+}
+
+impl ClassifiedCandidate {
+    /// 只有完整交叉驗證的外部程序可供唯讀重用；停止權一律不授予。
+    pub fn reusable(&self) -> bool {
+        self.ownership == Ownership::Observed
+    }
+
+    pub fn stoppable(&self) -> bool {
+        false
+    }
+}
+
+/// Registry 命中僅表示有同鍵記錄；存活與重用須由後續協調器重新驗證。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiscoveryResult {
+    Registry {
+        scope: Box<ScopeSummary>,
+        matched_by: Vec<MatchCriterion>,
+    },
+    Candidates {
+        candidates: Vec<ClassifiedCandidate>,
+    },
+}
+
+pub struct Discovery<'a, R, O, C, P> {
+    registry: &'a R,
+    observer: &'a O,
+    enumerator: &'a C,
+    paths: &'a P,
+}
+
+impl<'a, R: Registry, O: ProcessObserver, C: CandidateEnumerator, P: ProjectPaths>
+    Discovery<'a, R, O, C, P>
+{
+    pub fn new(registry: &'a R, observer: &'a O, enumerator: &'a C, paths: &'a P) -> Self {
+        Self {
+            registry,
+            observer,
+            enumerator,
+            paths,
+        }
+    }
+
+    /// 先查同鍵 registry，再以專案、命令與程序身分交叉核對外部候選。
+    /// `windows` 由執行域的呼叫端指定，不能由目前主機平台推定。
+    pub fn discover(
+        &self,
+        key: &ServiceKey,
+        argv: &[String],
+        windows: bool,
+    ) -> Result<DiscoveryResult, CoreError> {
+        if let Some(scope) = self.registry.get(key)? {
+            return Ok(DiscoveryResult::Registry {
+                scope: Box::new(scope),
+                matched_by: vec![MatchCriterion::RegistryServiceKey],
+            });
+        }
+
+        let project = self
+            .paths
+            .canonicalize(Path::new(&key.project.0))
+            .map_err(|error| CoreError {
+                code: ErrorCode::InvalidRequest,
+                message: format!("無法解析專案路徑：{error:?}"),
+            })?;
+        let expected = (!argv.is_empty()).then(|| fingerprint_argv(argv, windows));
+        let mut candidates = Vec::new();
+        for candidate in self.enumerator.enumerate(key)? {
+            // 執行域不同的 PID 完全不參與這次探索。
+            if candidate.domain != key.domain {
+                continue;
+            }
+            let process = self.observer.observe(&candidate.domain, candidate.pid);
+            let canonical_cwd = match &process.cwd {
+                Evidence::Present(cwd) => match self.paths.canonicalize(Path::new(cwd)) {
+                    Ok(path) => match path.into_os_string().into_string() {
+                        Ok(path) => Evidence::Present(path),
+                        Err(_) => Evidence::Missing(MissingReason::Unavailable(
+                            "canonical cwd 無法表示為 UTF-8".into(),
+                        )),
+                    },
+                    Err(reason) => Evidence::Missing(reason),
+                },
+                Evidence::Missing(reason) => Evidence::Missing(reason.clone()),
+            };
+            let within_project = matches!(&canonical_cwd, Evidence::Present(cwd) if belongs_to_project(self.paths, Path::new(cwd), &project));
+            // 已明確屬於其他專案／worktree 的程序不歸入本專案結果。
+            if matches!(&canonical_cwd, Evidence::Present(_)) && !within_project {
+                continue;
+            }
+            let argv_fingerprint = match &process.argv {
+                Evidence::Present(args) if !args.is_empty() => {
+                    Evidence::Present(fingerprint_argv(args, windows))
+                }
+                Evidence::Present(_) => {
+                    Evidence::Missing(MissingReason::Unavailable("argv 為空".into()))
+                }
+                Evidence::Missing(reason) => Evidence::Missing(reason.clone()),
+            };
+            let command_matches = matches!((&expected, &argv_fingerprint), (Some(expected), Evidence::Present(actual)) if expected == actual);
+            let identity = match self.observer.inspect(&candidate.domain, candidate.pid)? {
+                Some(identity) => Evidence::Present(identity),
+                None => Evidence::Missing(MissingReason::Unavailable("無法核對程序身分".into())),
+            };
+            let identity_matches = matches!(
+                (&identity, &process.pid, &process.start_time),
+                (Evidence::Present(identity), Evidence::Present(pid), Evidence::Present(start_time))
+                    if identity.domain == key.domain && identity.pid == candidate.pid && *pid == candidate.pid && identity.start_time == *start_time
+            );
+            let observed = within_project && command_matches && identity_matches;
+            let mut matched_by = Vec::new();
+            if within_project {
+                matched_by.push(MatchCriterion::ProjectCwd);
+            }
+            if command_matches {
+                matched_by.push(MatchCriterion::ArgvFingerprint);
+            }
+            if identity_matches {
+                matched_by.push(MatchCriterion::ProcessIdentity);
+            }
+            candidates.push(ClassifiedCandidate {
+                candidate,
+                ownership: if observed {
+                    Ownership::Observed
+                } else {
+                    Ownership::Suspected
+                },
+                matched_by,
+                evidence: CandidateEvidence {
+                    process,
+                    canonical_cwd,
+                    argv_fingerprint,
+                    identity,
+                },
+            });
+        }
+        // 同專案、同命令的完整匹配先於僅有線索的外部候選。
+        candidates.sort_by_key(|candidate| !candidate.reusable());
+        Ok(DiscoveryResult::Candidates { candidates })
+    }
+}
+
+/// 已落在其他 Git worktree／巢狀專案時，不以外層專案的 cwd 證據重用。
+fn belongs_to_project(paths: &impl ProjectPaths, cwd: &Path, project: &Path) -> bool {
+    if !cwd.starts_with(project) {
+        return false;
+    }
+    let mut directory = cwd;
+    while directory != project {
+        match paths.project_marker(directory) {
+            Evidence::Present(false) => {}
+            Evidence::Present(true) | Evidence::Missing(_) => return false,
+        }
+        let Some(parent) = directory.parent() else {
+            return false;
+        };
+        directory = parent;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::Listener;
+    use crate::types::{
+        BoundaryQuality, OwnerStatus, ProcessStatus, ProjectId, Readiness, ScopeId, SurfaceStatus,
+    };
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    struct FakeRegistry {
+        scope: Option<ScopeSummary>,
+    }
+
+    impl Registry for FakeRegistry {
+        fn get(&self, _: &ServiceKey) -> Result<Option<ScopeSummary>, CoreError> {
+            Ok(self.scope.clone())
+        }
+        fn save(&self, _: &ScopeSummary) -> Result<(), CoreError> {
+            unreachable!()
+        }
+        fn create(&self, _: &crate::types::ScopeRecord) -> Result<(), CoreError> {
+            unreachable!()
+        }
+    }
+
+    struct FakeObserver {
+        evidence: HashMap<u32, ProcessEvidence>,
+        wrong_start_time: bool,
+    }
+
+    impl ProcessObserver for FakeObserver {
+        fn inspect(
+            &self,
+            domain: &ExecutionDomain,
+            pid: u32,
+        ) -> Result<Option<ProcessIdentity>, CoreError> {
+            Ok(self.evidence.get(&pid).and_then(|evidence| {
+                if let (Evidence::Present(actual_pid), Evidence::Present(start_time)) =
+                    (&evidence.pid, &evidence.start_time)
+                {
+                    Some(ProcessIdentity {
+                        domain: domain.clone(),
+                        pid: *actual_pid,
+                        start_time: *start_time + u64::from(self.wrong_start_time),
+                    })
+                } else {
+                    None
+                }
+            }))
+        }
+        fn observe(&self, _: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+            self.evidence.get(&pid).cloned().expect("測試候選需有證據")
+        }
+    }
+
+    struct FakeEnumerator {
+        candidates: Vec<ProcessCandidate>,
+        calls: Cell<usize>,
+    }
+
+    impl CandidateEnumerator for FakeEnumerator {
+        fn enumerate(&self, _: &ServiceKey) -> Result<Vec<ProcessCandidate>, CoreError> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(self.candidates.clone())
+        }
+    }
+
+    struct FakePaths {
+        nested_marker: Option<PathBuf>,
+    }
+
+    impl ProjectPaths for FakePaths {
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf, MissingReason> {
+            if path
+                .to_string_lossy()
+                .contains("nonexistent-discovery-path")
+            {
+                Err(MissingReason::Unavailable("無法讀取 cwd".into()))
+            } else {
+                Ok(path.to_path_buf())
+            }
+        }
+
+        fn project_marker(&self, directory: &Path) -> Evidence<bool> {
+            Evidence::Present(self.nested_marker.as_deref() == Some(directory))
+        }
+    }
+
+    fn paths() -> FakePaths {
+        FakePaths {
+            nested_marker: None,
+        }
+    }
+
+    fn key(project: &Path, domain: &str) -> ServiceKey {
+        ServiceKey {
+            project: ProjectId(project.to_string_lossy().into_owned()),
+            domain: ExecutionDomain(domain.into()),
+            service_name: "web".into(),
+        }
+    }
+
+    fn candidate(pid: u32, domain: &str, port: u16) -> ProcessCandidate {
+        ProcessCandidate {
+            domain: ExecutionDomain(domain.into()),
+            pid,
+            source: CandidateSource::Listener,
+            name: Some("web".into()),
+            port: Some(port),
+        }
+    }
+
+    fn evidence(pid: u32, cwd: Evidence<String>, argv: Evidence<Vec<String>>) -> ProcessEvidence {
+        ProcessEvidence {
+            pid: Evidence::Present(pid),
+            start_time: Evidence::Present(u64::from(pid) * 100),
+            argv,
+            cwd,
+            listeners: Evidence::Present(Vec::<Listener>::new()),
+        }
+    }
+
+    fn args() -> Vec<String> {
+        ["vite", "--port", "5173"].map(str::to_owned).to_vec()
+    }
+
+    fn setup(entries: Vec<(ProcessCandidate, ProcessEvidence)>) -> (FakeObserver, FakeEnumerator) {
+        let mut candidates = Vec::new();
+        let mut evidence = HashMap::new();
+        for (candidate, observation) in entries {
+            evidence.insert(candidate.pid, observation);
+            candidates.push(candidate);
+        }
+        (
+            FakeObserver {
+                evidence,
+                wrong_start_time: false,
+            },
+            FakeEnumerator {
+                candidates,
+                calls: Cell::new(0),
+            },
+        )
+    }
+
+    fn discovered(result: DiscoveryResult) -> Vec<ClassifiedCandidate> {
+        match result {
+            DiscoveryResult::Candidates { candidates } => candidates,
+            _ => panic!("預期外部候選"),
+        }
+    }
+
+    #[test]
+    fn manual_service_is_observed_with_serializable_evidence() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (observer, enumerator) = setup(vec![(
+            candidate(10, "local", 5174),
+            evidence(
+                10,
+                Evidence::Present(project.join("src").to_string_lossy().into_owned()),
+                Evidence::Present(["vite", "--port", "5174"].map(str::to_owned).to_vec()),
+            ),
+        )]);
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].ownership, Ownership::Observed);
+        assert!(items[0].reusable());
+        assert!(!items[0].stoppable());
+        assert_eq!(
+            items[0].matched_by,
+            vec![
+                MatchCriterion::ProjectCwd,
+                MatchCriterion::ArgvFingerprint,
+                MatchCriterion::ProcessIdentity
+            ]
+        );
+        let value = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(value["ownership"], "OBSERVED");
+        assert_eq!(value["matched_by"][0], "project_cwd");
+        assert_eq!(
+            value["evidence"]["process"]["cwd"]["Present"],
+            project.join("src").to_string_lossy().as_ref()
+        );
+    }
+
+    #[test]
+    fn adjacent_port_and_name_do_not_override_command_or_project() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let other = project.parent().unwrap().join("fixture");
+        let (observer, enumerator) = setup(vec![
+            (
+                candidate(11, "local", 5174),
+                evidence(
+                    11,
+                    Evidence::Present(project.to_string_lossy().into_owned()),
+                    Evidence::Present(vec!["vite".into(), "build".into()]),
+                ),
+            ),
+            (
+                candidate(12, "local", 5174),
+                evidence(
+                    12,
+                    Evidence::Present(other.to_string_lossy().into_owned()),
+                    Evidence::Present(args()),
+                ),
+            ),
+        ]);
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].ownership, Ownership::Suspected);
+        assert!(!items[0].reusable());
+        assert_eq!(
+            items[0].matched_by,
+            vec![MatchCriterion::ProjectCwd, MatchCriterion::ProcessIdentity]
+        );
+    }
+
+    #[test]
+    fn missing_or_unreadable_cwd_and_argv_are_not_observed() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (observer, enumerator) = setup(vec![
+            (
+                candidate(13, "local", 5173),
+                evidence(
+                    13,
+                    Evidence::Missing(MissingReason::AccessDenied),
+                    Evidence::Present(args()),
+                ),
+            ),
+            (
+                candidate(14, "local", 5173),
+                evidence(
+                    14,
+                    Evidence::Present(
+                        project
+                            .join("nonexistent-discovery-path")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    Evidence::Present(args()),
+                ),
+            ),
+            (
+                candidate(15, "local", 5173),
+                evidence(
+                    15,
+                    Evidence::Present(project.to_string_lossy().into_owned()),
+                    Evidence::Missing(MissingReason::Unsupported),
+                ),
+            ),
+        ]);
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 3);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.ownership == Ownership::Suspected)
+        );
+        assert_eq!(
+            items[0].evidence.canonical_cwd,
+            Evidence::Missing(MissingReason::AccessDenied)
+        );
+        assert!(matches!(
+            items[1].evidence.canonical_cwd,
+            Evidence::Missing(MissingReason::Unavailable(_))
+        ));
+        assert_eq!(
+            items[2].evidence.argv_fingerprint,
+            Evidence::Missing(MissingReason::Unsupported)
+        );
+    }
+
+    #[test]
+    fn distinct_project_worktree_and_domain_are_not_merged() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sibling = project.parent().unwrap().join("fixture");
+        let (observer, enumerator) = setup(vec![
+            (
+                candidate(16, "local", 5173),
+                evidence(
+                    16,
+                    Evidence::Present(sibling.to_string_lossy().into_owned()),
+                    Evidence::Present(args()),
+                ),
+            ),
+            (
+                candidate(17, "other-domain", 5173),
+                evidence(
+                    17,
+                    Evidence::Present(project.to_string_lossy().into_owned()),
+                    Evidence::Present(args()),
+                ),
+            ),
+        ]);
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert!(items.is_empty());
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(&sibling, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].candidate.pid, 16);
+    }
+
+    #[test]
+    fn reused_pid_with_different_start_time_is_suspected() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut observer, enumerator) = setup(vec![(
+            candidate(18, "local", 5173),
+            evidence(
+                18,
+                Evidence::Present(project.to_string_lossy().into_owned()),
+                Evidence::Present(args()),
+            ),
+        )]);
+        observer.wrong_start_time = true;
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items[0].ownership, Ownership::Suspected);
+        assert_eq!(
+            items[0].matched_by,
+            vec![MatchCriterion::ProjectCwd, MatchCriterion::ArgvFingerprint]
+        );
+    }
+
+    #[test]
+    fn nested_worktree_does_not_belong_to_outer_project() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let nested = project.join("nested-worktree");
+        let (observer, enumerator) = setup(vec![(
+            candidate(19, "local", 5173),
+            evidence(
+                19,
+                Evidence::Present(nested.to_string_lossy().into_owned()),
+                Evidence::Present(args()),
+            ),
+        )]);
+        let paths = FakePaths {
+            nested_marker: Some(nested),
+        };
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths,
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn registry_hit_skips_external_enumeration() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let service_key = key(project, "local");
+        let scope = ScopeSummary {
+            scope_id: ScopeId("scope".into()),
+            service_key: service_key.clone(),
+            process_status: ProcessStatus::Unknown,
+            owner_status: OwnerStatus::Unknown,
+            surface_status: SurfaceStatus::Unreachable,
+            readiness: Readiness::Unknown,
+            host_surface: "managed".into(),
+            ownership: Ownership::Managed,
+            boundary_quality: BoundaryQuality::Unverified,
+            boundary_reference: None,
+            boundary_verified: false,
+            declared_port: None,
+            actual_port: None,
+            port_drifted: false,
+            started_by_session_id: None,
+            last_verified: None,
+        };
+        let (observer, enumerator) = setup(vec![]);
+        let result = Discovery::new(
+            &FakeRegistry {
+                scope: Some(scope.clone()),
+            },
+            &observer,
+            &enumerator,
+            &paths(),
+        )
+        .discover(&service_key, &args(), false)
+        .unwrap();
+        assert_eq!(
+            result,
+            DiscoveryResult::Registry {
+                scope: Box::new(scope),
+                matched_by: vec![MatchCriterion::RegistryServiceKey]
+            }
+        );
+        assert_eq!(enumerator.calls.get(), 0);
+    }
+}

@@ -31,11 +31,11 @@
 - [x] 3.3 (M3-02) 實作 argv 正規化與 fingerprint，以表格測試驗證 dev／加 port 相同、build／test 不同、未知命令位置數字不移除、Windows 路徑正規化
 - [x] 3.4 (M3-03) 實作 SQLite registry（WAL、migration 版本表、六類資料、存活 ServiceKey 唯一索引），測試 ServiceKey 查詢、交易 rollback、schema 升級與重開機後舊記錄不被誤認
 - [x] 3.5 (M3-04) 實作跨平台 `fixture` binary（port、漂移、readiness 失敗、慢啟動、定時退出、多層後代、root 先退、忽略優雅停止、特殊 argv），驗證每種模式皆有整合測試且測試結束自行回收
-- [ ] 3.6 (M3-03b) 實作 daemon IPC：單一實例端點（named pipe／UDS、同使用者權限）與版本化 JSON 協定，整合測試驗證端點不依 cwd 改變、端點被占用時有界失敗、版本不相容回錯、無 TCP listener
-- [ ] 3.6a (M3-03b) 實作按需啟動與 `daemon start|stop|status`，整合測試驗證兩專案 10 個並行 client 只有一個 daemon、啟動等待有上限、無 herdr 可運作、client 離開 daemon 持續運行
+- [x] 3.6 (M3-03b) 實作 daemon IPC：單一實例端點（named pipe／UDS、同使用者權限）與版本化 JSON 協定，整合測試驗證端點不依 cwd 改變、端點被占用時有界失敗、版本不相容回錯、無 TCP listener
+- [x] 3.6a (M3-03b) 實作按需啟動與 `daemon start|stop|status`，整合測試驗證兩專案 10 個並行 client 只有一個 daemon、啟動等待有上限、無 herdr 可運作、client 離開 daemon 持續運行
 - [x] 3.6b 實作 stub ProcessBackend（一般子程序啟動、無保留保證、標示 PERSISTENCE_UNVERIFIED），供 3.10–3.15 測試使用，第 5 組完成後由真實 backend 取代並驗證 3.15 重跑通過
 - [x] 3.7 (M3-05) 實作 PortProbe（IPv4／IPv6 有界連線、declared～+10、u16 上限）與 ProcessObserver（PID、start time、argv、cwd、缺失證據），測試 5173→5174、無 listener、不健康服務、權限缺值
-- [ ] 3.8 (M3-06) 實作 discovery 與候選分類（registry → fingerprint → 外部候選，OBSERVED／SUSPECTED、matched_by），測試手動服務為 OBSERVED、相鄰 port 不重用、不同 project／worktree／domain 不合併
+- [x] 3.8 (M3-06) 實作 discovery 與候選分類（registry → fingerprint → 外部候選，OBSERVED／SUSPECTED、matched_by），測試手動服務為 OBSERVED、相鄰 port 不重用、不同 project／worktree／domain 不合併
 - [ ] 3.9 (M3-07) 實作存活與 readiness 驗證（身分先於 readiness，無 port 為 readiness_unknown），測試 port 被接手不重用、PID 重用不判活、身分有效但不健康為 REUSED_UNHEALTHY
 - [ ] 3.10 (M3-08) 實作 EnsureCoordinator 與 `start`（design D5），測試四種結果與 started_new_process、三次 ensure 一個程序、重用不改 started_by_session_id、SERVICE_CONFLICT、IDENTITY_UNVERIFIED、`start` 同鍵回 SERVICE_CONFLICT、啟動失敗只 rollback 該次新程序
 - [ ] 3.11 (M3-09) 實作 per-ServiceKey 臨界區與等待上限，測試 10 個跨 client ensure 只一個 STARTED、不同鍵不互阻塞、失敗釋鎖不留 STARTING
@@ -66,7 +66,7 @@
 
 ## 6. M4 Host surface 與 herdr（依 3.1、3.7；真實 herdr 依 M0）
 
-- [ ] 6.1 (M4-01) 實作 `HostSurfaceProvider` 與 managed provider（委派 ProcessBackend），測試 drop／client 離線不清理程序、stoppable 由 boundary 決定
+- [x] 6.1 (M4-01) 實作 `HostSurfaceProvider` 與 managed provider（委派 ProcessBackend），測試 drop／client 離線不清理程序、stoppable 由 boundary 決定
 - [ ] 6.2 (M4-02) 實作 surface 資料與 PlacementEngine（herdr unavailable stub），測試 auto 降級、`--surface herdr` 不可用回 SURFACE_UNAVAILABLE、`--surface managed` 不探測、CI 預設 managed、非 TTY 不視為 CI、不彈窗
 - [ ] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
 - [ ] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
