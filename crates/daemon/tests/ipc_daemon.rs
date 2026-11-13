@@ -83,10 +83,13 @@ impl Drop for TestArea {
     fn drop(&mut self) {
         if self.started {
             let output = self.invoke("stop", &self.root);
-            assert!(
-                output.status.success(),
-                "無法回收本次測試啟動的 daemon：{output:?}"
-            );
+            // 測試本身已失敗時不可再 panic，否則二次 panic 會中止整個測試程序並遮蔽原始錯誤。
+            if !std::thread::panicking() {
+                assert!(
+                    output.status.success(),
+                    "無法回收本次測試啟動的 daemon：{output:?}"
+                );
+            }
         }
         let _ = fs::remove_dir_all(&self.root);
         #[cfg(target_os = "macos")]
