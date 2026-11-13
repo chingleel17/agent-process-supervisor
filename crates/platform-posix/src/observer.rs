@@ -467,7 +467,7 @@ mod platform {
                     size as c_int,
                 )
             };
-            if read == 0 && matches!(read_info(pid as u32, 3, 136), Ok(_)) {
+            if read == 0 && read_info(pid as u32, 3, 136).is_ok() {
                 return Evidence::Present(Vec::new());
             }
             if read <= 0 {
@@ -476,7 +476,7 @@ mod platform {
             if read as usize == size {
                 continue;
             }
-            if read as usize % entry_size != 0 {
+            if !(read as usize).is_multiple_of(entry_size) {
                 return Evidence::Missing(MissingReason::Unavailable("fd 清單長度不完整".into()));
             }
             let mut found = Vec::new();
@@ -596,7 +596,8 @@ mod platform {
 
         #[test]
         fn argv_stops_before_environment_and_preserves_empty_argument() {
-            let mut bytes = (3 as c_int).to_ne_bytes().to_vec();
+            let argc: c_int = 3;
+            let mut bytes = argc.to_ne_bytes().to_vec();
             bytes
                 .extend_from_slice(b"/bin/app\0\0app\0\0\xe4\xb8\xad\xe6\x96\x87\0SECRET=hidden\0");
             assert_eq!(parse_argv(&bytes).unwrap(), ["app", "", "中文"]);
