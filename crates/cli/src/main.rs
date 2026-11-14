@@ -19,6 +19,8 @@ use agent_proc_daemon::ipc::{self, Endpoint};
 use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::{Value, json};
 
+mod init;
+
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOG_BYTES: usize = 128 * 1024;
 const MAX_LOG_LINES: usize = 10_000;
@@ -339,6 +341,9 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("init") {
+        std::process::exit(init::run(&args[1..]));
+    }
     // Windows Job handle 持有程序：必須在一般命令解析之前處理。
     #[cfg(windows)]
     if args.first().map(String::as_str) == Some(agent_proc_daemon::platform::JOB_HOLDER_COMMAND) {
@@ -375,7 +380,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
-                "用法：agent-proc ensure|start <name> [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；daemon start|stop|status"
+                "用法：agent-proc ensure|start <name> [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；daemon start|stop|status\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
         }

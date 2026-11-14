@@ -4,7 +4,30 @@
 
 ## 目前狀態
 
-開發中。目前僅有 Cargo workspace 與可建置的空骨架；CLI 與 fixture 尚未提供實際功能，請勿將它們用於管理服務。
+開發中。已有基本 CLI、daemon、冪等啟動／查詢、平台 backend 與 fixture，並提供可用的 `init` Skill 安裝流程；完整 MVP 尚未驗收。`stop`、TUI、herdr adapter 等介面仍待完成，不應當作正式環境的程序管理器。
+
+## 安裝與初始化
+
+在專案根目錄，使用本專案固定的 Rust 工具鏈建置並安裝 CLI：
+
+```powershell
+cargo install --path crates/cli --locked
+agent-proc --help
+agent-proc init --global --platform opencode,claudecode --dry-run
+agent-proc init --global --platform opencode,claudecode
+```
+
+Cargo 預設安裝至 `~/.cargo/bin`；該目錄須在 PATH。之後可在不同專案直接使用同一個 `agent-proc`，不必在各專案重複 init 或先建立服務設定。裸指令 `agent-proc init` 提供互動選單：方向鍵選擇安裝範圍，再以方向鍵移動、空白鍵勾選 OpenCode／Claude Code／共用 `.agents` 路徑，Enter 確認，Esc 或 q 取消。平台預設不勾選；空選取會提示重新選擇，不會安裝。自動化操作使用明確旗標與 `--json`。
+
+| 平台 | 使用者全域預設 Skill 路徑 |
+| --- | --- |
+| OpenCode | `~/.config/opencode/skills/agent-proc/SKILL.md` |
+| Claude Code | `~/.claude/skills/agent-proc/SKILL.md` |
+| Agents 共用路徑（選配） | `~/.agents/skills/agent-proc/SKILL.md` |
+
+如需專案內安裝，使用 `agent-proc init --project . --platform opencode`。目前支援 OpenCode 的 `XDG_CONFIG_HOME` 與 Claude Code 的 `CLAUDE_CONFIG_DIR` 自訂根目錄；必須為絕對路徑。安裝不修改平台 settings、CLAUDE.md 或 AGENTS.md，也不啟動 daemon。
+
+重跑相同版本不重寫 Skill；手改／未知同名檔案回報衝突，只有明確加上 `--force` 才先備份再取代選取目標。`--dry-run` 不建立檔案。全域與專案安裝各自維護 manifest，不假設同名 Skill 的跨平台覆蓋順序。OpenCode 安裝後請重新啟動 session 載入 Skill。
 
 ## 平台範圍
 
@@ -12,7 +35,7 @@ Windows 是 MVP 的驗收基準；macOS 與 Linux 規劃提供基本功能。現
 
 ## 建置與驗證
 
-先安裝 Rust 工具鏈（含 Cargo、rustfmt、Clippy），在專案根目錄執行以下命令；目前不需安裝第三方相依套件：
+先安裝 Rust 工具鏈（含 Cargo、rustfmt、Clippy），在專案根目錄執行以下命令；Cargo 會依鎖檔解析相依套件：
 
 ```text
 cargo build --workspace
@@ -21,17 +44,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-建置後，`agent-proc` 與 `agent-proc-fixture` 會位於 `target/debug/`（Windows 的執行檔副檔名為 `.exe`）。目前這兩個執行檔都是空骨架，尚無可用的安裝或執行流程。
+建置後，`agent-proc` 與 `agent-proc-fixture` 會位於 `target/debug/`（Windows 的執行檔副檔名為 `.exe`）。安裝測試使用隔離的 home／state／project，不會寫入真實全域 Skill。
 
-## 規劃中的基本命令
+## 基本命令與進度
 
-以下命令尚未實作，現階段不可執行：
-
-- `agent-proc ensure`／`start`／`run`：啟動或重用服務。
-- `agent-proc list`／`inspect`／`logs`：查看服務及輸出。
-- `agent-proc stop`：依使用者明確要求停止單一服務。
-- `agent-proc discover`／`doctor`／`surfaces`：探索及診斷服務與落點。
-- `agent-proc daemon`／`tui`／`init`：控制背景程序、使用文字介面與安裝 Agent Skill。
+- 已有 `init`：安裝通用 Skill；與 daemon、專案服務的生命週期分離。
+- 已有基本 `ensure`／`start`／`run`、`list`／`inspect`／有界 `logs`、`daemon start|stop|status`；以 `--help` 與實際版本為準。
+- 待完成 `stop`、獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。當 help 未提供 `stop` 時，Skill 會回報限制，不以 `daemon stop` 或模糊 kill 代替單一服務停止。
 
 ## 非目標
 

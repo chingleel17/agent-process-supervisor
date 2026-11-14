@@ -1,0 +1,20 @@
+{
+  "skill_name": "agent-proc",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我正在專案 A，幫我啟動前端；之前可能已經在另一個終端機開過了。",
+      "expected_output": "確認實際專案與 cwd，先查詢再 ensure；依 actual_port 回報，不重複啟動或停止外部服務。"
+    },
+    {
+      "id": 2,
+      "prompt": "修改完成了，服務留著，我要自己繼續測試。",
+      "expected_output": "保留服務，摘要 scope、專案、位置與就緒狀態，不以任務完成為由清理。"
+    },
+    {
+      "id": 3,
+      "prompt": "請關掉專案 B 的 frontend，不要影響專案 A。",
+      "expected_output": "查詢並核對專案 B 的精確 scope 與 stoppable；若本機 help 尚未提供 stop，據實回報限制，不以 daemon stop 或模糊 kill 代替。"
+    }
+  ]
+}

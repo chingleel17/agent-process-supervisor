@@ -44,11 +44,19 @@ init SHALL 支援 `--global` 與 `--project <path>` 兩種範圍及 `opencode`�
 - **THEN** 命令在寫入前失敗並列出支援的平台
 
 ### Requirement: 互動選擇流程
-有 TTY 且未指定範圍時，init SHALL 先讓使用者選擇「目前使用者全域（推薦）」或「目前專案」，再複選平台；推薦值 MUST NOT 被視為靜默寫入授權。選目前專案時 MUST 顯示 cwd 解析出的安裝根目錄，不自動向上安裝。
+有 TTY 且未指定範圍時，init SHALL 以方向鍵單選「目前使用者全域（推薦）」或「目前專案」，再列出全部支援平台供複選。平台選單 MUST 支援方向鍵移動、空白鍵切換勾選、Enter 確認、Esc 或 q 取消，且預設不勾選任何平台；空選取時 SHALL 提示至少選一項並留在選單，不寫入檔案。推薦值 MUST NOT 被視為靜默寫入授權。範圍選單 MUST 顯示 cwd 解析出的專案安裝根目錄，不自動向上安裝。
 
 #### Scenario: 互動取消
-- **WHEN** 使用者在互動選擇中取消或未選任何平台
+- **WHEN** 使用者在任一互動選單按 Esc 或 q 取消
 - **THEN** init 結束且未寫入任何檔案
+
+#### Scenario: 空白鍵複選平台
+- **WHEN** 使用者以方向鍵移動並用空白鍵勾選 OpenCode 與 Claude Code，再按 Enter
+- **THEN** init 僅將這兩個平台加入安裝計畫，不必輸入平台名稱或逗號
+
+#### Scenario: 空選取不安裝
+- **WHEN** 使用者未勾選任何平台就按 Enter
+- **THEN** init 顯示至少選擇一個平台的提示，留在平台選單且未寫入任何檔案
 
 ### Requirement: 專案目標解析
 專案安裝的路徑 SHALL 依 init 的 cwd 解析並 canonical 化，不要求 Git；目標不存在時 MUST 回錯。

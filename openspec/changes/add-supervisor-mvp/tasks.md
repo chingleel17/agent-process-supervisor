@@ -47,12 +47,13 @@
 
 ## 4. M5 Skill 與 init（依 3.12、3.12a）
 
-- [ ] 4.1 (M5-01) 撰寫通用 `agent-proc` SKILL.md 模板（frontmatter name／description／template version，流程依 `skill-installation` spec），以測試比對模板內每個命令範例與 CLI `--help`／JSON 欄位一致，並檢查無 Bash 專屬語法、無自動清理指示
-- [ ] 4.2 (M5-02) 實作平台 adapter 與範圍選擇（六組合路徑、依鎖定版本文件解析平台自訂設定根目錄並於 dry-run 顯示、全域安裝不需管理員權限、TTY 互動推薦／複選／取消、非 TTY 與 `--json` 必填、互斥旗標、未知平台寫入前拒絕），以暫存 home fixture 測試
-- [ ] 4.3 (M5-03) 實作雙範圍路徑解析與邊界檢查（canonical、不要求 Git、不向上安裝、symlink／junction 逃逸），測試空白／中文路徑、嵌套專案、不存在 project、全域不污染專案
-- [ ] 4.4 (M5-04) 實作獨立 manifest、per-file atomic replace、冪等、雜湊比對更新、INIT_CONFLICT、`--force` 備份、部分失敗恢復，兩範圍各測新裝、重跑、升級、手改、無 manifest、權限失敗、中斷重跑
-- [ ] 4.5 (M5-05) 完成 `init` CLI 輸出（`--dry-run`、`--json`、摘要分類、同名來源提示、平台重新載入提示、非零退出碼），測試 dry-run 不建立檔案且不啟動 daemon、init 不修改 CLAUDE.md／AGENTS.md／settings
-- [ ] 4.6 更新 README 的安裝與 init 章節，驗證文件中的 init 命令可照抄執行
+- [x] 4.1 (M5-01) 撰寫通用 `agent-proc` SKILL.md 模板（frontmatter name／description／template version，流程依 `skill-installation` spec），以測試比對模板內每個命令範例與 CLI `--help`／JSON 欄位一致，並檢查無 Bash 專屬語法、無自動清理指示
+- [x] 4.2 (M5-02) 實作平台 adapter 與範圍選擇（六組合路徑、依鎖定版本文件解析平台自訂設定根目錄並於 dry-run 顯示、全域安裝不需管理員權限、TTY 互動推薦／複選／取消、非 TTY 與 `--json` 必填、互斥旗標、未知平台寫入前拒絕），以暫存 home fixture 測試
+- [x] 4.3 (M5-03) 實作雙範圍路徑解析與邊界檢查（canonical、不要求 Git、不向上安裝、symlink／junction 逃逸），測試空白／中文路徑、嵌套專案、不存在 project、全域不污染專案
+- [x] 4.4 (M5-04) 實作獨立 manifest、per-file atomic replace、冪等、雜湊比對更新、INIT_CONFLICT、`--force` 備份、部分失敗恢復，兩範圍各測新裝、重跑、升級、手改、無 manifest、權限失敗、中斷重跑
+  - Windows 安裝整合測試涵蓋兩範圍的 OS 拒絕取代、manifest 未提交的中斷狀態復原、備份／重跑與 OS lock 釋放；macOS／Linux 實機與 Agent 載入端到端驗收仍由整體平台驗收追蹤。
+- [x] 4.5 (M5-05) 完成 `init` CLI 輸出（`--dry-run`、`--json`、摘要分類、同名來源提示、平台重新載入提示、非零退出碼），測試 dry-run 不建立檔案且不啟動 daemon、init 不修改 CLAUDE.md／AGENTS.md／settings
+- [x] 4.6 更新 README 的安裝與 init 章節，驗證文件中的 init 命令可照抄執行
 
 ## 5. M2 平台邊界（5.1 依 2.1–2.1d 與 2.9；其餘依 3.1、3.5）
 

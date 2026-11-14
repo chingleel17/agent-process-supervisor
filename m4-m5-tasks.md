@@ -30,7 +30,7 @@ M5 採「全域通用 Skill 優先、專案安裝選配」，兩種範圍共用�
 | claudecode | `~/.claude/skills/agent-proc/SKILL.md` | `.claude/skills/agent-proc/SKILL.md` |
 | agents | `~/.agents/skills/agent-proc/SKILL.md` | `.agents/skills/agent-proc/SKILL.md` |
 
-有 TTY 且未指定範圍時，先選「目前使用者全域（推薦）」／「目前專案」，再複選平台。非互動使用 `--global --platform opencode,claudecode` 或 `--project . --platform opencode`；非 TTY／--json 缺明確範圍或平台即報錯。--global 與 --project 互斥；未知平台在任何寫入前拒絕。
+有 TTY 且未指定範圍時，以方向鍵單選「目前使用者全域（推薦）」／「目前專案」，再顯示全部三個平台供空白鍵複選；Enter 確認，Esc 或 q 取消。平台預設不勾選，空選取時提示重選、不寫入。非互動使用 `--global --platform opencode,claudecode` 或 `--project . --platform opencode`；非 TTY／--json 缺明確範圍或平台即報錯。--global 與 --project 互斥；未知平台在任何寫入前拒絕。
 
 驗收：六組合、互動推薦、單選／複選／取消／空選擇／互斥旗標；列出 scope 與確切路徑。掃描選取目標及已知可探索的同名來源，提示版本與重疊，不依賴跨平台覆蓋順序、不掃描全部磁碟。agents 是共用路徑，不聲稱所有 Agent 都支援。自訂平台設定根目錄依鎖定版本文件測試。
 

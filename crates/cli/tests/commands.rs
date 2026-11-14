@@ -290,3 +290,59 @@ fn run_propagates_child_exit_code_without_daemon() {
     assert_eq!(output.status.code(), Some(37));
     assert!(area.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn every_skill_command_example_matches_cli_and_json_contract() {
+    let area = Area::new();
+    let template = include_str!("../assets/agent-proc/SKILL.md");
+    let help = area.invoke(&area.root, &["--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    let mut count = 0;
+    for block in template.split("```text\n").skip(1) {
+        for line in block.split("```").next().unwrap().lines() {
+            let Some(example) = line.strip_prefix("agent-proc ") else {
+                continue;
+            };
+            let args: Vec<String> = example
+                .split_whitespace()
+                .map(|word| match word.trim_matches('"') {
+                    "<project-root>" | "<service-directory>" => {
+                        area.root.to_string_lossy().into_owned()
+                    }
+                    "<scope-id>" => "scope-fixture".into(),
+                    word => word.into(),
+                })
+                .collect();
+            assert!(help.contains(&args[0]), "help 未提供 Skill 的命令：{line}");
+            let args_ref: Vec<_> = args.iter().map(String::as_str).collect();
+            let output = area.invoke(&area.root, &args_ref);
+            assert!(
+                output.status.success(),
+                "Skill 範例無法執行：{line}；{output:?}"
+            );
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            match args[0].as_str() {
+                "ensure" => {
+                    assert_eq!(value["scope_id"], "scope-fixture");
+                    assert_eq!(value["actual_port"], 5173);
+                    assert_eq!(value["started_new_process"], false);
+                    assert!(
+                        value.get("scope").is_none(),
+                        "Skill 必須遵循 flattened ensure schema"
+                    );
+                }
+                "list" => assert!(value["scopes"].is_array()),
+                "inspect" => {
+                    assert_eq!(value["scope_id"], "scope-fixture");
+                    assert!(value["members"].is_array());
+                }
+                "logs" => assert!(value["text"].is_string()),
+                _ => panic!("範例需要增加合約驗證：{line}"),
+            }
+            count += 1;
+        }
+    }
+    assert_eq!(count, 4);
+    assert!(template.contains("沒有額外的 scope 包裝層"));
+}
