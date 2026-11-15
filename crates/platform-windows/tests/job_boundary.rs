@@ -32,6 +32,22 @@ fn backend(grace: Duration) -> WindowsJobBackend {
     WindowsJobBackend::new(PathBuf::from(env!("CARGO_BIN_EXE_job-holder")), grace)
 }
 
+/// 與 `job-holder` 測試程式相同的結束證明目錄。
+fn marker_directory() -> PathBuf {
+    std::env::temp_dir().join("agent-proc-test-job-exits")
+}
+
+fn marker_backend() -> WindowsJobBackend {
+    backend(Duration::ZERO).with_exit_marker_dir(marker_directory())
+}
+
+fn marker_file(process: &SpawnedProcess) -> PathBuf {
+    let agent_proc_core::types::BoundaryReference::WindowsJob { name } = &process.boundary else {
+        panic!("預期 Windows Job 邊界");
+    };
+    marker_directory().join(name.replace('\\', "_"))
+}
+
 struct OwnedProcess {
     handle: HANDLE,
     start_time: u64,
@@ -308,6 +324,15 @@ fn holder_loss_degrades_without_killing_service() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(case.owned.iter().any(|process| process.alive()));
+    // 名稱消失但服務仍存活：沒有持有程序的結束證明，絕不可判定為已停止。
+    assert!(!marker_file(&case.process).exists());
+    assert_eq!(
+        marker_backend()
+            .inspect_boundary(&case.process.boundary, &case.process.identity)
+            .unwrap()
+            .status,
+        ProcessStatus::Unknown
+    );
     assert!(
         backend(Duration::ZERO)
             .terminate(&case.process.boundary, &case.process.identity)
@@ -336,6 +361,24 @@ fn holder_exits_after_service_exits_on_its_own() {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(case.owned.iter().all(|process| !process.alive()));
+    // 正常退出：持有程序確認 Job 清空後留下證明，名稱消失時才可判定為 STOPPED。
+    let marker = marker_file(&case.process);
+    assert!(marker.is_file(), "持有程序未留下結束證明");
+    assert_eq!(
+        marker_backend()
+            .inspect_boundary(&case.process.boundary, &case.process.identity)
+            .unwrap()
+            .status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        backend(Duration::ZERO)
+            .inspect_boundary(&case.process.boundary, &case.process.identity)
+            .unwrap()
+            .status,
+        ProcessStatus::Unknown
+    );
+    let _ = fs::remove_file(marker);
 }
 
 fn image(handle: HANDLE) -> String {

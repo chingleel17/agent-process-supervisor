@@ -4,7 +4,7 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "__job-holder") {
-        if let Err(error) = agent_proc_platform_windows::job_backend::run_holder(&args[1..]) {
+        if let Err(error) = agent_proc_platform_windows::job_backend::run_holder(&args[1..], None) {
             eprintln!("持有程序啟動失敗：{error}");
             std::process::exit(1);
         }

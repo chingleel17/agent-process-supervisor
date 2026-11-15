@@ -361,11 +361,61 @@ pub struct JobInspection {
     pub reason: Option<String>,
 }
 
+/// Job 成員在邊界內的角色；只有 Root 與 Service 屬於服務程序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberRole {
+    Root,
+    /// 與 root 同 PID 但建立時間更早：不可能是 root 退出後才產生的後代，代表身分不符。
+    RootMismatch,
+    Holder,
+    ConsoleHost,
+    Service,
+}
+
+/// 依 PID＋建立時間辨識 root；持有程序必須通過映像與引數驗證，不能只憑映像名稱排除。
+fn classify_member(
+    pid: u32,
+    created: u64,
+    image: &Path,
+    holder_image: &Path,
+    identity: &ProcessIdentity,
+    verify_holder: impl FnOnce() -> bool,
+) -> MemberRole {
+    if pid == identity.pid {
+        // PID 只能在 root 退出後重用，因此 Job 內的重用者必然晚於 root 建立。
+        if created == identity.start_time {
+            return MemberRole::Root;
+        }
+        if created < identity.start_time {
+            return MemberRole::RootMismatch;
+        }
+    }
+    if image
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&holder_image.to_string_lossy())
+        && verify_holder()
+    {
+        return MemberRole::Holder;
+    }
+    if image.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe")
+    }) {
+        return MemberRole::ConsoleHost;
+    }
+    MemberRole::Service
+}
+
+/// 持有程序確認 Job 清空後留下的證明檔路徑；Job 名稱只含英數、連字號與 `\`。
+fn exit_marker_path(directory: &Path, job_name: &str) -> PathBuf {
+    directory.join(job_name.replace('\\', "_"))
+}
+
 /// 持有程序的映像路徑與固定引數前綴由呼叫端注入。
 pub struct WindowsJobBackend {
     holder_executable: PathBuf,
     holder_prefix: Vec<String>,
     grace: Duration,
+    exit_marker_dir: Option<PathBuf>,
 }
 
 impl WindowsJobBackend {
@@ -374,7 +424,39 @@ impl WindowsJobBackend {
             holder_executable,
             holder_prefix: Vec::new(),
             grace,
+            exit_marker_dir: None,
         }
+    }
+
+    /// 指定持有程序寫入「服務已全部結束」證明的目錄，須與 `run_holder` 使用的目錄一致。
+    pub fn with_exit_marker_dir(mut self, directory: PathBuf) -> Self {
+        self.exit_marker_dir = Some(directory);
+        self
+    }
+
+    fn exit_attested(&self, job_name: &str) -> bool {
+        self.exit_marker_dir
+            .as_deref()
+            .is_some_and(|directory| exit_marker_path(directory, job_name).is_file())
+    }
+
+    fn member_role(
+        &self,
+        pid: u32,
+        created: u64,
+        image: &Path,
+        process: HANDLE,
+        job_name: &str,
+        identity: &ProcessIdentity,
+    ) -> MemberRole {
+        classify_member(
+            pid,
+            created,
+            image,
+            &self.holder_executable,
+            identity,
+            || self.is_holder(pid, process, job_name),
+        )
     }
 
     /// 使用隱藏子命令時，須同時驗證映像路徑、引數前綴與 Job 名稱。
@@ -387,6 +469,7 @@ impl WindowsJobBackend {
             holder_executable,
             holder_prefix,
             grace,
+            exit_marker_dir: None,
         }
     }
 
@@ -583,6 +666,16 @@ impl WindowsJobBackend {
         let job = match open_job(name) {
             Ok(job) => job,
             Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                // 最後一個 Job handle 關閉後名稱即消失，但成員程序仍可能存活（例如持有程序被終止）；
+                // 只有持有程序在 Job 確認清空後留下的證明，才能判定服務已全部結束。
+                if self.exit_attested(name) {
+                    return Ok(JobInspection {
+                        status: ProcessStatus::Stopped,
+                        stoppable: false,
+                        members: Vec::new(),
+                        reason: Some("持有程序已確認 Job 內服務程序全部結束".into()),
+                    });
+                }
                 return Ok(JobInspection {
                     status: ProcessStatus::Unknown,
                     stoppable: false,
@@ -623,33 +716,25 @@ impl WindowsJobBackend {
             }
             let time = created(process.0)
                 .map_err(|e| failure(ErrorCode::IdentityUnverified, "無法讀取成員建立時間", e))?;
-            if pid == identity.pid {
-                if time != identity.start_time {
+            // 成員可能在盤點後立即退出，映像已不可讀時略過該快照成員。
+            let Ok(image) = process_image(process.0) else {
+                continue;
+            };
+            match self.member_role(pid, time, &image, process.0, name, identity) {
+                MemberRole::Root => {
+                    root_present = true;
+                    result.status = ProcessStatus::Running;
+                }
+                MemberRole::RootMismatch => {
                     return Err(failure(
                         ErrorCode::IdentityUnverified,
                         "root PID 已重用",
                         pid,
                     ));
                 }
-                root_present = true;
-            }
-            // 成員可能在盤點後立即退出，映像已不可讀時略過該快照成員。
-            let Ok(image) = process_image(process.0) else {
-                continue;
-            };
-            let holder_candidate = pid != identity.pid
-                && image
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&self.holder_executable.to_string_lossy());
-            let holder = holder_candidate && self.is_holder(pid, process.0, name);
-            let console_host = image.file_name().is_some_and(|name| {
-                name.eq_ignore_ascii_case("conhost.exe")
-                    || name.eq_ignore_ascii_case("OpenConsole.exe")
-            });
-            if holder {
-                holder_present = true;
-            } else if !console_host && !holder_candidate {
-                result.status = ProcessStatus::Running;
+                MemberRole::Holder => holder_present = true,
+                MemberRole::ConsoleHost => {}
+                MemberRole::Service => result.status = ProcessStatus::Running,
             }
             result.members.push(ProcessIdentity {
                 domain: identity.domain.clone(),
@@ -657,7 +742,13 @@ impl WindowsJobBackend {
                 start_time: time,
             });
         }
+        // Job 內以相同 PID 出現的新程序屬於邊界內後代，不視為外部重用。
         if !root_present
+            && !holder_present
+            && !result
+                .members
+                .iter()
+                .any(|member| member.pid == identity.pid)
             && let Ok(process) = Handle::new(unsafe {
                 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid)
             })
@@ -688,13 +779,34 @@ impl WindowsJobBackend {
 }
 
 impl ProcessBackend for WindowsJobBackend {
+    fn validate_stop(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<(), CoreError> {
+        let inspected = self.inspect_boundary(boundary, identity)?;
+        if inspected.stoppable {
+            Ok(())
+        } else {
+            Err(failure(
+                ErrorCode::PolicyDenied,
+                "無法驗證 Job 的停止權",
+                inspected.reason.unwrap_or_else(|| "持有程序不存在".into()),
+            ))
+        }
+    }
+
     fn members(
         &self,
         boundary: &BoundaryReference,
         identity: &ProcessIdentity,
     ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        let inspected = self.inspect_boundary(boundary, identity)?;
+        let BoundaryReference::WindowsJob { name } = boundary else {
+            unreachable!("inspect_boundary 已拒絕非 Job 邊界")
+        };
         let mut verified = Vec::new();
-        for member in self.inspect_boundary(boundary, identity)?.members {
+        for member in inspected.members {
             let Ok(process) = Handle::new(unsafe {
                 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, member.pid)
             }) else {
@@ -706,15 +818,18 @@ impl ProcessBackend for WindowsJobBackend {
             let Ok(image) = process_image(process.0) else {
                 continue;
             };
-            let holder_candidate = member.pid != identity.pid
-                && image
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&self.holder_executable.to_string_lossy());
-            let console_host = image.file_name().is_some_and(|file| {
-                file.eq_ignore_ascii_case("conhost.exe")
-                    || file.eq_ignore_ascii_case("OpenConsole.exe")
-            });
-            if !holder_candidate && !console_host {
+            // 只排除經映像、引數與 Job 名稱驗證的持有程序；同映像的服務程序仍列入停止範圍。
+            if matches!(
+                self.member_role(
+                    member.pid,
+                    member.start_time,
+                    &image,
+                    process.0,
+                    name,
+                    identity
+                ),
+                MemberRole::Root | MemberRole::Service
+            ) {
                 verified.push(member);
             }
         }
@@ -772,11 +887,8 @@ impl ProcessBackend for WindowsJobBackend {
                 name,
             ));
         }
-        let root = if inspected
-            .members
-            .iter()
-            .any(|member| member.pid == identity.pid)
-        {
+        // 只有 PID 與建立時間都相符的成員才是 root；Job 內重用同 PID 的後代不送 root 訊號。
+        let root = if inspected.members.iter().any(|member| member == identity) {
             let process = Handle::new(unsafe {
                 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid)
             })
@@ -850,7 +962,8 @@ fn holder_arguments_match(argv: &[String], prefix: &[String], job_name: &str) ->
 }
 
 /// 持有程序的入口點：驗證繼承的 handle 確實指向指定 Job 後持續持有。
-pub fn run_holder(args: &[String]) -> io::Result<()> {
+/// `exit_marker_dir` 存在時，確認 Job 只剩持有程序與 console host 後先寫入結束證明再退出。
+pub fn run_holder(args: &[String], exit_marker_dir: Option<&Path>) -> io::Result<()> {
     if args.len() != 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -881,7 +994,14 @@ pub fn run_holder(args: &[String]) -> io::Result<()> {
         thread::sleep(HOLDER_POLL);
         match service_members_remain(job.0) {
             Ok(true) => {}
-            Ok(false) => return Ok(()),
+            Ok(false) => {
+                // Job 只剩持有程序時已無其他 handle 能再加入成員；寫入失敗則保守地不留證明。
+                if let Some(directory) = exit_marker_dir {
+                    let _ = std::fs::create_dir_all(directory)
+                        .and_then(|()| std::fs::write(exit_marker_path(directory, &args[1]), b""));
+                }
+                return Ok(());
+            }
             // 暫時無法查詢時保守地繼續持有，避免服務仍在時失去重連能力。
             Err(_) => {}
         }
@@ -916,7 +1036,90 @@ fn service_members_remain(job: HANDLE) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{holder_arguments_match, quote};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use agent_proc_core::types::{
+        BoundaryReference, ExecutionDomain, ProcessIdentity, ProcessStatus,
+    };
+
+    use super::{
+        MemberRole, WindowsJobBackend, classify_member, exit_marker_path, holder_arguments_match,
+        quote, token_sid,
+    };
+
+    fn root() -> ProcessIdentity {
+        ProcessIdentity {
+            domain: ExecutionDomain("local".into()),
+            pid: 100,
+            start_time: 42,
+        }
+    }
+
+    #[test]
+    fn member_roles_use_identity_and_verified_holder_not_image_name() {
+        let holder = Path::new(r"C:\bin\agent-proc.exe");
+        let service = Path::new(r"C:\bin\node.exe");
+        let identity = root();
+        let classify = |pid, created, image: &Path, verified| {
+            classify_member(pid, created, image, holder, &identity, || verified)
+        };
+        assert_eq!(classify(100, 42, service, false), MemberRole::Root);
+        // Job 內以 root PID 重新出現且晚於 root 建立者，是邊界內後代而非 root。
+        assert_eq!(classify(100, 43, service, false), MemberRole::Service);
+        // 早於 root 建立者不可能是後代重用，必須視為身分不符。
+        assert_eq!(classify(100, 41, service, false), MemberRole::RootMismatch);
+        // 服務自己執行同映像程式時，未通過持有程序驗證就必須列入服務成員。
+        assert_eq!(classify(200, 50, holder, false), MemberRole::Service);
+        assert_eq!(classify(200, 50, holder, true), MemberRole::Holder);
+        assert_eq!(
+            classify(
+                300,
+                60,
+                Path::new(r"C:\Windows\System32\conhost.exe"),
+                false
+            ),
+            MemberRole::ConsoleHost
+        );
+    }
+
+    #[test]
+    fn vanished_job_name_is_stopped_only_with_holder_attestation() {
+        let directory = std::env::temp_dir().join(format!(
+            "agent-proc-exit-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let name = format!(
+            "Local\\agent-proc-{}-missing-job-test",
+            token_sid().unwrap()
+        );
+        let boundary = BoundaryReference::WindowsJob { name: name.clone() };
+        let plain = WindowsJobBackend::new(PathBuf::from("holder.exe"), Duration::ZERO);
+        let attested = WindowsJobBackend::new(PathBuf::from("holder.exe"), Duration::ZERO)
+            .with_exit_marker_dir(directory.clone());
+        // 名稱消失本身不代表成員已退出（持有程序可能被終止而服務仍在）。
+        assert_eq!(
+            plain.inspect_boundary(&boundary, &root()).unwrap().status,
+            ProcessStatus::Unknown
+        );
+        assert_eq!(
+            attested
+                .inspect_boundary(&boundary, &root())
+                .unwrap()
+                .status,
+            ProcessStatus::Unknown
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(exit_marker_path(&directory, &name), b"").unwrap();
+        let inspected = attested.inspect_boundary(&boundary, &root()).unwrap();
+        assert_eq!(inspected.status, ProcessStatus::Stopped);
+        assert!(!inspected.stoppable && inspected.members.is_empty());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn windows_argument_quoting() {

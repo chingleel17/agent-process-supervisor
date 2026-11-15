@@ -24,6 +24,8 @@
 ### Requirement: 停止前重新核對
 執行停止前 MUST 重新核對 domain、PID、start time、ownership 與 boundary，不得信任先前快照；證據不符或 surface 不可達時 MUST 拒絕停止，不得退回以 PID、port 或名稱模糊終止。
 
+邊界存在性無法確認（例如 Windows Job 名稱因持有程序消失而無法重新開啟）時狀態 MUST 為 UNKNOWN，不得視為已退出：同鍵 ensure MUST 以 IDENTITY_UNVERIFIED 拒絕另開程序，stop MUST 拒絕且不終止任何程序，refresh 只標示該 scope 為 UNKNOWN。只有下列證據可判定邊界已無成員：backend 即時盤點為空、Windows 持有程序在確認 Job 只剩自身後留下的結束證明，或 registry 以核心開機識別確認紀錄屬於前次開機（此時清除舊 boundary reference）。邊界已確認清空但原 root PID 被重用時，stop 依「PID 已被重用」回報；同鍵 ensure 可重新啟動。
+
 #### Scenario: PID 已被重用
 - **WHEN** 停止時發現原 root PID 的 start time 已改變，且沒有其他有效 boundary 能證明仍有成員程序
 - **THEN** 系統絕不終止該 PID，並回傳 IDENTITY_UNVERIFIED
@@ -38,6 +40,8 @@
 
 ### Requirement: 只停止有權限的 scope
 系統 MUST 只停止 MANAGED（含其 DESCENDANT）且具有效 boundary 的 scope；OBSERVED、SUSPECTED 或 boundary 無法驗證的 scope MUST 回傳 POLICY_DENIED 並顯示 PID、來源與無停止權原因。系統 MUST NOT 提供 kill-port、kill-name 等泛用終止操作。
+
+停止權 MUST 由 backend 的即時驗證決定，不以 registry 的 boundary_verified 快取或 PERSISTENCE_UNVERIFIED 標記替代；無法保證脫離外層 Job 不必然代表目前沒有有效停止邊界。backend 未實作即時驗證時 SHALL 預設拒絕。
 
 #### Scenario: 停止 OBSERVED 服務
 - **WHEN** 使用者對 OBSERVED scope 執行 stop
@@ -63,6 +67,8 @@
 
 ### Requirement: 冪等與 cleanup 報告
 對已退出的 scope 重複 stop SHALL 成功且無副作用。停止後 MUST 複驗程序樹；結果無法完全確認時 MUST 回傳 CLEANUP_INCOMPLETE 並列出 remaining、attempts、errors，不得無限重試。
+
+cleanup.attempts SHALL 表示 backend 停止序列呼叫次數；優雅與強制階段由平台 backend 完成。停止後可有界重查程序退出狀態，但不得因此重送終止。證據不可讀 MUST NOT 被當作程序已退出；Windows 程序物件保留建立時間亦不構成存活證據。確認完整清理後才清除受管 boundary reference，供後續重複 stop 冪等回應。
 
 #### Scenario: 重複停止
 - **WHEN** 對已 STOPPED 的 scope 再次執行 stop

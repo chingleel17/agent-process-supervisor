@@ -13,7 +13,7 @@ use serde_json::json;
 use agent_proc_daemon::ipc::Endpoint;
 
 const TEMPLATE: &str = include_str!("../assets/agent-proc/SKILL.md");
-const TEMPLATE_VERSION: &str = "1.0.1";
+const TEMPLATE_VERSION: &str = "1.1.0";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const HELP: &str = "安裝通用 agent-proc Skill（不啟動 daemon）：\n  agent-proc init\n  agent-proc init --global --platform opencode,claudecode\n  agent-proc init --project . --platform opencode\n互動操作：方向鍵移動、空白鍵勾選平台、Enter 確認、Esc 或 q 取消。\n選項：--dry-run 僅預覽；--force 備份後取代選取目標；--json 結構化輸出。\n平台：opencode、claudecode、agents（共用路徑）。\n--global 與 --project 互斥；非互動／--json 必須指定範圍與平台。\n互動時推薦目前使用者全域安裝；其他平台的同名 Skill 不會被刪除。";

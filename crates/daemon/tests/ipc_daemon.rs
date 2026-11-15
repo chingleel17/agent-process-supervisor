@@ -181,7 +181,10 @@ fn incompatible_version_returns_both_versions_and_daemon_survives() {
     match ipc::receive(&mut stream).unwrap() {
         Message::Error { code, message } => {
             assert_eq!(code, "PROTOCOL_VERSION_MISMATCH");
-            assert!(message.contains("client 版本 2") && message.contains("daemon 版本 1"));
+            assert!(
+                message.contains(&format!("client 版本 {}", ipc::PROTOCOL_VERSION + 1))
+                    && message.contains(&format!("daemon 版本 {}", ipc::PROTOCOL_VERSION))
+            );
         }
         other => panic!("應拒絕不相容版本：{other:?}"),
     }
@@ -383,6 +386,117 @@ fn ensure_reuses_service_whose_descendant_listens() {
     assert!(ok, "{second}");
     assert_eq!(second["result"], "REUSED_EXISTING");
     assert_eq!(second["scope_id"], first["scope_id"]);
+}
+
+#[test]
+fn cli_stop_previews_then_reclaims_real_process_tree_without_affecting_other_project() {
+    let mut area = TestArea::new();
+    area.started = true;
+    let project = area.root.join("project-a");
+    let other_project = area.root.join("project-b");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other_project).unwrap();
+    let fixture = fixture_binary();
+    let fixture = fixture.to_string_lossy();
+    let args = [
+        "ensure",
+        "web",
+        "--surface",
+        "managed",
+        "--json",
+        "--",
+        &fixture,
+        "--descendants",
+        "2",
+        "--ignore-stop",
+        "--exit-after-secs",
+        "30",
+    ];
+    let (ok, first) = cli(&area, &project, &args);
+    assert!(ok, "{first}");
+    let scope = first["scope_id"].as_str().unwrap();
+    let mut owned = OwnedPids(Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detail = loop {
+        let (ok, detail) = cli(&area, &project, &["inspect", scope, "--json"]);
+        assert!(ok, "{detail}");
+        for member in detail["members"].as_array().unwrap() {
+            let identity = (
+                member["pid"].as_u64().unwrap(),
+                member["start_time"].as_u64().unwrap(),
+            );
+            if !owned.0.contains(&identity) {
+                owned.0.push(identity);
+            }
+        }
+        if owned.0.len() >= 3 {
+            break detail;
+        }
+        assert!(Instant::now() < deadline, "fixture 後代未啟動");
+        thread::sleep(Duration::from_millis(30));
+    };
+    let (ok, second) = cli(
+        &area,
+        &other_project,
+        &[
+            "ensure",
+            "web",
+            "--surface",
+            "managed",
+            "--json",
+            "--",
+            &fixture,
+            "--exit-after-secs",
+            "30",
+        ],
+    );
+    assert!(ok, "{second}");
+    let other_scope = second["scope_id"].as_str().unwrap();
+    let (ok, other_detail) = cli(&area, &other_project, &["inspect", other_scope, "--json"]);
+    assert!(ok, "{other_detail}");
+    let _other_owned = OwnedPids(vec![tracked_member(
+        &other_detail,
+        other_detail["root_pid"].as_u64().unwrap(),
+    )]);
+    let (ok, preview) = cli(&area, &project, &["stop", "web", "--dry-run", "--json"]);
+    assert!(ok, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["scope_id"], first["scope_id"]);
+    assert_eq!(preview["root_pid"], detail["root_pid"]);
+    assert_eq!(preview["cleanup"]["attempts"], 0);
+    assert!(preview["members"].as_array().unwrap().len() >= 3);
+    let (ok, report) = cli(&area, &project, &["stop", "web", "--json"]);
+    assert!(ok, "{report}");
+    assert_eq!(report["process_status"], "STOPPED");
+    assert_eq!(report["cleanup"]["complete"], true);
+    assert_eq!(report["cleanup"]["attempts"], 1);
+    assert!(
+        report["cleanup"]["remaining"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let observer = agent_proc_daemon::platform::default_observer();
+    for &(pid, start) in &owned.0 {
+        assert!(
+            !observer
+                .inspect(&ExecutionDomain("local".into()), pid as u32)
+                .unwrap()
+                .is_some_and(|identity| identity.start_time == start)
+        );
+    }
+    let (ok, again) = cli(&area, &project, &["stop", scope, "--json"]);
+    assert!(ok, "{again}");
+    assert_eq!(again["cleanup"]["attempts"], 0);
+    let (ok, other_detail) = cli(
+        &area,
+        &other_project,
+        &["inspect", other_scope, "--refresh", "--json"],
+    );
+    assert!(ok, "{other_detail}");
+    assert_eq!(other_detail["process_status"], "RUNNING");
+    let (ok, report) = cli(&area, &other_project, &["stop", other_scope, "--json"]);
+    assert!(ok, "{report}");
 }
 
 #[test]

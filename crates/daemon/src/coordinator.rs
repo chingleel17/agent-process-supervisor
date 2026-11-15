@@ -31,6 +31,9 @@ use agent_proc_core::types::{
 
 use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
 
+#[path = "stop.rs"]
+mod stop;
+
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROBE_INTERVAL: Duration = Duration::from_millis(100);
@@ -143,7 +146,13 @@ impl Coordinator {
             domain: request.domain.clone(),
             service_name: request.service_name.clone(),
         };
-        let mutex = {
+        let mutex = self.service_mutex(&key)?;
+        let _guard = self.operation_guard(&mutex, ErrorCode::StartFailed)?;
+        self.ensure_locked(request, &key)
+    }
+
+    fn service_mutex(&self, key: &ServiceKey) -> Result<Arc<Mutex<()>>, CoreError> {
+        Ok({
             let mut locks = self.locks.lock().map_err(lock_error)?;
             locks.retain(|_, lock| lock.strong_count() > 0);
             locks
@@ -155,19 +164,27 @@ impl Coordinator {
                     locks.insert(key.clone(), Arc::downgrade(&mutex));
                     mutex
                 })
-        };
+        })
+    }
+
+    /// `timeout` 依呼叫情境決定逾時錯誤碼：啟動為 START_FAILED、停止為 STOP_TIMEOUT、
+    /// 重新驗證為 IDENTITY_UNVERIFIED，避免把非啟動操作回報成啟動失敗。
+    fn operation_guard<'a>(
+        &self,
+        mutex: &'a Mutex<()>,
+        timeout: ErrorCode,
+    ) -> Result<std::sync::MutexGuard<'a, ()>, CoreError> {
         let deadline = Instant::now() + self.lock_wait;
-        let _guard = loop {
+        loop {
             match mutex.try_lock() {
-                Ok(guard) => break guard,
+                Ok(guard) => return Ok(guard),
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(lock_error(())),
                 Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                    return Err(error(ErrorCode::StartFailed, "等待同鍵啟動逾時"));
+                    return Err(error(timeout, "等待同鍵服務操作逾時"));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
             }
-        };
-        self.ensure_locked(request, &key)
+        }
     }
 
     fn ensure_locked(
@@ -189,6 +206,12 @@ impl Coordinator {
                 return Ok(ensured(scope, result, false, false));
             }
             self.registry.save(&record.summary)?;
+            if record.summary.process_status == ProcessStatus::Unknown {
+                return Err(error(
+                    ErrorCode::IdentityUnverified,
+                    "既有服務邊界狀態不明，不另開同鍵程序",
+                ));
+            }
         }
 
         if request.mode == LaunchMode::Ensure {
@@ -383,23 +406,24 @@ impl Coordinator {
             _ => None,
         };
         let mut alive = false;
-        if let Some(identity) = &identity
-            && self
-                .observer
-                .inspect(&scope.service_key.domain, identity.pid)?
-                .as_ref()
-                == Some(identity)
-        {
-            alive = if scope.ownership == Ownership::Observed {
-                self.verify_observed(&scope.service_key, &record.argv_fingerprint, identity)
+        let mut unknown = false;
+        if let Some(identity) = &identity {
+            if scope.ownership == Ownership::Observed {
+                alive = self
+                    .observer
+                    .inspect(&scope.service_key.domain, identity.pid)?
+                    .as_ref()
+                    == Some(identity)
+                    && self.verify_observed(&scope.service_key, &record.argv_fingerprint, identity);
             } else if let Some(boundary) = &scope.boundary_reference {
-                matches!(
-                    self.backend.inspect(boundary, identity)?,
-                    ProcessStatus::Running | ProcessStatus::Starting
-                )
-            } else {
-                false
-            };
+                // root 可先退出；由 backend 的完整邊界證據判斷後代，不只查 root PID。
+                // 狀態不明時不可視為已退出，交由呼叫端決定拒絕或僅更新顯示。
+                match self.backend.inspect(boundary, identity)? {
+                    ProcessStatus::Running | ProcessStatus::Starting => alive = true,
+                    ProcessStatus::Unknown => unknown = true,
+                    _ => {}
+                }
+            }
         }
         scope.last_verified = Some(self.clock.now());
         scope.boundary_verified = alive
@@ -410,6 +434,8 @@ impl Coordinator {
             && scope.ownership != Ownership::Observed;
         scope.process_status = if alive {
             ProcessStatus::Running
+        } else if unknown {
+            ProcessStatus::Unknown
         } else {
             ProcessStatus::Stopped
         };
@@ -642,7 +668,14 @@ impl Coordinator {
                 if matches.len() > 1 {
                     return Err(error(
                         ErrorCode::InvalidRequest,
-                        "服務名稱對應多個 scope，請指定 scope_id",
+                        format!(
+                            "服務名稱對應多個 scope，請指定 scope_id：{}",
+                            matches
+                                .iter()
+                                .map(|scope| scope.scope_id.0.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
                     ));
                 }
                 match matches.first() {
@@ -664,10 +697,23 @@ impl Coordinator {
                 ) {
                     continue;
                 }
-                if let Some(mut record) = self.registry.find(&scope.scope_id)? {
-                    let (alive, _) = self.verify(&mut record)?;
-                    if alive {
-                        self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
+                if let Some(record) = self.registry.find(&scope.scope_id)? {
+                    let mutex = self.service_mutex(&record.summary.service_key)?;
+                    let _guard = self.operation_guard(&mutex, ErrorCode::IdentityUnverified)?;
+                    let Some(mut record) = self.registry.find(&scope.scope_id)? else {
+                        continue;
+                    };
+                    // 單一 scope 身分不符只標示 UNKNOWN，不讓整份清單失敗。
+                    match self.verify(&mut record) {
+                        Ok((true, _)) => {
+                            self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
+                        }
+                        Ok((false, _)) => {}
+                        Err(_) => {
+                            record.summary.process_status = ProcessStatus::Unknown;
+                            record.summary.boundary_verified = false;
+                            record.summary.last_verified = Some(self.clock.now());
+                        }
                     }
                     self.registry.save(&record.summary)?;
                     *scope = record.summary;
@@ -685,6 +731,12 @@ impl Coordinator {
                 ProcessStatus::Stopped | ProcessStatus::Failed
             )
         {
+            let mutex = self.service_mutex(&record.summary.service_key)?;
+            let _guard = self.operation_guard(&mutex, ErrorCode::IdentityUnverified)?;
+            record = self
+                .registry
+                .find(&record.summary.scope_id)?
+                .ok_or_else(|| error(ErrorCode::InvalidRequest, "找不到指定 scope"))?;
             let (alive, _) = self.verify(&mut record)?;
             if alive {
                 self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
@@ -825,6 +877,7 @@ impl RequestHandler for Coordinator {
             Request::List(request) => self.list(&request),
             Request::Inspect(request) => self.inspect(&request),
             Request::Logs(request) => self.logs(&request),
+            Request::Stop(request) => self.stop(&request),
             Request::Ping | Request::Status | Request::Shutdown => {
                 Err(error(ErrorCode::InvalidRequest, "此請求由 IPC 層處理"))
             }

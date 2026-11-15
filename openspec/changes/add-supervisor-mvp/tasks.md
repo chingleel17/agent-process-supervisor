@@ -61,7 +61,8 @@
 - [x] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
 - [ ] 5.2a (M2-02，依 2.8) 實作 Linux 專屬部分：cgroup v2 委派偵測與 fallback、systemd-logind 偵測回報 PERSISTENCE_UNVERIFIED，在 Linux CI 測試有／無委派兩種情況
 - [x] 5.2b (M2-02，依 2.8) 實作 macOS 專屬部分：libproc 取得 cwd／argv／listener PID、boundary 品質標示、Unix socket 路徑長度處理，在 macOS CI 測試欄位不可讀時保守降級
-- [ ] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
+- [x] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
+  - 已通過 Windows 真實程序樹停止、其他專案同名服務保留、預覽與重複停止；PID 重用、控制權失效、存活證據缺失及部分清理以注入測試覆蓋。Windows 正常退出（持有程序結束證明）與持有程序失效但服務仍活（維持 UNKNOWN）已以真實 Job 測試；重開機以 registry 開機識別清除舊 reference。POSIX `validate_stop` 錯誤碼與群組清空後 PID 重用的修正尚未在 POSIX 環境編譯或執行，實機驗收仍由 8.4 追蹤。
 - [ ] 5.4 實作執行中日誌容量提示與已停止服務日誌輪替，測試執行中檔案不被輪替、舊檔依容量與天數清除
 - [ ] 5.5 (M2-04) 執行平台矩陣：單程序、多層後代、shell wrapper、root 先退、拒絕優雅停止、PID 重用、daemon 正常／異常退出、重連與失去控制；Windows 必過 L02–L05；macOS／Linux 必過主規格 §14 的基本功能項目，其餘結果與限制記錄於 `docs/platform-matrix.md`
 
@@ -78,7 +79,8 @@
 ## 7. M6 健康檢查、停止 CLI、reconcile 與 TUI（依 5、6）
 
 - [ ] 7.1 (M6-01) 實作背景健康監看（預設 15 秒、可設 0、異常深度驗證、按需 refresh）與 owner 狀態更新（無事件為 UNKNOWN、不續約），測試 L01、L14
-- [ ] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
+- [x] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
+  - IPC 協定升至 2，stop 回傳 preview／cleanup／error；Skill 範例合約測試包含預覽與正式停止，CLI／TUI 稽核來源不作為授權依據。新版 CLI 的 `daemon status|stop` 可辨識並停止協定 1 的舊 daemon，業務命令不降級送出。
 - [ ] 7.3 (M6-03) 實作 daemon 啟動 reconcile 與 `doctor`（唯讀診斷、疑似殘留提示、日誌容量提示），測試 L03、L10、重開機與跨 domain 相同 PID 不誤殺、doctor 不終止程序
 - [ ] 7.4 (M6-04) 實作最小 TUI（ratatui；列表、詳情／日誌、目前／全部專案切換、refresh、inspect、logs、停止確認綁定 scope_id、OBSERVED 停用），測試 L13、L16 與刷新重排不改變停止目標、關閉 TUI 服務保留
 - [ ] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、tui、daemon），驗證與 `--help` 輸出一致

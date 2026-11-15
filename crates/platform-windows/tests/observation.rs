@@ -14,6 +14,18 @@ use agent_proc_platform_windows::observer::WindowsObserver;
 
 struct Fixture(Child);
 
+#[test]
+fn retained_handle_for_exited_process_is_not_reported_as_alive() {
+    let (mut fixture, _) = Fixture::start(&["--exit-after-secs", "0"]);
+    let pid = fixture.0.id();
+    fixture.0.wait().unwrap();
+    // Child 仍持有程序 handle；GetProcessTimes 的建立時間可能仍讀得到。
+    assert_eq!(
+        WindowsObserver.observe(pid).start_time,
+        Evidence::Missing(MissingReason::ProcessExited)
+    );
+}
+
 impl Fixture {
     fn start(args: &[&str]) -> (Self, serde_json::Value) {
         let path = std::env::var_os("CARGO_BIN_EXE_agent-proc-fixture")

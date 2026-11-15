@@ -121,7 +121,7 @@ fn installs_six_combinations_without_daemon_or_cross_scope_writes() {
         assert_eq!(fs::read_to_string(area.global(platform)).unwrap(), template);
     }
     assert!(template.starts_with("---\nname: agent-proc\n"));
-    assert!(template.contains("template-version: \"1.0.1\""));
+    assert!(template.contains("template-version: \"1.1.0\""));
     assert!(!template.contains(&area.project.to_string_lossy().to_string()));
     assert!(!template.contains(&area.home.to_string_lossy().to_string()));
     let global_manifest = fs::read(area.state.join("install-manifest.json")).unwrap();
@@ -333,7 +333,7 @@ fn global_targets_do_not_depend_on_cwd_and_project_install_stays_in_selected_dir
             .as_array()
             .unwrap()
             .iter()
-            .any(|warning| warning.as_str().unwrap().contains("1.0.1"))
+            .any(|warning| warning.as_str().unwrap().contains("1.1.0"))
     );
 }
 

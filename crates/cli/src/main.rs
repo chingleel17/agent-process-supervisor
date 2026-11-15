@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use agent_proc_core::error::ErrorCode;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
-    DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS, EnsureRequest,
-    InspectRequest, LaunchMode, ListRequest, LogsRequest, Request, RequestHandler, Response,
-    ScopeTarget, SurfacePreference,
+    CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
+    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request, RequestHandler,
+    Response, ScopeTarget, StopRequest, SurfacePreference,
 };
 use agent_proc_core::types::{ExecutionDomain, Ownership, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint};
@@ -114,6 +114,12 @@ enum Action {
         lines: usize,
         bytes: usize,
     },
+    Stop {
+        scope: String,
+        project: Option<String>,
+        domain: String,
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -157,6 +163,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut lines = DEFAULT_LOG_LINES;
     let mut bytes = DEFAULT_LOG_BYTES;
     let mut json_output = false;
+    let mut dry_run = false;
     let mut index = 0;
     while index < options.len() {
         let option = options[index].as_str();
@@ -227,6 +234,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                     .map_err(|_| CliError::invalid("--bytes 必須是整數"))?
             }
             "--json" => json_output = true,
+            "--dry-run" => dry_run = true,
             "--follow" | "--since" => return Err(CliError::invalid(format!("{option} 尚未支援"))),
             "--stop-on-session-end" => {
                 return Err(CliError::invalid(
@@ -242,6 +250,9 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         || surface != SurfacePreference::Auto
         || !create_workspace
         || session.is_some();
+    if dry_run && command != "stop" {
+        return Err(CliError::invalid("此命令不支援 --dry-run"));
+    }
     let action = match command.as_str() {
         "ensure" | "start"
             if !all && !refresh && lines == DEFAULT_LOG_LINES && bytes == DEFAULT_LOG_BYTES =>
@@ -302,6 +313,20 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 refresh,
             }
         }
+        "stop"
+            if !all
+                && !refresh
+                && !has_launch_options
+                && lines == DEFAULT_LOG_LINES
+                && bytes == DEFAULT_LOG_BYTES =>
+        {
+            Action::Stop {
+                scope: name.ok_or_else(|| CliError::invalid("缺少 scope"))?,
+                project,
+                domain,
+                dry_run,
+            }
+        }
         "logs" if !all && !refresh && !has_launch_options => {
             if lines == 0 || lines > MAX_LOG_LINES || bytes == 0 || bytes > MAX_LOG_BYTES {
                 return Err(CliError::invalid("日誌行數或位元組數超出上限"));
@@ -347,7 +372,13 @@ fn main() {
     // Windows Job handle 持有程序：必須在一般命令解析之前處理。
     #[cfg(windows)]
     if args.first().map(String::as_str) == Some(agent_proc_daemon::platform::JOB_HOLDER_COMMAND) {
-        if let Err(error) = agent_proc_platform_windows::job_backend::run_holder(&args[1..]) {
+        // 與 daemon 相同的 state 目錄推導；無法取得時不寫證明，backend 會保守維持 UNKNOWN。
+        let markers = Endpoint::for_user()
+            .ok()
+            .map(|endpoint| agent_proc_daemon::platform::job_exit_directory(&endpoint.state_dir));
+        if let Err(error) =
+            agent_proc_platform_windows::job_backend::run_holder(&args[1..], markers.as_deref())
+        {
             eprintln!("agent-proc: Job 持有程序失敗：{error}");
             std::process::exit(1);
         }
@@ -380,7 +411,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
-                "用法：agent-proc ensure|start <name> [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；daemon start|stop|status\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
+                "用法：agent-proc ensure|start <name> [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；daemon start|stop|status\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
         }
@@ -461,6 +492,16 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
                     max_lines: lines,
                     max_bytes: bytes,
+                }),
+                Action::Stop {
+                    scope,
+                    project,
+                    domain,
+                    dry_run,
+                } => Request::Stop(StopRequest {
+                    target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
+                    dry_run,
+                    source: CallerSource::Cli,
                 }),
                 _ => unreachable!(),
             };
@@ -576,6 +617,48 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
             }
             Ok(0)
         }
+        Response::Stop(result) => {
+            let exit = i32::from(result.error.is_some());
+            if json_output {
+                println!("{}", serde_json::to_string(&result).expect("回應可序列化"));
+            } else {
+                summary(&result.scope);
+                println!(
+                    "{}  root PID {}  命令 {}",
+                    if result.dry_run {
+                        "停止預覽（未執行）"
+                    } else {
+                        "停止結果"
+                    },
+                    result
+                        .root_pid
+                        .map_or_else(|| "-".into(), |pid| pid.to_string()),
+                    result.argv.join(" ")
+                );
+                for member in &result.members {
+                    println!(
+                        "    程序 PID {}  {}",
+                        member.pid,
+                        member.command.as_deref().unwrap_or("-")
+                    );
+                }
+                if let Some(error) = &result.error {
+                    eprintln!("agent-proc [{}]: {}", code_name(error.code), error.message);
+                }
+                if !result.dry_run {
+                    println!(
+                        "清理完整={}；嘗試次數={}；殘留程序={}",
+                        result.cleanup.complete,
+                        result.cleanup.attempts,
+                        result.cleanup.remaining.len()
+                    );
+                }
+                for message in &result.cleanup.errors {
+                    eprintln!("    {message}");
+                }
+            }
+            Ok(exit)
+        }
         _ => Err(CliError::invalid("daemon 回傳非預期回應")),
     }
 }
@@ -650,17 +733,21 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
                 BindResult::AlreadyRunning => {}
             }
         }
-        "status" => output(status_document(&endpoint, query(&endpoint)?), json_output),
+        "status" => output(
+            status_document(&endpoint, query_control(&endpoint)?),
+            json_output,
+        ),
         "start" => output(
-            status_document(&endpoint, Some(start(&endpoint)?)),
+            status_document(&endpoint, Some((start(&endpoint)?, ipc::PROTOCOL_VERSION))),
             json_output,
         ),
         "stop" => {
-            if query(&endpoint)?.is_some() {
-                ipc::call(&endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown)?;
+            // 舊版 daemon 也必須能以其協定版本停止監督，否則升級後只能手動終止程序。
+            if let Some((_, version)) = query_control(&endpoint)? {
+                ipc::call(&endpoint, version, Request::Shutdown)?;
                 let deadline = Instant::now() + START_TIMEOUT;
                 // daemon 關閉期間新連線可能被重設或中斷，這正表示 daemon 正在離開。
-                let still_running = |endpoint: &Endpoint| match query(endpoint) {
+                let still_running = |endpoint: &Endpoint| match query_control(endpoint) {
                     Ok(pid) => Ok(pid.is_some()),
                     Err(error)
                         if matches!(
@@ -713,10 +800,39 @@ fn query(endpoint: &Endpoint) -> io::Result<Option<u32>> {
     }
 }
 
+fn is_version_mismatch(error: &io::Error) -> bool {
+    error.to_string().contains("PROTOCOL_VERSION_MISMATCH")
+}
+
+/// 查詢 daemon 的 PID 與協定版本；版本不符時只以 Status 嘗試已知舊版，不送出業務請求。
+fn query_control(endpoint: &Endpoint) -> io::Result<Option<(u32, u32)>> {
+    match query(endpoint) {
+        Ok(pid) => Ok(pid.map(|pid| (pid, ipc::PROTOCOL_VERSION))),
+        Err(error) if is_version_mismatch(&error) => {
+            for &version in ipc::LEGACY_CONTROL_VERSIONS {
+                if let Ok(Response::Status {
+                    pid,
+                    protocol_version,
+                }) = ipc::call(endpoint, version, Request::Status)
+                {
+                    return Ok(Some((pid, protocol_version)));
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn start(endpoint: &Endpoint) -> io::Result<u32> {
     let initial = query(endpoint).map_err(|error| {
-        if error.to_string().contains("PROTOCOL_VERSION_MISMATCH") {
-            error
+        if is_version_mismatch(&error) {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{error}；請先執行 agent-proc daemon stop 停止不相容的 daemon（只停止監督，服務保留）"
+                ),
+            )
         } else {
             io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -879,9 +995,12 @@ fn wait_for_ready(endpoint: &Endpoint, child: &mut std::process::Child) -> io::R
     }
 }
 
-fn status_document(endpoint: &Endpoint, pid: Option<u32>) -> Value {
-    json!({ "running": pid.is_some(), "pid": pid, "endpoint": endpoint.address,
-        "version": ipc::PROTOCOL_VERSION, "state_directory": endpoint.state_dir })
+/// `daemon` 為執行中 daemon 的 PID 與其協定版本；未執行時版本欄位為 client 版本。
+fn status_document(endpoint: &Endpoint, daemon: Option<(u32, u32)>) -> Value {
+    json!({ "running": daemon.is_some(), "pid": daemon.map(|(pid, _)| pid),
+        "endpoint": endpoint.address,
+        "version": daemon.map_or(ipc::PROTOCOL_VERSION, |(_, version)| version),
+        "client_version": ipc::PROTOCOL_VERSION, "state_directory": endpoint.state_dir })
 }
 
 fn output(document: Value, json_output: bool) {

@@ -382,14 +382,15 @@ pub fn build_handler(
     let registry = Arc::new(open_registry(&paths)?);
     let logs = state_root.join("logs");
     private_directory(&logs).map_err(platform_error)?;
-    let backend = Arc::new(
-        default_backend(BackendConfig {
-            grace: DEFAULT_GRACE,
-            holder_executable: Some(executable),
-            holder_prefix: vec![JOB_HOLDER_COMMAND.into()],
-        })
-        .map_err(platform_error)?,
-    );
+    let backend = default_backend(BackendConfig {
+        grace: DEFAULT_GRACE,
+        holder_executable: Some(executable),
+        holder_prefix: vec![JOB_HOLDER_COMMAND.into()],
+    })
+    .map_err(platform_error)?;
+    #[cfg(windows)]
+    let backend = backend.with_exit_marker_dir(job_exit_directory(state_root));
+    let backend = Arc::new(backend);
     Ok(Arc::new(crate::coordinator::Coordinator::new(
         registry,
         backend,
@@ -406,6 +407,11 @@ pub fn build_handler(
 
 /// Windows Job handle 持有程序的隱藏子命令名稱。
 pub const JOB_HOLDER_COMMAND: &str = "__job-holder";
+
+/// Windows 持有程序寫入「Job 內服務已全部結束」證明的目錄；daemon 與持有程序共用此推導。
+pub fn job_exit_directory(state_root: &Path) -> PathBuf {
+    state_root.join("job-exits")
+}
 
 /// 明確停止時的優雅停止等待時間。
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);

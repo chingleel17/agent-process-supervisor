@@ -2,7 +2,7 @@
 name: agent-proc
 description: 管理本機開發服務的啟動、重用、狀態與日誌。當需要啟動 dev server、確認埠衝突、尋找既有服務或依使用者要求停止服務時使用；跨專案共用 agent-proc，避免重複啟動。
 compatibility: 需要可從 PATH 執行的 agent-proc CLI；Windows、macOS 或 Linux。
-metadata: {template-version: "1.0.1"}
+metadata: {template-version: "1.1.0"}
 ---
 
 # Agent Process Supervisor
@@ -51,6 +51,18 @@ agent-proc logs <scope-id> --lines 100 --bytes 16384 --json
 
 任務完成後保留服務，摘要 scope_id、專案、位置、actual_port 與就緒狀態。Agent 結束、失聯或服務不健康，都不是停止意圖。
 
-只有使用者明確要求停止或重啟時，才先 inspect 精確 scope、核對專案與 stoppable，再使用本機 help 所列的停止介面。本版本若未提供 `stop`，清楚回報尚未支援，不以 `daemon stop`、taskkill 或 pkill 取代；daemon 控制不是單一服務停止。
+只有使用者明確要求停止時，才先 inspect 精確 scope、核對專案與 ownership，再預覽停止範圍：
 
-停止介面可用時只針對已驗證、可停止的明確 scope 操作；OBSERVED 不得停止。停止後查詢確認實際結果，不能僅因請求送出就宣稱成功。
+```text
+agent-proc stop <scope-id> --dry-run --json
+```
+
+以預覽的即時停止權驗證為準，不只依賴 inspect 的快取 stoppable；保留能力降級不等同停止授權失效。OBSERVED 不得停止。預覽有 error 或目標不符時回報原因，不繼續執行。
+
+確認為使用者要求的目標且預覽未拒絕後，才執行：
+
+```text
+agent-proc stop <scope-id> --json
+```
+
+檢查 error、process_status、cleanup.complete、cleanup.remaining 與 cleanup.errors；不能僅因請求送出就宣稱成功。CLEANUP_INCOMPLETE 時回報不確定結果，不重複強殺；重啟須有使用者明確要求且已確認舊服務停止。若本機舊版 help 未提供 stop，回報版本限制，不以 daemon stop、taskkill 或 pkill 取代。

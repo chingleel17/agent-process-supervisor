@@ -232,6 +232,8 @@ fn previous_boot_cannot_be_mistaken_for_live_process() {
     assert_eq!(old.process_status, ProcessStatus::Stopped);
     assert!(!old.boundary_verified);
     assert!(old.last_verified.is_none());
+    // 前次開機的 Job／程序群組已不存在；保留 reference 會讓同鍵 ensure 永遠卡在 UNKNOWN。
+    assert!(old.boundary_reference.is_none());
     next_boot
         .save_record(&record("new", "project-a", "web"))
         .unwrap();

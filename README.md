@@ -4,7 +4,7 @@
 
 ## 目前狀態
 
-開發中。已有基本 CLI、daemon、冪等啟動／查詢、平台 backend 與 fixture，並提供可用的 `init` Skill 安裝流程；完整 MVP 尚未驗收。`stop`、TUI、herdr adapter 等介面仍待完成，不應當作正式環境的程序管理器。
+開發中。已有基本 CLI、daemon、冪等啟動／查詢、managed 單一服務停止、平台 backend 與 fixture，並提供可用的 `init` Skill 安裝流程；完整 MVP 尚未驗收。TUI、herdr adapter 等介面仍待完成，不應當作正式環境的程序管理器。
 
 ## 安裝與初始化
 
@@ -50,7 +50,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - 已有 `init`：安裝通用 Skill；與 daemon、專案服務的生命週期分離。
 - 已有基本 `ensure`／`start`／`run`、`list`／`inspect`／有界 `logs`、`daemon start|stop|status`；以 `--help` 與實際版本為準。
-- 待完成 `stop`、獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。當 help 未提供 `stop` 時，Skill 會回報限制，不以 `daemon stop` 或模糊 kill 代替單一服務停止。
+- 已有 `stop <scope> [--dry-run] [--json]`：重新驗證 managed 邊界與程序身分，優雅停止後按平台政策強制回收，再回報清理結果；不停止 OBSERVED 外部服務。
+- 待完成獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。
+
+先預覽明確 scope，再依使用者需求停止；名稱必須在 project／domain 中唯一，否則回報候選 ID：
+
+```powershell
+agent-proc stop <scope-id> --dry-run --json
+agent-proc stop <scope-id> --json
+```
+
+成功結果包含 `process_status: STOPPED` 與 `cleanup.complete: true`；拒絕或不完整清理以非零退出碼及 `error`／`cleanup.remaining`／`cleanup.errors` 說明，不使用 port 或模糊程序名稱強殺。`daemon stop` 只停止監督，不能代替單一服務停止。本版 IPC 協定升為 2；新版 CLI 遇到協定 1 的舊 daemon 時，`daemon status` 會顯示其版本，`daemon stop` 可直接停止舊 daemon 的監督並保留服務，其他命令則回報 `PROTOCOL_VERSION_MISMATCH`，不會把業務請求送往舊 daemon。
 
 ## 非目標
 

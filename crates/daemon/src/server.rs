@@ -54,6 +54,16 @@ impl Listener {
     }
 
     pub fn run(self, handler: Arc<dyn RequestHandler>) -> io::Result<()> {
+        self.run_as_protocol(handler, ipc::PROTOCOL_VERSION)
+    }
+
+    /// 僅供相容性測試模擬舊版 daemon 的握手版本；正式入口一律使用 `run`。
+    #[doc(hidden)]
+    pub fn run_as_protocol(
+        self,
+        handler: Arc<dyn RequestHandler>,
+        protocol: u32,
+    ) -> io::Result<()> {
         loop {
             #[cfg(unix)]
             let mut stream = {
@@ -86,7 +96,7 @@ impl Listener {
                 // SAFETY: 只借用 handle；ManuallyDrop 不會將其二次關閉。
                 std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_handle(raw) })
             };
-            let response = ipc::serve_connection(&mut stream, handler.as_ref());
+            let response = ipc::serve_connection_as(&mut stream, handler.as_ref(), protocol);
             let shutdown = response.as_ref().copied().unwrap_or(false);
             #[cfg(windows)]
             {

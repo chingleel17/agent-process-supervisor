@@ -407,6 +407,14 @@ fn invalidate_unverified(connection: &mut Connection, boot_id: &str) -> Result<(
         [boot_id],
     )
     .map_err(database_error)?;
+    // 核心開機識別不同代表前次開機的程序與 Job／程序群組都已不存在；
+    // 清除其 boundary reference，避免後續以不存在的邊界回報 UNKNOWN 而永久阻擋同鍵啟動。
+    tx.execute(
+        "UPDATE scope SET boundary_reference = NULL, boundary_verified = 0
+         WHERE boundary_reference IS NOT NULL AND (boot_id IS NULL OR boot_id <> ?1)",
+        [boot_id],
+    )
+    .map_err(database_error)?;
     tx.execute(
         "UPDATE scope SET process_status = 'UNKNOWN', boundary_verified = 0, last_verified = NULL
          WHERE process_status IN ('CREATED', 'STARTING', 'RUNNING', 'STOPPING') AND boot_id = ?1",
