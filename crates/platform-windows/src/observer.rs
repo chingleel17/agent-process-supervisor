@@ -12,7 +12,8 @@ use agent_proc_core::traits::ProcessObserver;
 use agent_proc_core::types::{ExecutionDomain, ProcessIdentity};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -22,7 +23,7 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, IsWow64Process, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
@@ -72,7 +73,13 @@ impl WindowsObserver {
             cwd: Evidence::Missing(reason.clone()),
             listeners: Evidence::Missing(reason),
         };
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
         if handle.is_null() {
             // 即使讀取程序被拒絕，TCP 表可能仍可盤點；欄位分開處理。
             let mut result = missing(reason(io::Error::last_os_error()));
@@ -80,6 +87,12 @@ impl WindowsObserver {
             return result;
         }
         let handle = ProcessHandle(handle);
+        // 已退出的程序物件可能仍被其他 handle 保留；建立時間不等於仍在執行。
+        match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_OBJECT_0 => return missing(MissingReason::ProcessExited),
+            WAIT_TIMEOUT => {}
+            _ => return missing(reason(io::Error::last_os_error())),
+        }
         let mut created: FILETIME = unsafe { zeroed() };
         let mut exited: FILETIME = unsafe { zeroed() };
         let mut kernel: FILETIME = unsafe { zeroed() };

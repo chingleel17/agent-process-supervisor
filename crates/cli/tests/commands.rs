@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::error::ErrorCode;
 use agent_proc_core::protocol::{
-    ProcessMember, Request, RequestHandler, Response, ScopeDetail, ScopeTarget,
+    CallerSource, CleanupReport, ProcessMember, Request, RequestHandler, Response, ScopeDetail,
+    ScopeTarget, StopFailure, StopResponse,
 };
 use agent_proc_core::readiness::ReadinessBasis;
 use agent_proc_core::types::{
@@ -86,6 +87,33 @@ impl RequestHandler for FakeHandler {
                 text: "日誌內容\n".into(),
                 truncated: false,
             },
+            Request::Stop(request) => {
+                let denied = matches!(&request.target, ScopeTarget::Id { scope_id } if scope_id.0 == "scope-denied");
+                let mut scope = summary();
+                scope.scope_id = ScopeId("scope-fixture".into());
+                if !request.dry_run && !denied {
+                    scope.process_status = ProcessStatus::Stopped;
+                }
+                Response::Stop(Box::new(StopResponse {
+                    scope,
+                    dry_run: request.dry_run,
+                    source: request.source,
+                    argv: vec!["fixture".into()],
+                    cwd: Some("fixture-cwd".into()),
+                    root_pid: Some(123),
+                    members: vec![],
+                    cleanup: CleanupReport {
+                        attempts: u32::from(!request.dry_run && !denied),
+                        complete: !request.dry_run && !denied,
+                        remaining: vec![],
+                        errors: vec![],
+                    },
+                    error: denied.then(|| StopFailure {
+                        code: ErrorCode::PolicyDenied,
+                        message: "外部服務不可停止".into(),
+                    }),
+                }))
+            }
             _ => panic!("IPC 層應直接處理控制請求"),
         }
     }
@@ -96,10 +124,15 @@ struct Area {
     endpoint: Endpoint,
     requests: Arc<Mutex<Vec<Request>>>,
     worker: Option<JoinHandle<()>>,
+    protocol: u32,
 }
 
 impl Area {
     fn new() -> Self {
+        Self::with_protocol(ipc::PROTOCOL_VERSION)
+    }
+
+    fn with_protocol(protocol: u32) -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -124,12 +157,14 @@ impl Area {
         };
         let requests = Arc::new(Mutex::new(Vec::new()));
         let handler = Arc::new(FakeHandler(requests.clone()));
-        let worker = std::thread::spawn(move || listener.run(handler).unwrap());
+        let worker =
+            std::thread::spawn(move || listener.run_as_protocol(handler, protocol).unwrap());
         Self {
             root,
             endpoint,
             requests,
             worker: Some(worker),
+            protocol,
         }
     }
 
@@ -150,9 +185,14 @@ impl Area {
 
 impl Drop for Area {
     fn drop(&mut self) {
-        let response = ipc::call(&self.endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown).unwrap();
-        assert!(matches!(response, Response::Shutdown));
-        self.worker.take().unwrap().join().unwrap();
+        let worker = self.worker.take().unwrap();
+        // 測試本身可能已透過 CLI 停止 daemon；仍在執行時才以相同協定版本關閉。
+        if !worker.is_finished()
+            && let Ok(response) = ipc::call(&self.endpoint, self.protocol, Request::Shutdown)
+        {
+            assert!(matches!(response, Response::Shutdown));
+        }
+        worker.join().unwrap();
         fs::remove_dir_all(&self.root).unwrap();
         #[cfg(target_os = "macos")]
         if let Some(parent) = self.endpoint.socket.parent()
@@ -338,11 +378,92 @@ fn every_skill_command_example_matches_cli_and_json_contract() {
                     assert!(value["members"].is_array());
                 }
                 "logs" => assert!(value["text"].is_string()),
+                "stop" => {
+                    assert_eq!(value["scope_id"], "scope-fixture");
+                    assert!(value["cleanup"].is_object());
+                    assert!(value["error"].is_null());
+                }
                 _ => panic!("範例需要增加合約驗證：{line}"),
             }
             count += 1;
         }
     }
-    assert_eq!(count, 4);
+    assert_eq!(count, 6);
     assert!(template.contains("沒有額外的 scope 包裝層"));
+}
+
+#[test]
+fn stop_forwards_exact_target_preview_and_returns_failure_exit_code() {
+    let area = Area::new();
+    let output = area.invoke(
+        &area.root,
+        &["stop", "scope-fixture", "--dry-run", "--json"],
+    );
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["cleanup"]["attempts"], 0);
+    let Request::Stop(request) = area.last() else {
+        panic!("預期 stop");
+    };
+    assert!(matches!(request.target, ScopeTarget::Id { .. }));
+    assert_eq!(request.source, CallerSource::Cli);
+    let output = area.invoke(&area.root, &["stop", "網站", "--json"]);
+    assert!(output.status.success());
+    let Request::Stop(request) = area.last() else {
+        panic!("預期 stop");
+    };
+    assert!(matches!(request.target, ScopeTarget::Name { .. }));
+    assert!(!request.dry_run);
+    let output = area.invoke(&area.root, &["stop", "scope-denied", "--json"]);
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "POLICY_DENIED");
+    assert_eq!(value["root_pid"], 123);
+    let count = area.requests.lock().unwrap().len();
+    for args in [
+        vec!["stop", "a", "b", "--json"],
+        vec!["stop", "scope-fixture", "--all", "--json"],
+        vec!["list", "--dry-run", "--json"],
+        vec!["stop", "--json"],
+    ] {
+        assert!(!area.invoke(&area.root, &args).status.success());
+    }
+    assert_eq!(area.requests.lock().unwrap().len(), count);
+}
+
+#[test]
+fn daemon_control_reaches_legacy_daemon_without_business_requests() {
+    let area = Area::with_protocol(1);
+    let status = area.invoke(&area.root, &["daemon", "status", "--json"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let document: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(document["running"], true);
+    assert_eq!(document["version"], 1);
+    assert_eq!(document["client_version"], ipc::PROTOCOL_VERSION);
+    // 業務命令不可降級送往舊 daemon，只能回報不相容並提示停止監督。
+    let list = area.invoke(&area.root, &["list", "--json"]);
+    assert!(!list.status.success());
+    let value: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "PROTOCOL_VERSION_MISMATCH");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("daemon stop")
+    );
+    assert!(area.requests.lock().unwrap().is_empty());
+    let stop = area.invoke(&area.root, &["daemon", "stop", "--json"]);
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let document: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(document["running"], false);
+    assert!(area.requests.lock().unwrap().is_empty());
 }

@@ -24,6 +24,18 @@ pub trait ProcessBackend {
         let _ = boundary;
         Ok(vec![identity.clone()])
     }
+    /// 即時驗證停止權；預設拒絕，不以可觀測或快取的 boundary quality 代替授權。
+    fn validate_stop(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<(), CoreError> {
+        let _ = (boundary, identity);
+        Err(CoreError {
+            code: crate::error::ErrorCode::PolicyDenied,
+            message: "此 backend 尚未提供停止授權驗證".into(),
+        })
+    }
     /// 實作須在停止前重新核對程序身分與邊界。
     fn terminate(
         &self,

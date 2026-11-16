@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::discovery::MatchCriterion;
 use crate::error::ErrorCode;
 use crate::readiness::ReadinessBasis;
-use crate::types::{EnsureResponse, ExecutionDomain, ProjectId, ScopeId, ScopeSummary};
+use crate::types::{
+    EnsureResponse, ExecutionDomain, ProcessIdentity, ProjectId, ScopeId, ScopeSummary,
+};
 
 /// readiness 等待上限的預設值（毫秒）。
 pub const DEFAULT_READINESS_TIMEOUT_MS: u64 = 10_000;
@@ -87,6 +89,50 @@ pub struct LogsRequest {
     pub max_bytes: usize,
 }
 
+/// 僅供稽核分類，不構成停止授權。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerSource {
+    Cli,
+    Tui,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRequest {
+    pub target: ScopeTarget,
+    pub dry_run: bool,
+    pub source: CallerSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopFailure {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupReport {
+    /// 呼叫 backend 停止序列的次數；優雅／強制階段由各平台 backend 執行。
+    pub attempts: u32,
+    pub complete: bool,
+    pub remaining: Vec<ProcessIdentity>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopResponse {
+    #[serde(flatten)]
+    pub scope: ScopeSummary,
+    pub dry_run: bool,
+    pub source: CallerSource,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub root_pid: Option<u32>,
+    pub members: Vec<ProcessMember>,
+    pub cleanup: CleanupReport,
+    pub error: Option<StopFailure>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessMember {
     pub pid: u32,
@@ -122,6 +168,7 @@ pub enum Request {
     List(ListRequest),
     Inspect(InspectRequest),
     Logs(LogsRequest),
+    Stop(StopRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +189,7 @@ pub enum Response {
         text: String,
         truncated: bool,
     },
+    Stop(Box<StopResponse>),
     /// 業務錯誤；`existing` 供 SERVICE_CONFLICT、PORT_CONFLICT 等附上既有 scope 摘要。
     Error {
         code: ErrorCode,
@@ -195,5 +243,22 @@ mod tests {
         let json = serde_json::to_value(&target).unwrap();
         assert_eq!(json["by"], "name");
         assert_eq!(serde_json::from_value::<ScopeTarget>(json).unwrap(), target);
+    }
+
+    #[test]
+    fn stop_request_keeps_preview_and_audit_source_explicit() {
+        let request = Request::Stop(StopRequest {
+            target: ScopeTarget::Id {
+                scope_id: ScopeId("scope-test".into()),
+            },
+            dry_run: true,
+            source: CallerSource::Cli,
+        });
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["operation"], "stop");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["source"], "cli");
+        assert_eq!(value["target"]["scope_id"], "scope-test");
+        assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
     }
 }

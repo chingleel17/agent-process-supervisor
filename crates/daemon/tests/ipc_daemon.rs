@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -181,7 +181,10 @@ fn incompatible_version_returns_both_versions_and_daemon_survives() {
     match ipc::receive(&mut stream).unwrap() {
         Message::Error { code, message } => {
             assert_eq!(code, "PROTOCOL_VERSION_MISMATCH");
-            assert!(message.contains("client 版本 2") && message.contains("daemon 版本 1"));
+            assert!(
+                message.contains(&format!("client 版本 {}", ipc::PROTOCOL_VERSION + 1))
+                    && message.contains(&format!("daemon 版本 {}", ipc::PROTOCOL_VERSION))
+            );
         }
         other => panic!("應拒絕不相容版本：{other:?}"),
     }
@@ -386,6 +389,479 @@ fn ensure_reuses_service_whose_descendant_listens() {
 }
 
 #[test]
+fn cli_stop_previews_then_reclaims_real_process_tree_without_affecting_other_project() {
+    let mut area = TestArea::new();
+    area.started = true;
+    let project = area.root.join("project-a");
+    let other_project = area.root.join("project-b");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other_project).unwrap();
+    let fixture = fixture_binary();
+    let fixture = fixture.to_string_lossy();
+    let args = [
+        "ensure",
+        "web",
+        "--surface",
+        "managed",
+        "--json",
+        "--",
+        &fixture,
+        "--descendants",
+        "2",
+        "--ignore-stop",
+        "--exit-after-secs",
+        "30",
+    ];
+    let (ok, first) = cli(&area, &project, &args);
+    assert!(ok, "{first}");
+    let scope = first["scope_id"].as_str().unwrap();
+    let mut owned = OwnedPids(Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let detail = loop {
+        let (ok, detail) = cli(&area, &project, &["inspect", scope, "--json"]);
+        assert!(ok, "{detail}");
+        for member in detail["members"].as_array().unwrap() {
+            let identity = (
+                member["pid"].as_u64().unwrap(),
+                member["start_time"].as_u64().unwrap(),
+            );
+            if !owned.0.contains(&identity) {
+                owned.0.push(identity);
+            }
+        }
+        if owned.0.len() >= 3 {
+            break detail;
+        }
+        assert!(Instant::now() < deadline, "fixture 後代未啟動");
+        thread::sleep(Duration::from_millis(30));
+    };
+    let (ok, second) = cli(
+        &area,
+        &other_project,
+        &[
+            "ensure",
+            "web",
+            "--surface",
+            "managed",
+            "--json",
+            "--",
+            &fixture,
+            "--exit-after-secs",
+            "30",
+        ],
+    );
+    assert!(ok, "{second}");
+    let other_scope = second["scope_id"].as_str().unwrap();
+    let (ok, other_detail) = cli(&area, &other_project, &["inspect", other_scope, "--json"]);
+    assert!(ok, "{other_detail}");
+    let _other_owned = OwnedPids(vec![tracked_member(
+        &other_detail,
+        other_detail["root_pid"].as_u64().unwrap(),
+    )]);
+    let (ok, preview) = cli(&area, &project, &["stop", "web", "--dry-run", "--json"]);
+    assert!(ok, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["scope_id"], first["scope_id"]);
+    assert_eq!(preview["root_pid"], detail["root_pid"]);
+    assert_eq!(preview["cleanup"]["attempts"], 0);
+    assert!(preview["members"].as_array().unwrap().len() >= 3);
+    let (ok, report) = cli(&area, &project, &["stop", "web", "--json"]);
+    assert!(ok, "{report}");
+    assert_eq!(report["process_status"], "STOPPED");
+    assert_eq!(report["cleanup"]["complete"], true);
+    assert_eq!(report["cleanup"]["attempts"], 1);
+    assert!(
+        report["cleanup"]["remaining"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let observer = agent_proc_daemon::platform::default_observer();
+    for &(pid, start) in &owned.0 {
+        assert!(
+            !observer
+                .inspect(&ExecutionDomain("local".into()), pid as u32)
+                .unwrap()
+                .is_some_and(|identity| identity.start_time == start)
+        );
+    }
+    let (ok, again) = cli(&area, &project, &["stop", scope, "--json"]);
+    assert!(ok, "{again}");
+    assert_eq!(again["cleanup"]["attempts"], 0);
+    let (ok, other_detail) = cli(
+        &area,
+        &other_project,
+        &["inspect", other_scope, "--refresh", "--json"],
+    );
+    assert!(ok, "{other_detail}");
+    assert_eq!(other_detail["process_status"], "RUNNING");
+    let (ok, report) = cli(&area, &other_project, &["stop", other_scope, "--json"]);
+    assert!(ok, "{report}");
+}
+
+/// 大量建立真實程序的測試彼此序列執行，避免互相擠壓慢 ensure 的 10 秒 readiness 窗口。
+static HEAVY: Mutex<()> = Mutex::new(());
+
+fn heavy() -> std::sync::MutexGuard<'static, ()> {
+    HEAVY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn free_port() -> String {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string()
+}
+
+/// 讀取 scope 的 root 身分，供測試回收與存活驗證。
+fn root_identity(area: &TestArea, project: &Path, scope: &Value) -> (u64, u64) {
+    let scope = scope["scope_id"].as_str().unwrap();
+    let (ok, detail) = cli(area, project, &["inspect", scope, "--json"]);
+    assert!(ok, "{detail}");
+    tracked_member(&detail, detail["root_pid"].as_u64().unwrap())
+}
+
+fn alive(identity: (u64, u64)) -> bool {
+    agent_proc_daemon::platform::default_observer()
+        .inspect(&ExecutionDomain("local".into()), identity.0 as u32)
+        .ok()
+        .flatten()
+        .is_some_and(|found| found.start_time == identity.1)
+}
+
+#[test]
+fn slow_ensure_does_not_block_other_keys_and_daemon_stop_keeps_services() {
+    let _heavy = heavy();
+    let mut area = TestArea::new();
+    area.start();
+    let slow_project = area.root.join("project-slow");
+    let other_project = area.root.join("project-other");
+    fs::create_dir(&slow_project).unwrap();
+    fs::create_dir(&other_project).unwrap();
+    let fixture = fixture_binary().to_string_lossy().into_owned();
+    let port = free_port();
+    let slow_args: Vec<String> = [
+        "ensure",
+        "slow",
+        "--port",
+        &port,
+        "--surface",
+        "managed",
+        "--json",
+        "--",
+        &fixture,
+        "--port",
+        &port,
+        "--delay-secs",
+        "25",
+        "--exit-after-secs",
+        "90",
+    ]
+    .map(String::from)
+    .into();
+    let (slow_tx, slow_rx) = mpsc::channel();
+    {
+        let state = area.endpoint.state_dir.clone();
+        let runtime = area.root.join("runtime");
+        let project = slow_project.clone();
+        thread::spawn(move || {
+            let output = Command::new(binary())
+                .args(&slow_args)
+                .env("AGENT_PROC_STATE_DIR", state)
+                .env("AGENT_PROC_RUNTIME_DIR", runtime)
+                .current_dir(project)
+                .output()
+                .unwrap();
+            let _ = slow_tx.send((Instant::now(), output));
+        });
+    }
+    // 等待慢 ensure 已登記 scope，確認它確實停在 readiness 等待中。
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let (ok, list) = cli(&area, &slow_project, &["list", "--json"]);
+        assert!(ok, "{list}");
+        if !list["scopes"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "慢 ensure 未登記 scope");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let mut owned = OwnedPids(Vec::new());
+
+    // 慢 ensure 等待 readiness 期間，其他 ServiceKey 的控制與 ensure 必須有界前進。
+    let before = Instant::now();
+    let status = area.invoke("status", &other_project);
+    assert!(status.status.success(), "{status:?}");
+    let (ok, list) = cli(&area, &other_project, &["list", "--all", "--json"]);
+    assert!(ok, "{list}");
+    // 重新驗證清單時，正在操作中的 scope 保留既有狀態，不讓整份清單等待或失敗。
+    let (ok, refreshed) = cli(
+        &area,
+        &other_project,
+        &["list", "--all", "--refresh", "--json"],
+    );
+    assert!(ok, "{refreshed}");
+    let busy = refreshed["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["service_key"]["service_name"] == "slow")
+        .expect("清單應包含操作中的 scope");
+    assert_eq!(busy["process_status"], "STARTING", "{busy}");
+    let fast = [
+        "ensure",
+        "web",
+        "--surface",
+        "managed",
+        "--json",
+        "--",
+        &fixture,
+        "--exit-after-secs",
+        "90",
+    ];
+    let (ok, web) = cli(&area, &other_project, &fast);
+    assert!(ok, "{web}");
+    assert_eq!(web["result"], "STARTED");
+    // 以先後順序證明未被阻塞：上述操作都在慢 ensure 回應前完成，不依賴機器負載的絕對秒數。
+    assert!(
+        slow_rx.try_recv().is_err(),
+        "其他 ServiceKey 的操作應在慢 ensure 完成前結束，耗時 {:?}",
+        before.elapsed()
+    );
+    owned.0.push(root_identity(&area, &other_project, &web));
+
+    // 慢 ensure 仍在進行時停止監督：daemon 等它完成回應後才離開，服務全部保留。
+    let stop = area.invoke("stop", &other_project);
+    assert!(stop.status.success(), "{stop:?}");
+    let (_, slow) = slow_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("慢 ensure 未有界結束");
+    assert!(
+        slow.status.success(),
+        "停止監督不得中斷進行中的 ensure：{}{}",
+        String::from_utf8_lossy(&slow.stdout),
+        String::from_utf8_lossy(&slow.stderr)
+    );
+    let slow: Value = serde_json::from_slice(&slow.stdout).unwrap();
+    assert_eq!(slow["result"], "STARTED");
+    assert_eq!(slow["readiness_pending"], true);
+    let status: Value =
+        serde_json::from_slice(&area.invoke("status", &other_project).stdout).unwrap();
+    assert_eq!(status["running"], false, "daemon 應已停止");
+    // 重新查詢會按需啟動 daemon；回收由 TestArea 負責。
+    owned.0.push(root_identity(&area, &slow_project, &slow));
+    for &identity in &owned.0 {
+        assert!(alive(identity), "停止監督不得終止服務：{identity:?}");
+    }
+    for (project, scope) in [(&slow_project, &slow), (&other_project, &web)] {
+        let (ok, report) = cli(
+            &area,
+            project,
+            &["stop", scope["scope_id"].as_str().unwrap(), "--json"],
+        );
+        assert!(ok, "{report}");
+    }
+}
+
+/// 以多個 CLI 程序同時送出命令，回傳各自的 JSON 結果。
+fn parallel_cli(area: &TestArea, project: &Path, commands: Vec<Vec<String>>) -> Vec<Value> {
+    let workers: Vec<_> = commands
+        .into_iter()
+        .map(|args| {
+            let state = area.endpoint.state_dir.clone();
+            let runtime = area.root.join("runtime");
+            let project = project.to_path_buf();
+            thread::spawn(move || {
+                Command::new(binary())
+                    .args(&args)
+                    .env("AGENT_PROC_STATE_DIR", state)
+                    .env("AGENT_PROC_RUNTIME_DIR", runtime)
+                    .current_dir(project)
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+    workers
+        .into_iter()
+        .map(|worker| {
+            let output = worker.join().unwrap();
+            assert!(
+                output.status.success(),
+                "並行 CLI 失敗：{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn parallel_ensures_start_distinct_keys_together_and_dedupe_same_key() {
+    let _heavy = heavy();
+    let mut area = TestArea::new();
+    area.start();
+    let project = area.root.join("project");
+    fs::create_dir(&project).unwrap();
+    let fixture = fixture_binary().to_string_lossy().into_owned();
+    let ensure = |name: &str, exit_after: &str| -> Vec<String> {
+        [
+            "ensure",
+            name,
+            "--surface",
+            "managed",
+            "--json",
+            "--",
+            &fixture,
+            "--exit-after-secs",
+            exit_after,
+        ]
+        .map(String::from)
+        .into()
+    };
+    let mut owned = OwnedPids(Vec::new());
+    // 外層 Job（例如 cargo test）可能禁止 breakaway，邊界品質以同環境的依序啟動為基準。
+    let base = parallel_cli(&area, &project, vec![ensure("base", "78")]).remove(0);
+    owned.0.push(root_identity(&area, &project, &base));
+
+    // 不同 ServiceKey 同時啟動：各自取得獨立程序，邊界品質不得低於依序啟動。
+    let distinct = parallel_cli(
+        &area,
+        &project,
+        (0..5)
+            .map(|index| ensure(&format!("svc{index}"), &format!("{}", 80 + index)))
+            .collect(),
+    );
+    for result in &distinct {
+        assert_eq!(result["result"], "STARTED", "{result}");
+        assert_eq!(
+            result["boundary_quality"], base["boundary_quality"],
+            "{result}"
+        );
+        owned.0.push(root_identity(&area, &project, result));
+    }
+    let mut roots: Vec<_> = owned.0.iter().map(|identity| identity.0).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    assert_eq!(roots.len(), owned.0.len(), "不同鍵應各有自己的 root");
+
+    // 同鍵 10 個並行 ensure 只啟動一次，其餘重用同一 scope。
+    let same = parallel_cli(&area, &project, vec![ensure("api", "79"); 10]);
+    let started = same
+        .iter()
+        .filter(|result| result["started_new_process"] == true)
+        .count();
+    assert_eq!(started, 1, "同鍵只能啟動一次：{same:?}");
+    assert!(
+        same.iter()
+            .all(|result| result["scope_id"] == same[0]["scope_id"])
+    );
+    owned.0.push(root_identity(&area, &project, &same[0]));
+
+    for scope in distinct.iter().chain([&base, &same[0]]) {
+        let (ok, report) = cli(
+            &area,
+            &project,
+            &["stop", scope["scope_id"].as_str().unwrap(), "--json"],
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["cleanup"]["complete"], true, "{report}");
+    }
+    for &identity in &owned.0 {
+        assert!(!alive(identity), "停止後程序仍存活：{identity:?}");
+    }
+}
+
+#[test]
+fn concurrent_stop_and_ensure_on_same_key_are_bounded_and_leave_one_service_at_most() {
+    let _heavy = heavy();
+    let mut area = TestArea::new();
+    area.start();
+    let project = area.root.join("project");
+    fs::create_dir(&project).unwrap();
+    let fixture = fixture_binary().to_string_lossy().into_owned();
+    let ensure: Vec<String> = [
+        "ensure",
+        "web",
+        "--surface",
+        "managed",
+        "--json",
+        "--",
+        &fixture,
+        "--exit-after-secs",
+        "90",
+    ]
+    .map(String::from)
+    .into();
+    let refs: Vec<&str> = ensure.iter().map(String::as_str).collect();
+    let (ok, first) = cli(&area, &project, &refs);
+    assert!(ok, "{first}");
+    let mut owned = OwnedPids(vec![root_identity(&area, &project, &first)]);
+    let scope = first["scope_id"].as_str().unwrap().to_owned();
+    let spawn = |args: Vec<String>| {
+        let state = area.endpoint.state_dir.clone();
+        let runtime = area.root.join("runtime");
+        let project = project.clone();
+        thread::spawn(move || {
+            let before = Instant::now();
+            let output = Command::new(binary())
+                .args(&args)
+                .env("AGENT_PROC_STATE_DIR", state)
+                .env("AGENT_PROC_RUNTIME_DIR", runtime)
+                .current_dir(project)
+                .output()
+                .unwrap();
+            (before.elapsed(), output)
+        })
+    };
+    let stopper = spawn(vec!["stop".into(), scope.clone(), "--json".into()]);
+    let ensurer = spawn(ensure.clone());
+    let (stop_elapsed, stop) = stopper.join().unwrap();
+    let (ensure_elapsed, again) = ensurer.join().unwrap();
+    assert!(
+        stop_elapsed < Duration::from_secs(30) && ensure_elapsed < Duration::from_secs(20),
+        "stop／ensure 競態未有界：{stop_elapsed:?}／{ensure_elapsed:?}"
+    );
+    let stop: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(stop["process_status"], "STOPPED", "{stop}");
+    assert_eq!(stop["cleanup"]["complete"], true, "{stop}");
+    // ensure 只會在 stop 前重用、或在 stop 後啟動新程序，兩者都有明確結果。
+    let result = again["result"].as_str().unwrap_or_default();
+    assert!(
+        matches!(result, "REUSED_EXISTING" | "STARTED"),
+        "ensure 結果不明：{again}"
+    );
+    assert!(!alive(owned.0[0]), "stop 回報成功但原服務仍存活");
+    let (ok, list) = cli(&area, &project, &["list", "--refresh", "--json"]);
+    assert!(ok, "{list}");
+    let running: Vec<_> = list["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|scope| scope["process_status"] == "RUNNING")
+        .collect();
+    if result == "STARTED" {
+        owned.0.push(root_identity(&area, &project, &again));
+        assert_eq!(running.len(), 1, "{list}");
+        assert_eq!(running[0]["scope_id"], again["scope_id"]);
+        let (ok, report) = cli(
+            &area,
+            &project,
+            &["stop", again["scope_id"].as_str().unwrap(), "--json"],
+        );
+        assert!(ok, "{report}");
+    } else {
+        assert!(running.is_empty(), "{list}");
+    }
+}
+
+#[test]
 fn foreign_endpoint_fails_within_deadline_without_replacement() {
     let area = TestArea::new();
     #[cfg(unix)]
@@ -468,6 +944,134 @@ fn injected_handler_receives_business_requests_and_large_bounded_reply() {
         Response::Shutdown
     ));
     worker.join().unwrap();
+}
+
+/// 以閘門卡住名為 `slow` 的請求，模擬慢 ensure／stop 佔用 daemon。
+struct GateHandler {
+    entered: Mutex<mpsc::Sender<()>>,
+    released: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl RequestHandler for GateHandler {
+    fn handle(&self, request: Request) -> Response {
+        if let Request::Logs(LogsRequest {
+            target: ScopeTarget::Id { scope_id },
+            ..
+        }) = &request
+            && scope_id.0 == "slow"
+        {
+            let _ = self.entered.lock().unwrap().send(());
+            let (flag, signal) = &*self.released;
+            let mut released = flag.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !*released && Instant::now() < deadline {
+                released = signal
+                    .wait_timeout(released, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+        }
+        Response::Logs {
+            text: "ok".into(),
+            truncated: false,
+        }
+    }
+}
+
+/// 測試失敗時也釋放閘門，避免 daemon 執行緒永久卡住。
+struct Release(Arc<(Mutex<bool>, Condvar)>);
+
+impl Release {
+    fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
+fn logs(scope: &str) -> Request {
+    Request::Logs(LogsRequest {
+        target: ScopeTarget::Id {
+            scope_id: ScopeId(scope.into()),
+        },
+        max_lines: 10,
+        max_bytes: 1024,
+    })
+}
+
+#[test]
+fn slow_request_does_not_block_other_clients_and_shutdown_drains_in_flight_work() {
+    let area = TestArea::new();
+    let listener = match Listener::bind(area.endpoint.clone()).unwrap() {
+        BindResult::Acquired(listener) => listener,
+        BindResult::AlreadyRunning => panic!("測試端點不應已有 daemon"),
+    };
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let gate = Release(Arc::new((Mutex::new(false), Condvar::new())));
+    let handler = Arc::new(GateHandler {
+        entered: Mutex::new(entered_tx),
+        released: gate.0.clone(),
+    });
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done_tx.send(listener.run(handler));
+    });
+    let endpoint = area.endpoint.clone();
+    let (slow_tx, slow_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = slow_tx.send(ipc::call(&endpoint, ipc::PROTOCOL_VERSION, logs("slow")));
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("慢請求未進入 handler");
+
+    // 慢請求進行中，其他連線的控制與業務請求都必須立即完成。
+    for request in [Request::Status, logs("fast"), Request::Ping] {
+        let before = Instant::now();
+        let response = ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, request.clone());
+        assert!(
+            response.is_ok() && before.elapsed() < Duration::from_secs(1),
+            "{request:?} 被慢請求阻塞：{response:?}，耗時 {:?}",
+            before.elapsed()
+        );
+    }
+    assert!(slow_rx.try_recv().is_err(), "慢請求應仍在處理中");
+
+    // 停止監督時先回應 Shutdown，等待進行中的請求完成，期間拒絕新的業務請求。
+    assert!(matches!(
+        ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown).unwrap(),
+        Response::Shutdown
+    ));
+    let rejected = ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, logs("fast")).unwrap_err();
+    assert!(
+        rejected.to_string().contains("DAEMON_STOPPING"),
+        "停止中仍接受業務請求：{rejected}"
+    );
+    assert!(matches!(
+        ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Status).unwrap(),
+        Response::Status { .. }
+    ));
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "daemon 不得在進行中的請求完成前結束"
+    );
+    gate.open();
+    assert!(matches!(
+        slow_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        Response::Logs { .. }
+    ));
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("進行中的請求完成後 daemon 應結束")
+        .unwrap();
 }
 
 #[cfg(unix)]

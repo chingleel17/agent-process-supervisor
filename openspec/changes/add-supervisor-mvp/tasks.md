@@ -39,11 +39,13 @@
 - [x] 3.9 (M3-07) 實作存活與 readiness 驗證（身分先於 readiness，無 port 為 readiness_unknown），測試 port 被接手不重用、PID 重用不判活、身分有效但不健康為 REUSED_UNHEALTHY
 - [x] 3.10 (M3-08) 實作 EnsureCoordinator 與 `start`（design D5），測試四種結果與 started_new_process、三次 ensure 一個程序、重用不改 started_by_session_id、SERVICE_CONFLICT、IDENTITY_UNVERIFIED、`start` 同鍵回 SERVICE_CONFLICT、啟動失敗只 rollback 該次新程序
 - [x] 3.11 (M3-09) 實作 per-ServiceKey 臨界區與等待上限，測試 10 個跨 client ensure 只一個 STARTED、不同鍵不互阻塞、失敗釋鎖不留 STARTING
+  - 原驗證只在 coordinator 層成立；真實 daemon 逐連線同步處理，慢 ensure 期間其他 client 2 秒後即因 pipe 忙碌失敗。已改為逐連線執行緒（Windows 先建立下一個 pipe instance 再交接），`list --refresh` 遇到操作中的鍵保留現況不等待；停止監督先回應，拒絕新業務請求（DAEMON_STOPPING），收尾進行中請求（上限 30 秒）後才離開。Windows 真實 IPC 回歸測試涵蓋：慢請求不阻塞其他 client、慢 ensure 期間他鍵 ensure／list／status 有界完成、5 個不同鍵同時 ensure 各自啟動且可完整停止、同鍵 10 個並行 CLI ensure 只一個 STARTED、stop／ensure 同鍵競態有界且至多一個存活服務、慢 ensure 進行中 `daemon stop` 等待收尾且服務保留。並行後發現 Windows spawn 以 bInheritHandles 建立子程序，會讓服務繼承其他 scope 的 Job／日誌 handle，已序列化 spawn 並以 backend 回歸測試證明。`cargo test` 的外層 Job 禁止 breakaway，自動化測試的邊界品質改與同環境依序啟動比較；可脫離環境下 5 個並行 ensure 皆 VERIFIED 為人工驗證。Unix accept 迴圈的同等修改尚未在 POSIX 編譯或執行。
 - [x] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
 - [x] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
 - [ ] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
 - [x] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
 - [ ] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞
+  - 已有 Windows 真實 daemon 證據：並行去重、不同專案隔離、慢啟動不阻塞（`crates/daemon/tests/ipc_daemon.rs`）。其餘案例尚未逐項核對真實 daemon 證據，POSIX 未執行。
 
 ## 4. M5 Skill 與 init（依 3.12、3.12a）
 
@@ -61,7 +63,8 @@
 - [x] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
 - [ ] 5.2a (M2-02，依 2.8) 實作 Linux 專屬部分：cgroup v2 委派偵測與 fallback、systemd-logind 偵測回報 PERSISTENCE_UNVERIFIED，在 Linux CI 測試有／無委派兩種情況
 - [x] 5.2b (M2-02，依 2.8) 實作 macOS 專屬部分：libproc 取得 cwd／argv／listener PID、boundary 品質標示、Unix socket 路徑長度處理，在 macOS CI 測試欄位不可讀時保守降級
-- [ ] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
+- [x] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
+  - 已通過 Windows 真實程序樹停止、其他專案同名服務保留、預覽與重複停止；PID 重用、控制權失效、存活證據缺失及部分清理以注入測試覆蓋。Windows 正常退出（持有程序結束證明）與持有程序失效但服務仍活（維持 UNKNOWN）已以真實 Job 測試；重開機以 registry 開機識別清除舊 reference。POSIX `validate_stop` 錯誤碼與群組清空後 PID 重用的修正尚未在 POSIX 環境編譯或執行，實機驗收仍由 8.4 追蹤。
 - [ ] 5.4 實作執行中日誌容量提示與已停止服務日誌輪替，測試執行中檔案不被輪替、舊檔依容量與天數清除
 - [ ] 5.5 (M2-04) 執行平台矩陣：單程序、多層後代、shell wrapper、root 先退、拒絕優雅停止、PID 重用、daemon 正常／異常退出、重連與失去控制；Windows 必過 L02–L05；macOS／Linux 必過主規格 §14 的基本功能項目，其餘結果與限制記錄於 `docs/platform-matrix.md`
 
@@ -69,7 +72,9 @@
 
 - [x] 6.1 (M4-01) 實作 `HostSurfaceProvider` 與 managed provider（委派 ProcessBackend），測試 drop／client 離線不清理程序、stoppable 由 boundary 決定
 - [ ] 6.2 (M4-02) 實作 surface 資料與 PlacementEngine（herdr unavailable stub），測試 auto 降級、`--surface herdr` 不可用回 SURFACE_UNAVAILABLE、`--surface managed` 不探測、CI 預設 managed、非 TTY 不視為 CI、不彈窗
+  - 已定案工作包：`docs/handoffs/6.2-6.3-placement-detection.md`。包含 client CI／Herdr 目標、獨立 `--herdr-session`、可選降級原因與協定相容測試；實作仍待完成。
 - [ ] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
+  - 依同一工作包實作；transport 探測成功不等於 provider 可用。6.4–6.6 與 6.7 整合驗收前正式 provider 維持 unavailable，auto 使用 managed，明確 herdr 拒絕。官方文件／原生 transport／取消資源生命週期及必要驗收案例已列入工作包。
 - [ ] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
 - [ ] 6.5 (M4-05，依 M0-S4) 接入 herdr readiness、pane 日誌讀取與 herdr discovery 來源，測試只剩 shell 判停止、不可讀 pane、讀日誌不搶焦點
 - [ ] 6.6 (M4-06) 實作失聯／重連（UNREACHABLE、server 重啟判外部 STOPPED、snapshot 校正）與 herdr 明確停止（驗身分 → Ctrl+C → grace → close 專用 pane → 複驗、pane 換工作拒絕），測試 L09、L10
@@ -78,7 +83,8 @@
 ## 7. M6 健康檢查、停止 CLI、reconcile 與 TUI（依 5、6）
 
 - [ ] 7.1 (M6-01) 實作背景健康監看（預設 15 秒、可設 0、異常深度驗證、按需 refresh）與 owner 狀態更新（無事件為 UNKNOWN、不續約），測試 L01、L14
-- [ ] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
+- [x] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
+  - IPC 協定升至 2，stop 回傳 preview／cleanup／error；Skill 範例合約測試包含預覽與正式停止，CLI／TUI 稽核來源不作為授權依據。新版 CLI 的 `daemon status|stop` 可辨識並停止協定 1 的舊 daemon，業務命令不降級送出。
 - [ ] 7.3 (M6-03) 實作 daemon 啟動 reconcile 與 `doctor`（唯讀診斷、疑似殘留提示、日誌容量提示），測試 L03、L10、重開機與跨 domain 相同 PID 不誤殺、doctor 不終止程序
 - [ ] 7.4 (M6-04) 實作最小 TUI（ratatui；列表、詳情／日誌、目前／全部專案切換、refresh、inspect、logs、停止確認綁定 scope_id、OBSERVED 停用），測試 L13、L16 與刷新重排不改變停止目標、關閉 TUI 服務保留
 - [ ] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、tui、daemon），驗證與 `--help` 輸出一致

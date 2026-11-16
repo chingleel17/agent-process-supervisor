@@ -132,17 +132,19 @@ impl PosixBackend {
         let list = members().map_err(|cause| system_error("盤點程序群組失敗", cause))?;
         #[cfg(not(target_os = "linux"))]
         let list = members(pgid).map_err(|cause| system_error("盤點程序群組失敗", cause))?;
-        if let Evidence::Present(observed) = PosixObserver.observe(identity.pid).start_time
-            && observed != start
-        {
-            return Err(error(ErrorCode::IdentityUnverified, "root PID 已被重用"));
-        }
         let in_group: Vec<_> = list
             .iter()
             .filter(|member| member.pgid == pgid && !member.zombie)
             .collect();
+        // 程序群組已無成員即代表服務全部結束；此後 root PID 被無關程序重用不影響結論，
+        // 呼叫端停止時仍會另行回報 PID 重用且絕不碰觸該程序。
         if in_group.is_empty() {
             return Ok(false);
+        }
+        if let Evidence::Present(observed) = PosixObserver.observe(identity.pid).start_time
+            && observed != start
+        {
+            return Err(error(ErrorCode::IdentityUnverified, "root PID 已被重用"));
         }
         if in_group.iter().any(|member| member.session != pgid) {
             return Err(error(
@@ -341,6 +343,38 @@ fn spawn_identified(
 }
 
 impl ProcessBackend for PosixBackend {
+    /// 直接以群組／cgroup 即時狀態驗證停止權；不經 `inspect`，避免錯誤被轉成 UNKNOWN 而失去原因。
+    fn validate_stop(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<(), CoreError> {
+        let alive = match boundary {
+            BoundaryReference::ProcessGroup {
+                pgid,
+                root_start_time,
+            } => self.group_state(*pgid, *root_start_time, identity)?,
+            #[cfg(target_os = "linux")]
+            BoundaryReference::LinuxCgroup { path } => {
+                linux::state(self.cgroup_parent.as_deref(), path, identity)?
+            }
+            _ => {
+                return Err(error(
+                    ErrorCode::IdentityUnverified,
+                    "不支援的 POSIX boundary",
+                ));
+            }
+        };
+        if alive {
+            Ok(())
+        } else {
+            Err(error(
+                ErrorCode::PolicyDenied,
+                "程序邊界內已無存活成員，沒有可停止的對象",
+            ))
+        }
+    }
+
     fn members(
         &self,
         boundary: &BoundaryReference,

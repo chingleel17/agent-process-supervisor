@@ -14,8 +14,8 @@ use agent_proc_core::discovery::{
 use agent_proc_core::error::{CoreError, ErrorCode};
 use agent_proc_core::evidence::{Evidence, MissingReason, ProcessEvidence};
 use agent_proc_core::protocol::{
-    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request, RequestHandler,
-    Response, ScopeTarget, SurfacePreference,
+    CallerSource, EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
+    RequestHandler, Response, ScopeTarget, StopRequest, StopResponse, SurfacePreference,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::traits::{
@@ -37,6 +37,8 @@ struct MemoryRegistry {
     launches: Mutex<HashMap<ScopeId, ScopeLaunch>>,
     events: Mutex<Vec<ScopeEvent>>,
     fail_launch: AtomicBool,
+    fail_event: AtomicBool,
+    fail_save: AtomicBool,
 }
 
 impl Registry for MemoryRegistry {
@@ -45,6 +47,12 @@ impl Registry for MemoryRegistry {
     }
 
     fn save(&self, summary: &ScopeSummary) -> Result<(), CoreError> {
+        if self.fail_save.swap(false, Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::StartFailed,
+                message: "狀態寫入失敗".into(),
+            });
+        }
         self.records
             .lock()
             .unwrap()
@@ -72,7 +80,11 @@ impl Registry for MemoryRegistry {
                 record.summary.service_key == *key
                     && matches!(
                         record.summary.process_status,
-                        ProcessStatus::Running | ProcessStatus::Starting
+                        ProcessStatus::Created
+                            | ProcessStatus::Running
+                            | ProcessStatus::Starting
+                            | ProcessStatus::Stopping
+                            | ProcessStatus::Unknown
                     )
             })
             .max_by(|left, right| left.summary.scope_id.0.cmp(&right.summary.scope_id.0))
@@ -115,6 +127,12 @@ impl Registry for MemoryRegistry {
     }
 
     fn append_event(&self, event: &ScopeEvent) -> Result<(), CoreError> {
+        if self.fail_event.swap(false, Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::StartFailed,
+                message: "稽核寫入失敗".into(),
+            });
+        }
         self.events.lock().unwrap().push(event.clone());
         Ok(())
     }
@@ -130,15 +148,63 @@ struct FakeBackend {
     slow: AtomicBool,
     entered: AtomicBool,
     verified: AtomicBool,
+    terminations: AtomicUsize,
+    leave_remaining: AtomicBool,
+    stop_blocked: AtomicBool,
+    stop_entered: AtomicBool,
+    change_on_stop: AtomicBool,
+    unreadable_after_stop: AtomicBool,
+    /// 模擬邊界存在性無法確認（例如 Job 名稱消失但沒有結束證明）。
+    boundary_unknown: AtomicBool,
+    /// 模擬邊界已確認清空（群組無成員或持有程序已證明結束）後 root PID 才被重用。
+    emptied_before_reuse: AtomicBool,
+    /// 停止後第二次盤點才出現的邊界成員。
+    late_member: AtomicBool,
+    post_stop_member_calls: AtomicUsize,
 }
 
 impl ProcessBackend for FakeBackend {
+    fn validate_stop(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<(), CoreError> {
+        if self.boundary_unknown.load(Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::IdentityUnverified,
+                message: "邊界身分無法即時確認".into(),
+            });
+        }
+        self.inspect(boundary, identity)?;
+        if self.verified.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(CoreError {
+                code: ErrorCode::PolicyDenied,
+                message: "已失去停止控制權".into(),
+            })
+        }
+    }
+
     fn members(
         &self,
         _: &BoundaryReference,
         identity: &ProcessIdentity,
     ) -> Result<Vec<ProcessIdentity>, CoreError> {
-        let mut result = vec![identity.clone()];
+        let mut result = Vec::new();
+        if self.late_member.load(Ordering::SeqCst)
+            && self.terminations.load(Ordering::SeqCst) > 0
+            && self.post_stop_member_calls.fetch_add(1, Ordering::SeqCst) >= 1
+        {
+            result.push(ProcessIdentity {
+                domain: identity.domain.clone(),
+                pid: identity.pid + 20000,
+                start_time: u64::from(identity.pid + 20000),
+            });
+        }
+        if self.processes.lock().unwrap().get(&identity.pid) == Some(identity) {
+            result.push(identity.clone());
+        }
         result.extend(
             self.descendants
                 .lock()
@@ -194,9 +260,34 @@ impl ProcessBackend for FakeBackend {
 
     fn inspect(
         &self,
-        _: &BoundaryReference,
+        boundary: &BoundaryReference,
         identity: &ProcessIdentity,
     ) -> Result<ProcessStatus, CoreError> {
+        if self.boundary_unknown.load(Ordering::SeqCst) {
+            return Ok(ProcessStatus::Unknown);
+        }
+        if let BoundaryReference::WindowsJob { name } = boundary {
+            if name != &format!("test-{}", identity.pid)
+                || identity.start_time != u64::from(identity.pid)
+            {
+                return Err(CoreError {
+                    code: ErrorCode::IdentityUnverified,
+                    message: "boundary 身分不符".into(),
+                });
+            }
+            if !self.members(boundary, identity)?.is_empty() {
+                return Ok(ProcessStatus::Running);
+            }
+            if self.emptied_before_reuse.load(Ordering::SeqCst) {
+                return Ok(ProcessStatus::Stopped);
+            }
+            if self.processes.lock().unwrap().contains_key(&identity.pid) {
+                return Err(CoreError {
+                    code: ErrorCode::IdentityUnverified,
+                    message: "PID 已重用".into(),
+                });
+            }
+        }
         Ok(
             if self.processes.lock().unwrap().get(&identity.pid) == Some(identity) {
                 ProcessStatus::Running
@@ -208,10 +299,35 @@ impl ProcessBackend for FakeBackend {
 
     fn terminate(
         &self,
-        _: &BoundaryReference,
+        boundary: &BoundaryReference,
         identity: &ProcessIdentity,
     ) -> Result<(), CoreError> {
-        self.processes.lock().unwrap().remove(&identity.pid);
+        self.terminations.fetch_add(1, Ordering::SeqCst);
+        self.stop_entered.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.stop_blocked.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.change_on_stop.swap(false, Ordering::SeqCst) {
+            let mut changed = identity.clone();
+            changed.start_time += 1;
+            self.processes.lock().unwrap().insert(changed.pid, changed);
+            return Err(CoreError {
+                code: ErrorCode::IdentityUnverified,
+                message: "停止前 PID 已重用 token=secret".into(),
+            });
+        }
+        self.inspect(boundary, identity)?;
+        if self.leave_remaining.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        for member in self.members(boundary, identity)? {
+            let mut processes = self.processes.lock().unwrap();
+            if processes.get(&member.pid) == Some(&member) {
+                processes.remove(&member.pid);
+            }
+        }
+        self.descendants.lock().unwrap().remove(&identity.pid);
         Ok(())
     }
 }
@@ -227,10 +343,16 @@ impl ProcessObserver for Observer {
         let identity = self.inspect(domain, pid).unwrap();
         ProcessEvidence {
             pid: Evidence::Present(pid),
-            start_time: identity.map_or(
-                Evidence::Missing(MissingReason::ProcessExited),
-                |identity| Evidence::Present(identity.start_time),
-            ),
+            start_time: if self.0.unreadable_after_stop.load(Ordering::SeqCst)
+                && self.0.terminations.load(Ordering::SeqCst) > 0
+            {
+                Evidence::Missing(MissingReason::AccessDenied)
+            } else {
+                identity.map_or(
+                    Evidence::Missing(MissingReason::ProcessExited),
+                    |identity| Evidence::Present(identity.start_time),
+                )
+            },
             argv: Evidence::Present(vec!["vite".into(), "--token=private".into()]),
             cwd: Evidence::Present("/project".into()),
             listeners: Evidence::Present(Vec::new()),
@@ -378,6 +500,539 @@ impl Fixture {
     fn ensure(&self, request: EnsureRequest) -> Response {
         self.coordinator.handle(Request::Ensure(Box::new(request)))
     }
+
+    fn managed(&self, name: &str) -> ScopeId {
+        self.backend.verified.store(true, Ordering::SeqCst);
+        let mut request = self.request(name);
+        request.session_id = None;
+        result(self.ensure(request)).scope.scope_id
+    }
+
+    fn stop(&self, id: &ScopeId, dry_run: bool) -> StopResponse {
+        stopped(self.coordinator.handle(Request::Stop(StopRequest {
+            target: ScopeTarget::Id {
+                scope_id: id.clone(),
+            },
+            dry_run,
+            source: CallerSource::Cli,
+        })))
+    }
+
+    fn root(&self, id: &ScopeId) -> ProcessIdentity {
+        let record = self.registry.find(id).unwrap().unwrap();
+        ProcessIdentity {
+            domain: record.summary.service_key.domain,
+            pid: self
+                .registry
+                .get_launch(id)
+                .unwrap()
+                .unwrap()
+                .root_pid
+                .unwrap(),
+            start_time: record.pid_start_time.unwrap(),
+        }
+    }
+
+    fn add_descendant(&self, root: &ProcessIdentity) -> ProcessIdentity {
+        let child = ProcessIdentity {
+            domain: root.domain.clone(),
+            pid: root.pid + 10000,
+            start_time: u64::from(root.pid + 10000),
+        };
+        self.backend
+            .processes
+            .lock()
+            .unwrap()
+            .insert(child.pid, child.clone());
+        self.backend
+            .descendants
+            .lock()
+            .unwrap()
+            .entry(root.pid)
+            .or_default()
+            .push(child.clone());
+        child
+    }
+}
+
+fn stopped(response: Response) -> StopResponse {
+    match response {
+        Response::Stop(report) => *report,
+        other => panic!("預期 stop response：{other:?}"),
+    }
+}
+
+#[test]
+fn managed_stop_previews_without_writes_then_cleans_and_is_idempotent() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    let root = fixture.root(&id);
+    fixture.add_descendant(&root);
+    let before = fixture.registry.find(&id).unwrap().unwrap();
+    let events = fixture.registry.events.lock().unwrap().len();
+    let preview = fixture.stop(&id, true);
+    assert!(preview.error.is_none());
+    assert!(preview.dry_run);
+    assert_eq!(preview.members.len(), 2);
+    assert_eq!(preview.cleanup.attempts, 0);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.registry.find(&id).unwrap().unwrap(), before);
+    assert_eq!(fixture.registry.events.lock().unwrap().len(), events);
+    assert!(!preview.argv.join(" ").contains("private"));
+    let report = fixture.stop(&id, false);
+    assert!(report.error.is_none(), "{report:?}");
+    assert!(report.cleanup.complete);
+    assert_eq!(report.cleanup.attempts, 1);
+    assert_eq!(report.scope.process_status, ProcessStatus::Stopped);
+    assert!(report.scope.boundary_reference.is_none());
+    assert!(fixture.backend.processes.lock().unwrap().is_empty());
+    let again = fixture.stop(&id, false);
+    assert!(again.error.is_none() && again.cleanup.complete);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 1);
+    let events = fixture.registry.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "stop_requested" && event.source == "cli")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "stopped" && event.details.contains("timestamp"))
+    );
+}
+
+#[test]
+fn stop_rejects_external_stub_unreachable_and_changed_identity() {
+    use agent_proc_core::types::{Ownership, SurfaceStatus};
+    for case in [
+        "observed",
+        "suspected",
+        "stub",
+        "surface",
+        "pid",
+        "wrong-start",
+        "missing-boundary",
+        "lost-control",
+    ] {
+        let fixture = Fixture::new();
+        let id = fixture.managed(case);
+        let root = fixture.root(&id);
+        let mut record = fixture.registry.find(&id).unwrap().unwrap();
+        let expected = match case {
+            "observed" => {
+                record.summary.ownership = Ownership::Observed;
+                ErrorCode::PolicyDenied
+            }
+            "suspected" => {
+                record.summary.ownership = Ownership::Suspected;
+                ErrorCode::PolicyDenied
+            }
+            "stub" => {
+                record.summary.boundary_reference = Some(BoundaryReference::Stub {
+                    root_start_time: root.start_time,
+                });
+                ErrorCode::PolicyDenied
+            }
+            "surface" => {
+                record.summary.surface_status = SurfaceStatus::Unreachable;
+                ErrorCode::SurfaceUnreachable
+            }
+            "pid" => {
+                let mut changed = root.clone();
+                changed.start_time += 1;
+                fixture
+                    .backend
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .insert(changed.pid, changed);
+                ErrorCode::IdentityUnverified
+            }
+            "wrong-start" => {
+                record.pid_start_time = Some(root.start_time + 1);
+                ErrorCode::IdentityUnverified
+            }
+            "lost-control" => {
+                fixture.backend.verified.store(false, Ordering::SeqCst);
+                ErrorCode::PolicyDenied
+            }
+            _ => {
+                record.summary.boundary_reference = None;
+                ErrorCode::PolicyDenied
+            }
+        };
+        fixture
+            .registry
+            .records
+            .lock()
+            .unwrap()
+            .insert(id.clone(), record);
+        let report = fixture.stop(&id, false);
+        assert_eq!(report.error.unwrap().code, expected, "{case}");
+        assert_eq!(report.root_pid, Some(root.pid));
+        assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.backend.processes.lock().unwrap().len(), 1);
+        assert!(
+            fixture
+                .registry
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "stop_failed")
+        );
+    }
+}
+
+#[test]
+fn validated_descendants_can_stop_without_touching_reused_root_pid() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    let root = fixture.root(&id);
+    let child = fixture.add_descendant(&root);
+    let mut replacement = root.clone();
+    replacement.start_time += 1;
+    fixture
+        .backend
+        .processes
+        .lock()
+        .unwrap()
+        .insert(root.pid, replacement.clone());
+    let report = fixture.stop(&id, false);
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!(report.members.len(), 1);
+    assert_eq!(report.members[0].pid, child.pid);
+    assert!(report.cleanup.complete);
+    assert_eq!(
+        fixture.backend.processes.lock().unwrap().get(&root.pid),
+        Some(&replacement)
+    );
+    assert!(
+        !fixture
+            .backend
+            .processes
+            .lock()
+            .unwrap()
+            .contains_key(&child.pid)
+    );
+}
+
+#[test]
+fn stop_is_project_scoped_and_ambiguous_names_list_candidate_ids() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    let mut other = fixture.request("web");
+    other.project = ProjectId("/other".into());
+    other.project_root = "/other".into();
+    let other = result(fixture.ensure(other)).scope.scope_id;
+    let target = ScopeTarget::Name {
+        project: ProjectId("/project".into()),
+        domain: ExecutionDomain("local".into()),
+        service_name: "web".into(),
+    };
+    let mut duplicate = fixture.registry.find(&id).unwrap().unwrap();
+    duplicate.summary.scope_id = ScopeId("scope-duplicate".into());
+    fixture.registry.create(&duplicate).unwrap();
+    let response = fixture.coordinator.handle(Request::Stop(StopRequest {
+        target: target.clone(),
+        dry_run: false,
+        source: CallerSource::Cli,
+    }));
+    let Response::Error { code, message, .. } = response else {
+        panic!("名稱歧義必須拒絕");
+    };
+    assert_eq!(code, ErrorCode::InvalidRequest);
+    assert!(message.contains(&id.0) && message.contains("scope-duplicate"));
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+    fixture
+        .registry
+        .records
+        .lock()
+        .unwrap()
+        .remove(&duplicate.summary.scope_id);
+    let report = stopped(fixture.coordinator.handle(Request::Stop(StopRequest {
+        target,
+        dry_run: false,
+        source: CallerSource::Tui,
+    })));
+    assert!(report.cleanup.complete);
+    assert_eq!(
+        fixture
+            .registry
+            .find(&other)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::Running
+    );
+    assert!(
+        fixture
+            .registry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "stopped" && event.source == "tui")
+    );
+}
+
+#[test]
+fn cleanup_incomplete_and_identity_races_are_reported_without_retry() {
+    for change in [false, true] {
+        let fixture = Fixture::new();
+        let id = fixture.managed("web");
+        if change {
+            fixture.backend.change_on_stop.store(true, Ordering::SeqCst);
+        } else {
+            fixture
+                .backend
+                .leave_remaining
+                .store(true, Ordering::SeqCst);
+        }
+        let report = fixture.stop(&id, false);
+        assert_eq!(report.scope.process_status, ProcessStatus::Unknown);
+        assert!(!report.cleanup.complete);
+        assert_eq!(
+            report.error.as_ref().unwrap().code,
+            if change {
+                ErrorCode::IdentityUnverified
+            } else {
+                ErrorCode::CleanupIncomplete
+            }
+        );
+        assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.backend.processes.lock().unwrap().len(), 1);
+        if change {
+            assert_eq!(
+                error_code(fixture.ensure(fixture.request("web"))),
+                ErrorCode::IdentityUnverified
+            );
+        } else {
+            assert_eq!(
+                result(fixture.ensure(fixture.request("web"))).result,
+                EnsureResult::ReusedExisting
+            );
+        }
+        assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+        if change {
+            assert!(!format!("{report:?}").contains("secret"));
+        } else {
+            assert_eq!(report.cleanup.remaining.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn persistence_quality_is_not_stop_authority_and_missing_post_evidence_is_not_exit() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    let mut record = fixture.registry.find(&id).unwrap().unwrap();
+    record.summary.boundary_quality = BoundaryQuality::Unverified;
+    record.summary.boundary_verified = false;
+    fixture
+        .registry
+        .records
+        .lock()
+        .unwrap()
+        .insert(id.clone(), record);
+    assert!(
+        fixture.stop(&id, true).scope.stoppable(),
+        "停止權由 backend 即時驗證，而非保留品質標記"
+    );
+    fixture
+        .backend
+        .unreadable_after_stop
+        .store(true, Ordering::SeqCst);
+    let report = fixture.stop(&id, false);
+    assert_eq!(report.error.unwrap().code, ErrorCode::CleanupIncomplete);
+    assert!(!report.cleanup.complete);
+    assert!(!report.cleanup.errors.is_empty());
+    assert_eq!(report.scope.process_status, ProcessStatus::Unknown);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn audit_or_state_write_failure_prevents_destructive_operation() {
+    for audit in [true, false] {
+        let fixture = Fixture::new();
+        let id = fixture.managed("web");
+        if audit {
+            fixture.registry.fail_event.store(true, Ordering::SeqCst);
+        } else {
+            fixture.registry.fail_save.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(
+            error_code(fixture.coordinator.handle(Request::Stop(StopRequest {
+                target: ScopeTarget::Id { scope_id: id },
+                dry_run: false,
+                source: CallerSource::Cli
+            }))),
+            ErrorCode::StartFailed
+        );
+        assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.backend.processes.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn stop_and_ensure_share_service_key_lock() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    fixture.backend.stop_blocked.store(true, Ordering::SeqCst);
+    let coordinator = fixture.coordinator.clone();
+    let stop = thread::spawn(move || {
+        coordinator.handle(Request::Stop(StopRequest {
+            target: ScopeTarget::Id { scope_id: id },
+            dry_run: false,
+            source: CallerSource::Cli,
+        }))
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !fixture.backend.stop_entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let coordinator = fixture.coordinator.clone();
+    let request = fixture.request("web");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let ensure = thread::spawn(move || {
+        sender
+            .send(coordinator.handle(Request::Ensure(Box::new(request))))
+            .unwrap();
+    });
+    assert!(receiver.recv_timeout(Duration::from_millis(40)).is_err());
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+    fixture.backend.stop_blocked.store(false, Ordering::SeqCst);
+    assert!(stopped(stop.join().unwrap()).cleanup.complete);
+    assert_eq!(
+        result(receiver.recv_timeout(Duration::from_secs(2)).unwrap()).result,
+        EnsureResult::Started
+    );
+    ensure.join().unwrap();
+}
+
+#[test]
+fn unknown_boundary_blocks_duplicate_start_without_breaking_refresh() {
+    let fixture = Fixture::new();
+    let web = fixture.managed("web");
+    let api = fixture.managed("api");
+    fixture
+        .backend
+        .boundary_unknown
+        .store(true, Ordering::SeqCst);
+    // 狀態不明不是已退出：不得另開同鍵程序。
+    assert_eq!(
+        error_code(fixture.ensure(fixture.request("web"))),
+        ErrorCode::IdentityUnverified
+    );
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 2);
+    let Response::List { scopes } = fixture.coordinator.handle(Request::List(ListRequest {
+        project: None,
+        refresh: true,
+    })) else {
+        panic!("list --refresh 不應因單一 scope 狀態不明而整體失敗");
+    };
+    assert!(
+        scopes
+            .iter()
+            .filter(|scope| scope.scope_id == web || scope.scope_id == api)
+            .all(|scope| scope.process_status == ProcessStatus::Unknown && !scope.stoppable())
+    );
+    // 停止以 backend 即時驗證的錯誤碼回報，且不執行任何終止。
+    let report = fixture.stop(&web, false);
+    assert_eq!(report.error.unwrap().code, ErrorCode::IdentityUnverified);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.backend.processes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn emptied_boundary_allows_restart_but_stop_never_touches_reused_root_pid() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    let root = fixture.root(&id);
+    fixture
+        .backend
+        .emptied_before_reuse
+        .store(true, Ordering::SeqCst);
+    let mut reused = root.clone();
+    reused.start_time += 1;
+    fixture
+        .backend
+        .processes
+        .lock()
+        .unwrap()
+        .insert(root.pid, reused.clone());
+    let report = fixture.stop(&id, false);
+    assert_eq!(report.error.unwrap().code, ErrorCode::IdentityUnverified);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture.backend.processes.lock().unwrap().get(&root.pid),
+        Some(&reused)
+    );
+    // 邊界已確認清空：同鍵 ensure 可重新啟動，不被舊 reference 永久阻擋。
+    let restarted = result(fixture.ensure(fixture.request("web")));
+    assert_eq!(restarted.result, EnsureResult::Started);
+    assert_ne!(restarted.scope.scope_id, id);
+    assert_eq!(
+        fixture.backend.processes.lock().unwrap().get(&root.pid),
+        Some(&reused)
+    );
+}
+
+#[test]
+fn late_boundary_member_is_listed_in_remaining() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web");
+    let root = fixture.root(&id);
+    fixture.backend.late_member.store(true, Ordering::SeqCst);
+    let report = fixture.stop(&id, false);
+    assert!(!report.cleanup.complete);
+    assert_eq!(
+        report.error.as_ref().unwrap().code,
+        ErrorCode::CleanupIncomplete
+    );
+    assert!(
+        report
+            .cleanup
+            .remaining
+            .iter()
+            .any(|member| member.pid == root.pid + 20000),
+        "{report:?}"
+    );
+    assert_eq!(report.scope.process_status, ProcessStatus::Unknown);
+}
+
+#[test]
+fn stop_lock_timeout_reports_stop_timeout() {
+    let fixture = Fixture::with_lock_wait(Duration::from_millis(50));
+    let id = fixture.managed("web");
+    fixture.backend.stop_blocked.store(true, Ordering::SeqCst);
+    let coordinator = fixture.coordinator.clone();
+    let first = id.clone();
+    let worker = thread::spawn(move || {
+        coordinator.handle(Request::Stop(StopRequest {
+            target: ScopeTarget::Id { scope_id: first },
+            dry_run: false,
+            source: CallerSource::Cli,
+        }))
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !fixture.backend.stop_entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        error_code(fixture.coordinator.handle(Request::Stop(StopRequest {
+            target: ScopeTarget::Id { scope_id: id },
+            dry_run: true,
+            source: CallerSource::Cli,
+        }))),
+        ErrorCode::StopTimeout
+    );
+    fixture.backend.stop_blocked.store(false, Ordering::SeqCst);
+    assert!(stopped(worker.join().unwrap()).cleanup.complete);
 }
 
 impl Drop for Fixture {

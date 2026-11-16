@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 #[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(windows)]
 use std::time::Instant;
@@ -13,9 +14,13 @@ use std::time::Instant;
 use agent_proc_core::protocol::{Request, RequestHandler, Response};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+/// 仍可接受 Status／Shutdown 的舊版 daemon 協定；只用於查詢與停止監督，不送業務請求。
+pub const LEGACY_CONTROL_VERSIONS: &[u32] = &[1];
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// 停止監督後等待進行中請求的上限；涵蓋同鍵等待、readiness 等待與停止序列。
+pub const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -173,7 +178,10 @@ pub fn receive(stream: &mut impl Read) -> io::Result<Message> {
 
 pub fn call(endpoint: &Endpoint, version: u32, request: Request) -> io::Result<Response> {
     // 外部端點即使接收連線但不回應，client 也必須有界結束。
-    let timeout = if matches!(request, Request::Ensure(_)) {
+    let timeout = if matches!(request, Request::Stop(_)) {
+        // 同鍵等待最多 10 秒；平台 grace 與清理複驗亦有各自的有界等待。
+        Duration::from_secs(30)
+    } else if matches!(request, Request::Ensure(_)) {
         Duration::from_millis(agent_proc_core::protocol::DEFAULT_READINESS_TIMEOUT_MS)
             + IO_TIMEOUT
             + Duration::from_secs(2)
@@ -283,6 +291,26 @@ pub fn connect(endpoint: &Endpoint) -> io::Result<Stream> {
 
 /// 首個回合先確認版本，否則絕不執行命令。
 pub fn serve_connection(stream: &mut Stream, handler: &dyn RequestHandler) -> io::Result<bool> {
+    serve_connection_as(stream, handler, PROTOCOL_VERSION)
+}
+
+/// 以指定協定版本服務單一連線；正式 daemon 一律使用 `PROTOCOL_VERSION`，其他版本僅供相容性測試模擬舊 daemon。
+pub fn serve_connection_as(
+    stream: &mut Stream,
+    handler: &dyn RequestHandler,
+    protocol: u32,
+) -> io::Result<bool> {
+    serve_connection_while(stream, handler, protocol, &AtomicBool::new(false))
+}
+
+/// `stopping` 為 true 時仍回應 Ping／Status／Shutdown，但拒絕業務請求，
+/// 讓停止監督期間只收尾既有請求、不開始新的啟動或停止。
+pub(crate) fn serve_connection_while(
+    stream: &mut Stream,
+    handler: &dyn RequestHandler,
+    protocol: u32,
+    stopping: &AtomicBool,
+) -> io::Result<bool> {
     let Message::Hello { version } = receive(stream)? else {
         send(
             stream,
@@ -293,22 +321,17 @@ pub fn serve_connection(stream: &mut Stream, handler: &dyn RequestHandler) -> io
         )?;
         return Ok(false);
     };
-    if version != PROTOCOL_VERSION {
+    if version != protocol {
         send(
             stream,
             &Message::Error {
                 code: "PROTOCOL_VERSION_MISMATCH".into(),
-                message: format!("client 版本 {version}；daemon 版本 {PROTOCOL_VERSION}"),
+                message: format!("client 版本 {version}；daemon 版本 {protocol}"),
             },
         )?;
         return Ok(false);
     }
-    send(
-        stream,
-        &Message::Welcome {
-            version: PROTOCOL_VERSION,
-        },
-    )?;
+    send(stream, &Message::Welcome { version: protocol })?;
     let Message::Request { request } = receive(stream)? else {
         send(
             stream,
@@ -324,11 +347,21 @@ pub fn serve_connection(stream: &mut Stream, handler: &dyn RequestHandler) -> io
         Request::Status => (
             Response::Status {
                 pid: std::process::id(),
-                protocol_version: PROTOCOL_VERSION,
+                protocol_version: protocol,
             },
             false,
         ),
         Request::Shutdown => (Response::Shutdown, true),
+        _ if stopping.load(Ordering::SeqCst) => {
+            send(
+                stream,
+                &Message::Error {
+                    code: "DAEMON_STOPPING".into(),
+                    message: "daemon 正在停止監督，未執行此請求；請稍後重試".into(),
+                },
+            )?;
+            return Ok(false);
+        }
         business => (handler.handle(business), false),
     };
     send(stream, &Message::Reply { response })?;

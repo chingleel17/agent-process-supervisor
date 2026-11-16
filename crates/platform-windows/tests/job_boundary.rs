@@ -32,6 +32,22 @@ fn backend(grace: Duration) -> WindowsJobBackend {
     WindowsJobBackend::new(PathBuf::from(env!("CARGO_BIN_EXE_job-holder")), grace)
 }
 
+/// 與 `job-holder` 測試程式相同的結束證明目錄。
+fn marker_directory() -> PathBuf {
+    std::env::temp_dir().join("agent-proc-test-job-exits")
+}
+
+fn marker_backend() -> WindowsJobBackend {
+    backend(Duration::ZERO).with_exit_marker_dir(marker_directory())
+}
+
+fn marker_file(process: &SpawnedProcess) -> PathBuf {
+    let agent_proc_core::types::BoundaryReference::WindowsJob { name } = &process.boundary else {
+        panic!("預期 Windows Job 邊界");
+    };
+    marker_directory().join(name.replace('\\', "_"))
+}
+
 struct OwnedProcess {
     handle: HANDLE,
     start_time: u64,
@@ -103,6 +119,16 @@ static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 impl Case {
     fn new(args: &[&str], grace: Duration) -> Self {
+        let (dir, request) = Self::request(args);
+        let process = backend(grace).spawn(&request).unwrap();
+        Self {
+            dir,
+            process,
+            owned: Vec::new(),
+        }
+    }
+
+    fn request(args: &[&str]) -> (PathBuf, SpawnRequest) {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -125,12 +151,7 @@ impl Case {
             cwd: dir.to_string_lossy().into(),
             log_path: dir.join("output.log").to_string_lossy().into(),
         };
-        let process = backend(grace).spawn(&request).unwrap();
-        Self {
-            dir,
-            process,
-            owned: Vec::new(),
-        }
+        (dir, request)
     }
 
     fn capture(&mut self, minimum: usize) -> Vec<u32> {
@@ -190,6 +211,56 @@ impl Drop for Case {
         let _ = backend(Duration::ZERO).terminate(&self.process.boundary, &self.process.identity);
         self.owned.clear();
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn concurrent_spawns_do_not_leak_handles_into_other_scopes() {
+    // daemon 會在不同連線執行緒同時啟動不同 ServiceKey 的服務。
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let mut cases: Vec<Case> = (0..6)
+        .map(|_| {
+            let (dir, request) = Case::request(&["--exit-after-secs", "30"]);
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                (dir, backend(Duration::ZERO).spawn(&request).unwrap())
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|worker| {
+            let (dir, process) = worker.join().unwrap();
+            Case {
+                dir,
+                process,
+                owned: Vec::new(),
+            }
+        })
+        .collect();
+    for case in &mut cases {
+        case.capture(2);
+    }
+    // 逐一停止 scope；其他服務仍存活時，已停止 scope 的日誌不得仍被他人繼承持有。
+    while let Some(case) = cases.pop() {
+        backend(Duration::ZERO)
+            .terminate(&case.process.boundary, &case.process.identity)
+            .unwrap();
+        case.wait_exit();
+        let log = case.dir.join("output.log");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let removed = loop {
+            match fs::remove_file(&log) {
+                Ok(()) => break Ok(()),
+                Err(error) if Instant::now() >= deadline => break Err(error),
+                Err(_) => thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        assert!(
+            removed.is_ok(),
+            "日誌仍被其他 scope 的程序持有：{removed:?}，剩餘 {} 個 scope 存活",
+            cases.len()
+        );
     }
 }
 
@@ -308,6 +379,15 @@ fn holder_loss_degrades_without_killing_service() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(case.owned.iter().any(|process| process.alive()));
+    // 名稱消失但服務仍存活：沒有持有程序的結束證明，絕不可判定為已停止。
+    assert!(!marker_file(&case.process).exists());
+    assert_eq!(
+        marker_backend()
+            .inspect_boundary(&case.process.boundary, &case.process.identity)
+            .unwrap()
+            .status,
+        ProcessStatus::Unknown
+    );
     assert!(
         backend(Duration::ZERO)
             .terminate(&case.process.boundary, &case.process.identity)
@@ -336,6 +416,24 @@ fn holder_exits_after_service_exits_on_its_own() {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(case.owned.iter().all(|process| !process.alive()));
+    // 正常退出：持有程序確認 Job 清空後留下證明，名稱消失時才可判定為 STOPPED。
+    let marker = marker_file(&case.process);
+    assert!(marker.is_file(), "持有程序未留下結束證明");
+    assert_eq!(
+        marker_backend()
+            .inspect_boundary(&case.process.boundary, &case.process.identity)
+            .unwrap()
+            .status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        backend(Duration::ZERO)
+            .inspect_boundary(&case.process.boundary, &case.process.identity)
+            .unwrap()
+            .status,
+        ProcessStatus::Unknown
+    );
+    let _ = fs::remove_file(marker);
 }
 
 fn image(handle: HANDLE) -> String {

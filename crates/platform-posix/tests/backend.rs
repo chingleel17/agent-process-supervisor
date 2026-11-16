@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_proc_core::error::ErrorCode;
 use agent_proc_core::traits::ProcessObserver;
 use agent_proc_core::traits::{ProcessBackend, SpawnRequest};
 use agent_proc_core::types::{
@@ -297,6 +298,38 @@ fn rejects_reused_root_and_invalid_group_without_signaling() {
     backend
         .terminate(&spawned.boundary, &spawned.identity)
         .unwrap();
+}
+
+#[test]
+fn validate_stop_keeps_identity_error_and_denies_empty_group() {
+    let mut cleanup = Cleanup::new();
+    let backend = PosixBackend::new(Duration::from_millis(50));
+    let spawned = backend.spawn(&cleanup.request(&[])).unwrap();
+    cleanup.track(&spawned.identity);
+    cleanup.wait_records(1);
+    backend
+        .validate_stop(&spawned.boundary, &spawned.identity)
+        .unwrap();
+    // inspect 會把身分不符轉成 UNKNOWN；停止權驗證必須保留 IDENTITY_UNVERIFIED。
+    let mut reused = spawned.identity.clone();
+    reused.start_time += 1;
+    assert_eq!(
+        backend
+            .validate_stop(&spawned.boundary, &reused)
+            .unwrap_err()
+            .code,
+        ErrorCode::IdentityUnverified
+    );
+    backend
+        .terminate(&spawned.boundary, &spawned.identity)
+        .unwrap();
+    assert_eq!(
+        backend
+            .validate_stop(&spawned.boundary, &spawned.identity)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyDenied
+    );
 }
 
 #[cfg(target_os = "linux")]
