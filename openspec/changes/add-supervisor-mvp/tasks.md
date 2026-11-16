@@ -72,9 +72,9 @@
 
 - [x] 6.1 (M4-01) 實作 `HostSurfaceProvider` 與 managed provider（委派 ProcessBackend），測試 drop／client 離線不清理程序、stoppable 由 boundary 決定
 - [ ] 6.2 (M4-02) 實作 surface 資料與 PlacementEngine（herdr unavailable stub），測試 auto 降級、`--surface herdr` 不可用回 SURFACE_UNAVAILABLE、`--surface managed` 不探測、CI 預設 managed、非 TTY 不視為 CI、不彈窗
-  - 已定案工作包：`docs/handoffs/6.2-6.3-placement-detection.md`。包含 client CI／Herdr 目標、獨立 `--herdr-session`、可選降級原因與協定相容測試；實作仍待完成。
+  - 已定案工作包：`docs/handoffs/6.2-6.3-placement-detection.md`。包含 client CI／Herdr 目標、獨立 `--herdr-session`、可選降級原因與協定相容測試。已實作並合併（Windows 與 Linux 容器通過，見工作包第 8 節）；待 macOS 驗證後勾選。
 - [ ] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
-  - 依同一工作包實作；transport 探測成功不等於 provider 可用。6.4–6.6 與 6.7 整合驗收前正式 provider 維持 unavailable，auto 使用 managed，明確 herdr 拒絕。官方文件／原生 transport／取消資源生命週期及必要驗收案例已列入工作包。
+  - 依同一工作包實作；transport 探測成功不等於 provider 可用。6.4–6.6 與 6.7 整合驗收前正式 provider 維持 unavailable，auto 使用 managed，明確 herdr 拒絕。官方文件／原生 transport／取消資源生命週期及必要驗收案例已列入工作包。已實作並接入 placement（Windows 與 Linux 容器通過，見工作包第 8 節）；待 macOS 驗證後勾選。
 - [ ] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
 - [ ] 6.5 (M4-05，依 M0-S4) 接入 herdr readiness、pane 日誌讀取與 herdr discovery 來源，測試只剩 shell 判停止、不可讀 pane、讀日誌不搶焦點
 - [ ] 6.6 (M4-06) 實作失聯／重連（UNREACHABLE、server 重啟判外部 STOPPED、snapshot 校正）與 herdr 明確停止（驗身分 → Ctrl+C → grace → close 專用 pane → 複驗、pane 換工作拒絕），測試 L09、L10
