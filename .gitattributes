@@ -1,0 +1,2 @@
+# Skill 範本以 include 內嵌並逐位元組比對，固定 LF 避免 Windows autocrlf 造成測試失敗。
+crates/cli/assets/** text eol=lf
