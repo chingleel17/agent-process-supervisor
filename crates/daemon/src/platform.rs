@@ -391,18 +391,21 @@ pub fn build_handler(
     #[cfg(windows)]
     let backend = backend.with_exit_marker_dir(job_exit_directory(state_root));
     let backend = Arc::new(backend);
-    Ok(Arc::new(crate::coordinator::Coordinator::new(
-        registry,
-        backend,
-        Arc::new(default_observer()),
-        Arc::new(SystemEnumerator),
-        Arc::new(SystemProjectPaths),
-        Arc::new(agent_proc_core::readiness::ReadinessProbe::new()),
-        Arc::new(SystemPortProbe),
-        logs,
-        Arc::new(SystemClock),
-        Arc::new(SystemScopeIds::default()),
-    )))
+    Ok(Arc::new(
+        crate::coordinator::Coordinator::new(
+            registry,
+            backend,
+            Arc::new(default_observer()),
+            Arc::new(SystemEnumerator),
+            Arc::new(SystemProjectPaths),
+            Arc::new(agent_proc_core::readiness::ReadinessProbe::new()),
+            Arc::new(SystemPortProbe),
+            logs,
+            Arc::new(SystemClock),
+            Arc::new(SystemScopeIds::default()),
+        )
+        .with_placement(crate::placement::PlacementEngine::default()),
+    ))
 }
 
 /// Windows Job handle 持有程序的隱藏子命令名稱。

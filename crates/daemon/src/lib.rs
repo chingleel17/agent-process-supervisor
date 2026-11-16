@@ -3,6 +3,7 @@
 pub mod coordinator;
 pub mod ipc;
 pub mod managed_surface;
+pub mod placement;
 pub mod platform;
 pub mod server;
 pub mod stub_backend;

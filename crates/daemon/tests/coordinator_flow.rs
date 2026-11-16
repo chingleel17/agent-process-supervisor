@@ -18,6 +18,10 @@ use agent_proc_core::protocol::{
     Request, RequestHandler, Response, ScopeTarget, StopRequest, StopResponse, SurfacePreference,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
+use agent_proc_core::surface::{
+    HostSurfaceProvider, OutputLimits, OutputSnapshot, SurfaceAvailability, SurfaceKind,
+    SurfaceReference, SurfaceSpawn,
+};
 use agent_proc_core::traits::{
     ProcessBackend, ProcessObserver, Registry, SpawnRequest, SpawnedProcess,
 };
@@ -29,6 +33,7 @@ use agent_proc_core::types::{
 use agent_proc_daemon::coordinator::{
     Clock, Coordinator, HealthProbe, PortProbe, ScopeIdGenerator,
 };
+use agent_proc_daemon::placement::PlacementEngine;
 use agent_proc_daemon::stub_backend::StubBackend;
 
 #[derive(Default)]
@@ -426,9 +431,72 @@ impl ScopeIdGenerator for Ids {
     }
 }
 
+struct TestHerdr {
+    backend: Arc<FakeBackend>,
+    available: bool,
+    probes: AtomicUsize,
+    spawns: AtomicUsize,
+}
+
+impl TestHerdr {
+    fn new(backend: Arc<FakeBackend>, available: bool) -> Self {
+        Self {
+            backend,
+            available,
+            probes: AtomicUsize::new(0),
+            spawns: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HostSurfaceProvider for TestHerdr {
+    fn availability(&self) -> Result<SurfaceAvailability, CoreError> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        Ok(SurfaceAvailability {
+            available: self.available,
+            reason: (!self.available).then(|| "provider_not_ready".into()),
+        })
+    }
+
+    fn spawn(&self, request: &SpawnRequest) -> Result<SurfaceSpawn, CoreError> {
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        let process = self.backend.spawn(request)?;
+        Ok(SurfaceSpawn {
+            surface: SurfaceReference {
+                kind: SurfaceKind::Herdr,
+                workspace_id: Some("workspace-test".into()),
+                pane_id: Some("pane-test".into()),
+                boundary_quality: process.boundary_quality,
+            },
+            process,
+        })
+    }
+
+    fn read_output(&self, _: &SpawnRequest, _: OutputLimits) -> Result<OutputSnapshot, CoreError> {
+        unreachable!()
+    }
+
+    fn liveness(
+        &self,
+        _: &BoundaryReference,
+        _: &ProcessIdentity,
+    ) -> Result<ProcessStatus, CoreError> {
+        unreachable!()
+    }
+
+    fn terminate(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<(), CoreError> {
+        self.backend.terminate(boundary, identity)
+    }
+}
+
 static TEST_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 struct Fixture {
     coordinator: Arc<Coordinator>,
+    herdr: Option<Arc<TestHerdr>>,
     registry: Arc<MemoryRegistry>,
     backend: Arc<FakeBackend>,
     enumerator: Arc<Enumerator>,
@@ -443,6 +511,10 @@ impl Fixture {
     }
 
     fn with_lock_wait(wait: Duration) -> Self {
+        Self::with_test_herdr(wait, None)
+    }
+
+    fn with_test_herdr(wait: Duration, available: Option<bool>) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "coordinator-{}-{}",
             std::process::id(),
@@ -454,23 +526,27 @@ impl Fixture {
         let enumerator = Arc::new(Enumerator::default());
         let ports = Arc::new(Ports::default());
         let health = Arc::new(Health(AtomicBool::new(false)));
-        let coordinator = Arc::new(
-            Coordinator::new(
-                registry.clone(),
-                backend.clone(),
-                Arc::new(Observer(backend.clone())),
-                enumerator.clone(),
-                Arc::new(Paths),
-                health.clone(),
-                ports.clone(),
-                directory.clone(),
-                Arc::new(TestClock),
-                Arc::new(Ids(AtomicUsize::new(0))),
-            )
-            .with_lock_wait(wait),
-        );
+        let herdr = available.map(|available| Arc::new(TestHerdr::new(backend.clone(), available)));
+        let coordinator = Coordinator::new(
+            registry.clone(),
+            backend.clone(),
+            Arc::new(Observer(backend.clone())),
+            enumerator.clone(),
+            Arc::new(Paths),
+            health.clone(),
+            ports.clone(),
+            directory.clone(),
+            Arc::new(TestClock),
+            Arc::new(Ids(AtomicUsize::new(0))),
+        )
+        .with_lock_wait(wait);
+        let coordinator = Arc::new(match &herdr {
+            Some(provider) => coordinator.with_placement(PlacementEngine::new(provider.clone())),
+            None => coordinator,
+        });
         Self {
             coordinator,
+            herdr,
             registry,
             backend,
             enumerator,
@@ -555,6 +631,181 @@ impl Fixture {
             .push(child.clone());
         child
     }
+}
+
+#[test]
+fn managed_and_auto_ci_skip_provider_even_with_opposite_daemon_environment() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    let mut managed = fixture.request("managed-policy");
+    managed.surface = SurfacePreference::Managed;
+    managed.ci = false;
+    let response = result(fixture.ensure(managed));
+    assert_eq!(response.scope.host_surface, "managed");
+    assert_eq!(response.surface_fallback_reason, None);
+
+    let mut ci = fixture.request("ci-policy");
+    ci.surface = SurfacePreference::Auto;
+    ci.ci = true;
+    let response = result(fixture.ensure(ci));
+    assert_eq!(response.scope.host_surface, "managed");
+    assert!(
+        response
+            .surface_fallback_reason
+            .unwrap()
+            .starts_with("ci_policy")
+    );
+    assert_eq!(provider.probes.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn auto_non_ci_queries_provider_without_tty_policy() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(false));
+    let mut request = fixture.request("auto-no-tty");
+    request.surface = SurfacePreference::Auto;
+    request.ci = false;
+    let response = result(fixture.ensure(request));
+    assert_eq!(response.scope.host_surface, "managed");
+    assert!(
+        response
+            .surface_fallback_reason
+            .unwrap()
+            .starts_with("provider_not_ready")
+    );
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .probes
+            .load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+    let launch = fixture
+        .registry
+        .get_launch(&response.scope.scope_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(launch.surface.kind, SurfaceKind::Managed);
+}
+
+#[test]
+fn explicit_herdr_unavailable_rejects_before_backend_spawn_and_reuse() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(false));
+    let mut request = fixture.request("unavailable");
+    request.surface = SurfacePreference::Herdr;
+    let response = fixture.ensure(request);
+    assert!(matches!(
+        response,
+        Response::Error {
+            code: ErrorCode::SurfaceUnavailable,
+            ..
+        }
+    ));
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .probes
+            .load(Ordering::SeqCst),
+        1
+    );
+
+    fixture.managed("existing");
+    let mut request = fixture.request("existing");
+    request.surface = SurfacePreference::Herdr;
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::SurfaceUnavailable,
+            ..
+        }
+    ));
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ready_test_provider_spawns_herdr_with_matching_launch_and_summary() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let mut request = fixture.request("ready-herdr");
+    request.surface = SurfacePreference::Auto;
+    let response = result(fixture.ensure(request));
+    assert_eq!(response.scope.host_surface, "herdr");
+    assert_eq!(response.surface_fallback_reason, None);
+    let launch = fixture
+        .registry
+        .get_launch(&response.scope.scope_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(launch.surface.kind, SurfaceKind::Herdr);
+    assert_eq!(launch.surface.pane_id.as_deref(), Some("pane-test"));
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .spawns
+            .load(Ordering::SeqCst),
+        1
+    );
+
+    let mut explicit = fixture.request("explicit-herdr-in-ci");
+    explicit.surface = SurfacePreference::Herdr;
+    explicit.ci = true;
+    assert_eq!(result(fixture.ensure(explicit)).scope.host_surface, "herdr");
+
+    let mut reuse = fixture.request("ready-herdr");
+    reuse.surface = SurfacePreference::Auto;
+    reuse.ci = true;
+    let reused = result(fixture.ensure(reuse));
+    assert_eq!(reused.scope.scope_id, response.scope.scope_id);
+    assert_eq!(reused.scope.host_surface, "herdr");
+    assert_eq!(reused.surface_fallback_reason, None);
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .spawns
+            .load(Ordering::SeqCst),
+        2
+    );
+}
+
+#[test]
+fn reused_scope_retains_surface_without_auto_placement_reason_or_probe() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(false));
+    let id = fixture.managed("reuse-surface");
+    let mut request = fixture.request("reuse-surface");
+    request.surface = SurfacePreference::Auto;
+    request.ci = true;
+    let response = result(fixture.ensure(request));
+    assert_eq!(response.scope.scope_id, id);
+    assert_eq!(response.scope.host_surface, "managed");
+    assert_eq!(response.surface_fallback_reason, None);
+    assert_eq!(
+        fixture
+            .registry
+            .get_launch(&id)
+            .unwrap()
+            .unwrap()
+            .surface
+            .kind,
+        SurfaceKind::Managed
+    );
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .probes
+            .load(Ordering::SeqCst),
+        0
+    );
 }
 
 fn stopped(response: Response) -> StopResponse {
