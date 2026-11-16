@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 #[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(windows)]
 use std::time::Instant;
@@ -18,6 +19,8 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const LEGACY_CONTROL_VERSIONS: &[u32] = &[1];
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// 停止監督後等待進行中請求的上限；涵蓋同鍵等待、readiness 等待與停止序列。
+pub const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct Endpoint {
@@ -297,6 +300,17 @@ pub fn serve_connection_as(
     handler: &dyn RequestHandler,
     protocol: u32,
 ) -> io::Result<bool> {
+    serve_connection_while(stream, handler, protocol, &AtomicBool::new(false))
+}
+
+/// `stopping` 為 true 時仍回應 Ping／Status／Shutdown，但拒絕業務請求，
+/// 讓停止監督期間只收尾既有請求、不開始新的啟動或停止。
+pub(crate) fn serve_connection_while(
+    stream: &mut Stream,
+    handler: &dyn RequestHandler,
+    protocol: u32,
+    stopping: &AtomicBool,
+) -> io::Result<bool> {
     let Message::Hello { version } = receive(stream)? else {
         send(
             stream,
@@ -338,6 +352,16 @@ pub fn serve_connection_as(
             false,
         ),
         Request::Shutdown => (Response::Shutdown, true),
+        _ if stopping.load(Ordering::SeqCst) => {
+            send(
+                stream,
+                &Message::Error {
+                    code: "DAEMON_STOPPING".into(),
+                    message: "daemon 正在停止監督，未執行此請求；請稍後重試".into(),
+                },
+            )?;
+            return Ok(false);
+        }
         business => (handler.handle(business), false),
     };
     send(stream, &Message::Reply { response })?;

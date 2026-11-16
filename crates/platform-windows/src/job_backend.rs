@@ -50,6 +50,9 @@ use crate::observer::WindowsObserver;
 const JOB_ACCESS: u32 = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const WAIT_TIMEOUT_MS: u32 = 5_000;
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
+/// 子程序以 bInheritHandles 建立，會繼承當下所有可繼承 handle；序列化整段 spawn，
+/// 避免並行啟動時服務繼承其他 scope 的 Job（完整存取權）或日誌 handle。
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Handle(HANDLE);
 
@@ -514,6 +517,10 @@ impl WindowsJobBackend {
             return Err(failure(ErrorCode::InvalidRequest, "argv 為空或含 NUL", ""));
         }
         let name = format!("Local\\agent-proc-{sid}-{scope_id}");
+        // 鎖在所有可繼承 handle 之前取得、於其關閉後才釋放（宣告順序決定 drop 順序）。
+        let _spawning = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let descriptor = Descriptor::new(&sid)
             .map_err(|e| failure(ErrorCode::StartFailed, "建立 DACL 失敗", e))?;
         let job = create_job(&name, &descriptor)

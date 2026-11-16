@@ -745,7 +745,8 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
             // 舊版 daemon 也必須能以其協定版本停止監督，否則升級後只能手動終止程序。
             if let Some((_, version)) = query_control(&endpoint)? {
                 ipc::call(&endpoint, version, Request::Shutdown)?;
-                let deadline = Instant::now() + START_TIMEOUT;
+                // daemon 會先收尾進行中的 ensure／stop，等待上限須涵蓋其收尾時間。
+                let deadline = Instant::now() + START_TIMEOUT + ipc::SHUTDOWN_DRAIN;
                 // daemon 關閉期間新連線可能被重設或中斷，這正表示 daemon 正在離開。
                 let still_running = |endpoint: &Endpoint| match query_control(endpoint) {
                     Ok(pid) => Ok(pid.is_some()),

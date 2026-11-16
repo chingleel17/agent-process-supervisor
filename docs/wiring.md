@@ -38,7 +38,7 @@ Coordinator                              （crates/daemon/src/coordinator.rs）
 | 模組 | 責任 | 不負責 |
 | --- | --- | --- |
 | cli | 參數解析、專案解析、按需啟動 daemon、輸出（摘要或 `--json`）、退出碼 | 任何程序啟動或 registry 存取 |
-| ipc／server | 傳輸、版本握手、把 `Request` 交給注入的 handler；`Ping`／`Status`／`Shutdown` 可由 IPC 層直接處理 | 業務邏輯 |
+| ipc／server | 傳輸、版本握手、把 `Request` 交給注入的 handler；`Ping`／`Status`／`Shutdown` 可由 IPC 層直接處理；每條連線獨立執行緒，停止監督時收尾進行中請求並拒絕新業務請求 | 業務邏輯 |
 | coordinator | ensure／start 流程、同鍵臨界區、身分與 readiness 驗證、list／inspect／logs | 平台 API、SQL |
 | registry-sqlite | 持久化與查詢 | 判定存活 |
 | platform（daemon） | 依作業系統組裝真實相依、提供開機識別與程序列舉 | 流程決策 |

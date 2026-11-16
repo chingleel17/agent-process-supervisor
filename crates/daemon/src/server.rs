@@ -6,7 +6,10 @@ use std::io;
 use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Instant;
 
 use agent_proc_core::protocol::{Request, RequestHandler, Response};
 
@@ -18,7 +21,6 @@ pub enum BindResult {
 }
 
 pub struct Listener {
-    #[cfg(unix)]
     endpoint: Endpoint,
     #[cfg(unix)]
     socket: std::os::unix::net::UnixListener,
@@ -58,67 +60,168 @@ impl Listener {
     }
 
     /// 僅供相容性測試模擬舊版 daemon 的握手版本；正式入口一律使用 `run`。
+    ///
+    /// 每條連線由獨立執行緒處理，慢 ensure／stop 只佔用自己的連線，不同 ServiceKey
+    /// 的序列化由 handler 的同鍵臨界區負責。收到 Shutdown 後先回應，再拒絕新的業務
+    /// 請求並等待進行中的請求完成（上限 `SHUTDOWN_DRAIN`），避免中斷啟動或停止流程。
     #[doc(hidden)]
     pub fn run_as_protocol(
-        self,
+        mut self,
         handler: Arc<dyn RequestHandler>,
         protocol: u32,
     ) -> io::Result<()> {
+        let shared = Arc::new(Shared {
+            endpoint: self.endpoint.clone(),
+            stopping: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            deadline: OnceLock::new(),
+        });
         loop {
-            #[cfg(unix)]
-            let mut stream = {
-                let (stream, _) = self.socket.accept()?;
-                stream.set_read_timeout(Some(ipc::IO_TIMEOUT))?;
-                stream.set_write_timeout(Some(ipc::IO_TIMEOUT))?;
-                stream
-            };
-            #[cfg(windows)]
-            let mut stream = {
-                use std::os::windows::io::{AsRawHandle, FromRawHandle};
-                use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
-                use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
-                let raw = self.pipe.as_raw_handle();
-                // SAFETY: pipe 在 Listener 存活期間有效，連線為同步模式。
-                if unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } == 0
-                    && io::Error::last_os_error().raw_os_error()
-                        != Some(ERROR_PIPE_CONNECTED as i32)
-                {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() == Some(232) {
-                        // client 在 accept 前離開，不可讓孤立連線終止 daemon。
-                        unsafe {
-                            DisconnectNamedPipe(raw);
-                        }
-                        continue;
-                    }
-                    return Err(error);
-                }
-                // SAFETY: 只借用 handle；ManuallyDrop 不會將其二次關閉。
-                std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_handle(raw) })
-            };
-            let response = ipc::serve_connection_as(&mut stream, handler.as_ref(), protocol);
-            let shutdown = response.as_ref().copied().unwrap_or(false);
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::AsRawHandle;
-                use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
-                use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
-                // DisconnectNamedPipe 會丟棄尚未讀取的回應，先等待 client 讀完。
-                if response.is_ok() {
-                    unsafe {
-                        FlushFileBuffers(self.pipe.as_raw_handle());
-                    }
-                }
-                // SAFETY: 此時請求已處理完，pipe handle 仍由 Listener 持有。
-                unsafe {
-                    DisconnectNamedPipe(self.pipe.as_raw_handle());
-                }
-            }
-            if shutdown {
+            let connection = self.accept()?;
+            if shared.should_exit() {
                 return Ok(());
+            }
+            match connection {
+                Connection::Owned(mut stream) => {
+                    let handler = handler.clone();
+                    let shared = shared.clone();
+                    shared.active.fetch_add(1, Ordering::SeqCst);
+                    thread::spawn(move || {
+                        let shutdown = serve(&mut stream, handler.as_ref(), protocol, &shared);
+                        drop(stream);
+                        shared.finish(shutdown);
+                    });
+                }
+                #[cfg(windows)]
+                Connection::Inline => {
+                    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+                    let raw = self.pipe.as_raw_handle();
+                    // SAFETY: 只借用 Listener 持有的 handle；ManuallyDrop 不會將其二次關閉。
+                    let mut stream =
+                        std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_handle(raw) });
+                    shared.active.fetch_add(1, Ordering::SeqCst);
+                    let shutdown = serve(&mut stream, handler.as_ref(), protocol, &shared);
+                    shared.finish(shutdown);
+                    // 此 instance 已中斷連線、尚未重新等待，喚醒連線無法送達，需在此直接檢查。
+                    if shared.should_exit() {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
+
+    #[cfg(unix)]
+    fn accept(&mut self) -> io::Result<Connection> {
+        let (stream, _) = self.socket.accept()?;
+        stream.set_read_timeout(Some(ipc::IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(ipc::IO_TIMEOUT))?;
+        Ok(Connection::Owned(stream))
+    }
+
+    /// 等待 client 連線；成功後先建立下一個等待中的 instance，再交出已連線的 instance，
+    /// 確保 pipe 名稱不會在交接空檔消失而讓其他 client 誤啟動第二個 daemon。
+    #[cfg(windows)]
+    fn accept(&mut self) -> io::Result<Connection> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
+        use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
+        loop {
+            let raw = self.pipe.as_raw_handle();
+            // SAFETY: pipe 在 Listener 存活期間有效，連線為同步模式。
+            if unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) } == 0
+                && io::Error::last_os_error().raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32)
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(232) {
+                    // client 在 accept 前離開，不可讓孤立連線終止 daemon。
+                    unsafe {
+                        DisconnectNamedPipe(raw);
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+            return Ok(match create_instance(&self.endpoint.address, false) {
+                Ok(next) => Connection::Owned(std::mem::replace(&mut self.pipe, next)),
+                Err(error) => {
+                    // 無法建立新 instance 時退回同步處理，daemon 仍持續服務。
+                    eprintln!("無法建立新的 IPC 連線 instance，改為逐一處理：{error}");
+                    Connection::Inline
+                }
+            });
+        }
+    }
+}
+
+enum Connection {
+    Owned(ipc::Stream),
+    /// 直接使用 Listener 持有的 instance 處理，完成後中斷連線再重用。
+    #[cfg(windows)]
+    Inline,
+}
+
+/// 連線執行緒與 accept 迴圈共用的停止狀態。
+struct Shared {
+    endpoint: Endpoint,
+    stopping: AtomicBool,
+    active: AtomicUsize,
+    deadline: OnceLock<Instant>,
+}
+
+impl Shared {
+    fn should_exit(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+            && (self.active.load(Ordering::SeqCst) == 0
+                || self
+                    .deadline
+                    .get()
+                    .is_some_and(|deadline| Instant::now() >= *deadline))
+    }
+
+    fn finish(self: &Arc<Self>, shutdown: bool) {
+        if shutdown && !self.stopping.swap(true, Ordering::SeqCst) {
+            let _ = self.deadline.set(Instant::now() + ipc::SHUTDOWN_DRAIN);
+            // 收尾逾時後仍喚醒 accept 迴圈，不無限等待卡住的連線。
+            let endpoint = self.endpoint.clone();
+            thread::spawn(move || {
+                thread::sleep(ipc::SHUTDOWN_DRAIN);
+                wake(&endpoint);
+            });
+        }
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 && self.stopping.load(Ordering::SeqCst) {
+            wake(&self.endpoint);
+        }
+    }
+}
+
+/// 以一條空連線喚醒阻塞在 accept 的迴圈，讓它重新檢查是否該結束。
+fn wake(endpoint: &Endpoint) {
+    let _ = ipc::connect(endpoint);
+}
+
+fn serve(
+    stream: &mut ipc::Stream,
+    handler: &dyn RequestHandler,
+    protocol: u32,
+    shared: &Shared,
+) -> bool {
+    let response = ipc::serve_connection_while(stream, handler, protocol, &shared.stopping);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+        use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+        // DisconnectNamedPipe 會丟棄尚未讀取的回應，先等待 client 讀完。
+        // SAFETY: handle 在本次連線期間有效。
+        unsafe {
+            if response.is_ok() {
+                FlushFileBuffers(stream.as_raw_handle());
+            }
+            DisconnectNamedPipe(stream.as_raw_handle());
+        }
+    }
+    response.unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -220,6 +323,17 @@ impl Drop for Listener {
 
 #[cfg(windows)]
 fn bind_windows(endpoint: Endpoint) -> io::Result<BindResult> {
+    match create_instance(&endpoint.address, true) {
+        Ok(pipe) => Ok(BindResult::Acquired(Listener { endpoint, pipe })),
+        Err(error) if matches!(error.raw_os_error(), Some(5 | 231)) => existing(&endpoint),
+        Err(error) => Err(error),
+    }
+}
+
+/// 建立 pipe instance；所有 instance 的存取模式、型別、instance 上限與逾時必須一致，
+/// 僅首個 instance 帶 FILE_FLAG_FIRST_PIPE_INSTANCE 以保證單一 daemon。
+#[cfg(windows)]
+fn create_instance(address: &str, first: bool) -> io::Result<fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::{
@@ -229,14 +343,19 @@ fn bind_windows(endpoint: Endpoint) -> io::Result<BindResult> {
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     let descriptor_string: Vec<u16> = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?)
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let name: Vec<u16> = endpoint.address.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = address.encode_utf16().chain(Some(0)).collect();
+    let first_flag = if first {
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        0
+    };
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: SDDL 字串及輸出指標有效；descriptor 由 LocalFree 釋放。
     if unsafe {
@@ -259,9 +378,9 @@ fn bind_windows(endpoint: Endpoint) -> io::Result<BindResult> {
     let raw = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | first_flag,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
+            PIPE_UNLIMITED_INSTANCES,
             4096,
             4096,
             0,
@@ -274,14 +393,10 @@ fn bind_windows(endpoint: Endpoint) -> io::Result<BindResult> {
         LocalFree(descriptor);
     }
     if raw == INVALID_HANDLE_VALUE {
-        if matches!(error.raw_os_error(), Some(5 | 231)) {
-            return existing(&endpoint);
-        }
         return Err(error);
     }
     // SAFETY: CreateNamedPipeW 成功交付唯一有效 handle。
-    let pipe = unsafe { fs::File::from_raw_handle(raw) };
-    Ok(BindResult::Acquired(Listener { pipe }))
+    Ok(unsafe { fs::File::from_raw_handle(raw) })
 }
 
 #[cfg(windows)]

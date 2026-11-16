@@ -699,7 +699,13 @@ impl Coordinator {
                 }
                 if let Some(record) = self.registry.find(&scope.scope_id)? {
                     let mutex = self.service_mutex(&record.summary.service_key)?;
-                    let _guard = self.operation_guard(&mutex, ErrorCode::IdentityUnverified)?;
+                    // 同鍵 ensure／stop 進行中時保留 registry 現況（例如 STARTING），
+                    // 不等待其完成，避免單一慢操作拖住整份清單。
+                    let _guard = match mutex.try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::WouldBlock) => continue,
+                        Err(std::sync::TryLockError::Poisoned(_)) => return Err(lock_error(())),
+                    };
                     let Some(mut record) = self.registry.find(&scope.scope_id)? else {
                         continue;
                     };

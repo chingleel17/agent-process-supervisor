@@ -60,7 +60,7 @@ agent-proc stop <scope-id> --dry-run --json
 agent-proc stop <scope-id> --json
 ```
 
-成功結果包含 `process_status: STOPPED` 與 `cleanup.complete: true`；拒絕或不完整清理以非零退出碼及 `error`／`cleanup.remaining`／`cleanup.errors` 說明，不使用 port 或模糊程序名稱強殺。`daemon stop` 只停止監督，不能代替單一服務停止。本版 IPC 協定升為 2；新版 CLI 遇到協定 1 的舊 daemon 時，`daemon status` 會顯示其版本，`daemon stop` 可直接停止舊 daemon 的監督並保留服務，其他命令則回報 `PROTOCOL_VERSION_MISMATCH`，不會把業務請求送往舊 daemon。
+成功結果包含 `process_status: STOPPED` 與 `cleanup.complete: true`；拒絕或不完整清理以非零退出碼及 `error`／`cleanup.remaining`／`cleanup.errors` 說明，不使用 port 或模糊程序名稱強殺。`daemon stop` 只停止監督，不能代替單一服務停止；它會先等進行中的 ensure／stop 完成（最多約 30 秒），期間新的業務命令回報 `DAEMON_STOPPING`。本版 IPC 協定升為 2；新版 CLI 遇到協定 1 的舊 daemon 時，`daemon status` 會顯示其版本，`daemon stop` 可直接停止舊 daemon 的監督並保留服務，其他命令則回報 `PROTOCOL_VERSION_MISMATCH`，不會把業務請求送往舊 daemon。
 
 ## 非目標
 
