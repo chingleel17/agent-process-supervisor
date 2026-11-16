@@ -11,8 +11,8 @@ use agent_proc_core::error::ErrorCode;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
     CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
-    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request, RequestHandler,
-    Response, ScopeTarget, StopRequest, SurfacePreference,
+    EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
+    RequestHandler, Response, ScopeTarget, StopRequest, SurfacePreference,
 };
 use agent_proc_core::types::{ExecutionDomain, Ownership, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint};
@@ -93,6 +93,7 @@ enum Action {
         surface: SurfacePreference,
         create_workspace: bool,
         session: Option<String>,
+        herdr_session: Option<String>,
         argv: Vec<String>,
     },
     Run(Vec<String>),
@@ -158,6 +159,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut surface = SurfacePreference::Auto;
     let mut create_workspace = true;
     let mut session = None;
+    let mut herdr_session = None;
     let mut all = false;
     let mut refresh = false;
     let mut lines = DEFAULT_LOG_LINES;
@@ -182,6 +184,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 | "--port"
                 | "--surface"
                 | "--session"
+                | "--herdr-session"
                 | "--lines"
                 | "--bytes"
         );
@@ -219,6 +222,11 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
             }
             "--no-create-workspace" => create_workspace = false,
             "--session" => session = value.map(str::to_owned),
+            "--herdr-session" => {
+                let name = value.expect("已驗證值");
+                validate_herdr_session(name)?;
+                herdr_session = Some(name.to_owned());
+            }
             "--all" => all = true,
             "--refresh" => refresh = true,
             "--lines" => {
@@ -249,7 +257,8 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         || port.is_some()
         || surface != SurfacePreference::Auto
         || !create_workspace
-        || session.is_some();
+        || session.is_some()
+        || herdr_session.is_some();
     if dry_run && command != "stop" {
         return Err(CliError::invalid("此命令不支援 --dry-run"));
     }
@@ -271,6 +280,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 surface,
                 create_workspace,
                 session,
+                herdr_session,
                 argv: argv.expect("已驗證 argv"),
             }
         }
@@ -364,6 +374,37 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
     })
 }
 
+fn validate_herdr_session(name: &str) -> Result<(), CliError> {
+    if name.is_empty()
+        || name.len() > 64
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(CliError::invalid(
+            "--herdr-session 須為 1–64 位元組，僅含英數字、點、底線或連字號，且不得為 . 或 ..",
+        ));
+    }
+    Ok(())
+}
+
+fn herdr_target(
+    explicit: Option<String>,
+    socket: Option<String>,
+    session: Option<String>,
+) -> HerdrTarget {
+    match explicit {
+        Some(name) if name == "default" => HerdrTarget::Default,
+        Some(name) => HerdrTarget::Session(name),
+        None => match (socket, session) {
+            (Some(path), _) => HerdrTarget::Endpoint(path),
+            (None, Some(name)) if name != "default" => HerdrTarget::Session(name),
+            _ => HerdrTarget::Default,
+        },
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("init") {
@@ -411,7 +452,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
-                "用法：agent-proc ensure|start <name> [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；daemon start|stop|status\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
+                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；daemon start|stop|status\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
         }
@@ -436,6 +477,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     surface,
                     create_workspace,
                     session,
+                    herdr_session,
                     argv,
                 } => {
                     let resolved = resolver.resolve(
@@ -453,6 +495,12 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                         surface,
                         create_workspace,
                         session_id: session,
+                        ci: std::env::var_os("CI").is_some(),
+                        herdr_target: herdr_target(
+                            herdr_session,
+                            std::env::var("HERDR_SOCKET_PATH").ok(),
+                            std::env::var("HERDR_SESSION").ok(),
+                        ),
                         mode,
                         readiness_timeout_ms: DEFAULT_READINESS_TIMEOUT_MS,
                     }))
@@ -567,6 +615,9 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
                         ""
                     }
                 );
+                if let Some(reason) = &result.surface_fallback_reason {
+                    println!("落點降級：{reason}");
+                }
             }
             Ok(0)
         }

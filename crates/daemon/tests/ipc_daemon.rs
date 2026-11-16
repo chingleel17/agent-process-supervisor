@@ -242,6 +242,64 @@ fn tracked_member(detail: &Value, pid: u64) -> (u64, u64) {
     (pid, start_time)
 }
 
+#[test]
+fn client_ci_overrides_opposite_daemon_environment() {
+    let fixture = fixture_binary();
+    for (daemon_ci, client_ci, reason) in [
+        (true, false, "provider_not_ready"),
+        (false, true, "ci_policy"),
+    ] {
+        let mut area = TestArea::new();
+        area.started = true;
+        let mut daemon = area.command("start", &area.root);
+        daemon
+            .env_remove("CI")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION");
+        if daemon_ci {
+            daemon.env("CI", "false");
+        }
+        let output = daemon.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let name = if client_ci { "client-ci" } else { "daemon-ci" };
+        let mut client = Command::new(binary());
+        client
+            .args(["ensure", name, "--surface", "auto", "--json", "--"])
+            .arg(&fixture)
+            .args(["--exit-after-secs", "15"])
+            .env("AGENT_PROC_STATE_DIR", &area.endpoint.state_dir)
+            .env("AGENT_PROC_RUNTIME_DIR", area.root.join("runtime"))
+            .env_remove("CI")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION")
+            .current_dir(&area.root);
+        if client_ci {
+            client.env("CI", "");
+        }
+        let output = client.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["host_surface"], "managed");
+        assert!(
+            response["surface_fallback_reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(reason)
+        );
+        let (ok, detail) = cli(
+            &area,
+            &area.root,
+            &["inspect", response["scope_id"].as_str().unwrap(), "--json"],
+        );
+        assert!(ok, "{detail}");
+        let pid = detail["root_pid"].as_u64().unwrap();
+        let _cleanup = OwnedPids(vec![tracked_member(&detail, pid)]);
+    }
+}
+
 struct OwnedPids(Vec<(u64, u64)>);
 
 impl Drop for OwnedPids {

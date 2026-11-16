@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::error::ErrorCode;
 use agent_proc_core::protocol::{
-    CallerSource, CleanupReport, ProcessMember, Request, RequestHandler, Response, ScopeDetail,
-    ScopeTarget, StopFailure, StopResponse,
+    CallerSource, CleanupReport, HerdrTarget, ProcessMember, Request, RequestHandler, Response,
+    ScopeDetail, ScopeTarget, StopFailure, StopResponse,
 };
 use agent_proc_core::readiness::ReadinessBasis;
 use agent_proc_core::types::{
@@ -58,11 +58,23 @@ impl RequestHandler for FakeHandler {
                 message: "服務已存在".into(),
                 existing: Some(Box::new(summary())),
             },
+            Request::Ensure(ensure) if ensure.service_name == "降級" => {
+                Response::Ensure(Box::new(EnsureResponse {
+                    result: EnsureResult::Started,
+                    scope: summary(),
+                    started_new_process: true,
+                    readiness_pending: false,
+                    surface_fallback_reason: Some(
+                        "provider_not_ready：Herdr adapter 尚未就緒".into(),
+                    ),
+                }))
+            }
             Request::Ensure(_) => Response::Ensure(Box::new(EnsureResponse {
                 result: EnsureResult::ReusedExisting,
                 scope: summary(),
                 started_new_process: false,
                 readiness_pending: false,
+                surface_fallback_reason: None,
             })),
             Request::List(_) => Response::List {
                 scopes: vec![summary()],
@@ -169,13 +181,36 @@ impl Area {
     }
 
     fn invoke(&self, cwd: &std::path::Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_agent-proc"))
+        self.invoke_with_env(cwd, args, &[])
+    }
+
+    fn invoke_with_env(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        variables: &[(&str, Option<&str>)],
+    ) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-proc"));
+        command
             .args(args)
             .current_dir(cwd)
             .env("AGENT_PROC_STATE_DIR", &self.endpoint.state_dir)
             .env("AGENT_PROC_RUNTIME_DIR", self.root.join("runtime"))
-            .output()
-            .unwrap()
+            .env_remove("CI")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION");
+        for (key, value) in variables {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+        command.output().unwrap()
     }
 
     fn last(&self) -> Request {
@@ -259,6 +294,8 @@ fn launch_forwards_project_cwd_options_and_argv() {
     assert_eq!(request.argv, ["echo", "a b", "\"引號\""]);
     assert!(!request.create_workspace);
     assert_eq!(request.session_id.as_deref(), Some("一次"));
+    assert_eq!(request.herdr_target, HerdrTarget::Default);
+    assert!(!request.ci);
     assert_eq!(request.declared_port, Some(5173));
     let output = area.invoke(&area.root, &["start", "網站", "--", "echo"]);
     assert!(output.status.success());
@@ -272,6 +309,141 @@ fn launch_forwards_project_cwd_options_and_argv() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["error"]["code"], "SERVICE_CONFLICT");
     assert_eq!(json["error"]["existing"]["scope_id"], "scope-fixture");
+}
+
+#[test]
+fn cli_herdr_target_priority_and_agent_session_are_independent() {
+    let area = Area::new();
+    let args = [
+        "ensure",
+        "網站",
+        "--session",
+        "agent-label",
+        "--json",
+        "--",
+        "echo",
+    ];
+    let cases = [
+        (vec![], HerdrTarget::Default),
+        (
+            vec![("HERDR_SESSION", Some("env-session"))],
+            HerdrTarget::Session("env-session".into()),
+        ),
+        (
+            vec![
+                ("HERDR_SOCKET_PATH", Some("inherited.sock")),
+                ("HERDR_SESSION", Some("env-session")),
+            ],
+            HerdrTarget::Endpoint("inherited.sock".into()),
+        ),
+    ];
+    for (variables, expected) in cases {
+        let output = area.invoke_with_env(&area.root, &args, &variables);
+        assert!(output.status.success(), "{output:?}");
+        let Request::Ensure(request) = area.last() else {
+            panic!("預期 ensure");
+        };
+        assert_eq!(request.herdr_target, expected);
+        assert_eq!(request.session_id.as_deref(), Some("agent-label"));
+    }
+    let output = area.invoke_with_env(
+        &area.root,
+        &[
+            "ensure",
+            "網站",
+            "--herdr-session",
+            "explicit",
+            "--",
+            "echo",
+        ],
+        &[
+            ("HERDR_SOCKET_PATH", Some("inherited.sock")),
+            ("HERDR_SESSION", Some("env-session")),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let Request::Ensure(request) = area.last() else {
+        panic!("預期 ensure");
+    };
+    assert_eq!(
+        request.herdr_target,
+        HerdrTarget::Session("explicit".into())
+    );
+    let output = area.invoke_with_env(
+        &area.root,
+        &["start", "網站", "--herdr-session", "default", "--", "echo"],
+        &[("HERDR_SOCKET_PATH", Some("inherited.sock"))],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let Request::Ensure(request) = area.last() else {
+        panic!("預期 ensure");
+    };
+    assert_eq!(request.herdr_target, HerdrTarget::Default);
+}
+
+#[test]
+fn cli_ci_presence_including_empty_and_false_is_client_context() {
+    let area = Area::new();
+    for (ci, expected) in [(None, false), (Some(""), true), (Some("false"), true)] {
+        let output =
+            area.invoke_with_env(&area.root, &["ensure", "網站", "--", "echo"], &[("CI", ci)]);
+        assert!(output.status.success(), "{output:?}");
+        let Request::Ensure(request) = area.last() else {
+            panic!("預期 ensure");
+        };
+        assert_eq!(request.ci, expected);
+    }
+}
+
+#[test]
+fn invalid_herdr_session_is_rejected_before_ipc() {
+    let area = Area::new();
+    let count = area.requests.lock().unwrap().len();
+    for invalid in [
+        "",
+        "../prod",
+        ".",
+        "..",
+        "work session",
+        "中文",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        let output = area.invoke(
+            &area.root,
+            &[
+                "ensure",
+                "網站",
+                "--herdr-session",
+                invalid,
+                "--json",
+                "--",
+                "echo",
+            ],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "INVALID_REQUEST");
+    }
+    assert_eq!(area.requests.lock().unwrap().len(), count);
+}
+
+#[test]
+fn fallback_reason_is_visible_in_text_and_json_and_help_describes_option() {
+    let area = Area::new();
+    let output = area.invoke(&area.root, &["ensure", "降級", "--json", "--", "echo"]);
+    assert!(output.status.success(), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        json["surface_fallback_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("provider_not_ready")
+    );
+    let output = area.invoke(&area.root, &["ensure", "降級", "--", "echo"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("落點降級：provider_not_ready"));
+    let help = area.invoke(&area.root, &["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--herdr-session"));
 }
 
 #[test]
@@ -335,6 +507,7 @@ fn run_propagates_child_exit_code_without_daemon() {
 fn every_skill_command_example_matches_cli_and_json_contract() {
     let area = Area::new();
     let template = include_str!("../assets/agent-proc/SKILL.md");
+    let template = template.replace("\r\n", "\n");
     let help = area.invoke(&area.root, &["--help"]);
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();

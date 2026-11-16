@@ -52,6 +52,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 已有基本 `ensure`／`start`／`run`、`list`／`inspect`／有界 `logs`、`daemon start|stop|status`；以 `--help` 與實際版本為準。
 - 已有 `stop <scope> [--dry-run] [--json]`：重新驗證 managed 邊界與程序身分，優雅停止後按平台政策強制回收，再回報清理結果；不停止 OBSERVED 外部服務。
 - 待完成獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。
+- `ensure`／`start` 可用 `--surface auto|managed|herdr` 與 `--herdr-session <name>` 指定落點；`--session` 僅標記 Agent 來源。auto 的降級原因見 `surface_fallback_reason`，CI 已設定時預設 managed。Herdr 探測完成不等於 Herdr 服務管理可用；在 adapter 啟動、查詢與安全停止能力完成並通過整合驗收前，正式 provider 維持不可用，明確 herdr 會回報 `SURFACE_UNAVAILABLE`。
 
 先預覽明確 scope，再依使用者需求停止；名稱必須在 project／domain 中唯一，否則回報候選 ID：
 

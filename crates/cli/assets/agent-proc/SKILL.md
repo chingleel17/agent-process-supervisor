@@ -31,6 +31,8 @@ agent-proc ensure frontend --project "<project-root>" --cwd "<service-directory>
 
 以任務的實際名稱、目錄、命令與埠取代範例。沒有可靠 port 資訊就省略 --port。shell 的引號與 argv 依執行環境正確處理，不拼接未驗證輸入。
 
+`ensure`／`start` 可指定 `--surface auto|managed|herdr` 與 `--herdr-session <name>`；`--session` 只作為 Agent 來源標籤，不能代替 Herdr session。Herdr 目標優先序為 `--herdr-session`、`HERDR_SOCKET_PATH`、`HERDR_SESSION`、default。CI 變數已設定時 auto 預設 managed；`surface_fallback_reason` 有值時，應向使用者說明降級原因。正式 Herdr 服務管理尚未就緒，明確 herdr 可能回 `SURFACE_UNAVAILABLE`。
+
 - STARTED：檢查 readiness_pending；尚未就緒不能聲稱服務已可使用。
 - REUSED_EXISTING：使用回傳的 actual_port，未啟動第二個程序。
 - REUSED_UNHEALTHY：取得診斷與日誌，向使用者說明，不自行重啟。

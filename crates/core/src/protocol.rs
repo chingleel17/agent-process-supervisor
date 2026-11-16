@@ -27,6 +27,16 @@ pub enum SurfacePreference {
     Herdr,
 }
 
+/// 本次請求指定的 Herdr 端點或 session；與 Agent 來源標籤分開。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HerdrTarget {
+    Endpoint(String),
+    Session(String),
+    #[default]
+    Default,
+}
+
 /// `Ensure` 走完整去重流程；`Start` 略過 fingerprint 與外部 discovery，
 /// 但同 ServiceKey 已有存活 scope 時仍回 SERVICE_CONFLICT。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +61,10 @@ pub struct EnsureRequest {
     pub surface: SurfacePreference,
     pub create_workspace: bool,
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub ci: bool,
+    #[serde(default)]
+    pub herdr_target: HerdrTarget,
     pub mode: LaunchMode,
     pub readiness_timeout_ms: u64,
 }
@@ -216,6 +230,77 @@ pub trait RequestHandler: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, to_value};
+
+    #[derive(Deserialize)]
+    struct LegacyEnsureRequest {
+        project: ProjectId,
+        project_root: String,
+        domain: ExecutionDomain,
+        service_name: String,
+        argv: Vec<String>,
+        cwd: String,
+        declared_port: Option<u16>,
+        surface: SurfacePreference,
+        create_workspace: bool,
+        session_id: Option<String>,
+        mode: LaunchMode,
+        readiness_timeout_ms: u64,
+    }
+
+    #[test]
+    fn herdr_target_has_stable_wire_values_and_default() {
+        for (target, wire) in [
+            (HerdrTarget::Default, json!("default")),
+            (
+                HerdrTarget::Session("dev".into()),
+                json!({ "session": "dev" }),
+            ),
+            (
+                HerdrTarget::Endpoint("local.sock".into()),
+                json!({ "endpoint": "local.sock" }),
+            ),
+        ] {
+            assert_eq!(to_value(&target).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<HerdrTarget>(wire).unwrap(), target);
+        }
+        assert_eq!(HerdrTarget::default(), HerdrTarget::Default);
+    }
+
+    #[test]
+    fn ensure_request_fields_are_backward_compatible() {
+        let legacy = json!({
+            "project": "C:/work/app", "project_root": "C:/work/app",
+            "domain": "local", "service_name": "web", "argv": ["vite"],
+            "cwd": "C:/work/app", "declared_port": null, "surface": "auto",
+            "create_workspace": false, "session_id": "agent-session",
+            "mode": "ensure", "readiness_timeout_ms": 1000
+        });
+        let request: EnsureRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!request.ci);
+        assert_eq!(request.herdr_target, HerdrTarget::Default);
+        assert_eq!(request.session_id.as_deref(), Some("agent-session"));
+
+        let mut updated = request;
+        updated.ci = true;
+        updated.herdr_target = HerdrTarget::Session("herdr-session".into());
+        let wire = to_value(&updated).unwrap();
+        assert_eq!(wire["ci"], true);
+        assert_eq!(wire["herdr_target"], json!({ "session": "herdr-session" }));
+        let old: LegacyEnsureRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.project, ProjectId("C:/work/app".into()));
+        assert_eq!(old.project_root, "C:/work/app");
+        assert_eq!(old.domain, ExecutionDomain("local".into()));
+        assert_eq!(old.service_name, "web");
+        assert_eq!(old.argv, vec!["vite"]);
+        assert_eq!(old.cwd, "C:/work/app");
+        assert_eq!(old.declared_port, None);
+        assert_eq!(old.surface, SurfacePreference::Auto);
+        assert!(!old.create_workspace);
+        assert_eq!(old.session_id.as_deref(), Some("agent-session"));
+        assert_eq!(old.mode, LaunchMode::Ensure);
+        assert_eq!(old.readiness_timeout_ms, 1000);
+    }
 
     #[test]
     fn request_and_error_use_stable_tags() {

@@ -21,7 +21,7 @@ use agent_proc_core::protocol::{
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::redact::{redact_argv, redact_text};
-use agent_proc_core::surface::{SurfaceKind, SurfaceReference};
+use agent_proc_core::surface::{SurfaceKind, SurfaceReference, SurfaceSpawn};
 use agent_proc_core::traits::{ProcessBackend, ProcessObserver, Registry, SpawnRequest};
 use agent_proc_core::types::{
     BoundaryQuality, BoundaryReference, EnsureResponse, EnsureResult, ExecutionDomain, OwnerStatus,
@@ -30,6 +30,7 @@ use agent_proc_core::types::{
 };
 
 use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
+use crate::placement::{Placement, PlacementEngine};
 
 #[path = "stop.rs"]
 mod stop;
@@ -78,6 +79,7 @@ pub struct Coordinator {
     ports: Arc<dyn PortProbe>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn ScopeIdGenerator>,
+    placement: PlacementEngine,
     log_root: PathBuf,
     locks: Mutex<HashMap<ServiceKey, Weak<Mutex<()>>>>,
     readiness: Mutex<HashMap<ScopeId, ReadinessResult>>,
@@ -109,6 +111,7 @@ impl Coordinator {
             ports,
             clock,
             ids,
+            placement: PlacementEngine::default(),
             log_root,
             locks: Mutex::new(HashMap::new()),
             readiness: Mutex::new(HashMap::new()),
@@ -123,15 +126,14 @@ impl Coordinator {
         self
     }
 
+    pub fn with_placement(mut self, placement: PlacementEngine) -> Self {
+        self.placement = placement;
+        self
+    }
+
     fn ensure(&self, request: &EnsureRequest) -> Result<Response, CoreError> {
         if request.argv.is_empty() {
             return Err(error(ErrorCode::InvalidRequest, "啟動命令不得為空"));
-        }
-        if request.surface == SurfacePreference::Herdr {
-            return Err(error(
-                ErrorCode::SurfaceUnavailable,
-                "Herdr surface 尚未提供",
-            ));
         }
         // ProjectId 是正規化後的識別（Windows 會轉小寫與正斜線），與 project_root 的
         // 原始路徑表示不同；兩者皆須存在，比對由 discovery 以 canonical 路徑進行。
@@ -192,6 +194,12 @@ impl Coordinator {
         request: &EnsureRequest,
         key: &ServiceKey,
     ) -> Result<Response, CoreError> {
+        // 明確要求 Herdr 必須先驗證 provider；auto 則在重用流程之後才決定落點。
+        let explicit_herdr = if request.surface == SurfacePreference::Herdr {
+            Some(self.placement.select(request)?)
+        } else {
+            None
+        };
         let fingerprint = fingerprint_argv(&request.argv, windows_domain(key));
         if let Some(mut record) = self.registry.get_record(key)? {
             let (alive, _) = self.verify(&mut record)?;
@@ -251,7 +259,11 @@ impl Coordinator {
             return Ok(ensured(scope, EnsureResult::PortConflict, false, false));
         }
 
-        self.spawn(request, key, fingerprint)
+        let placement = match explicit_herdr {
+            Some(placement) => placement,
+            None => self.placement.select(request)?,
+        };
+        self.spawn(request, key, fingerprint, placement)
     }
 
     fn observe_candidate(
@@ -309,8 +321,14 @@ impl Coordinator {
         request: &EnsureRequest,
         key: &ServiceKey,
         fingerprint: String,
+        placement: Placement,
     ) -> Result<Response, CoreError> {
         let mut scope = self.new_summary(key, request, Ownership::Managed);
+        scope.host_surface = match placement.kind {
+            SurfaceKind::Managed => "managed",
+            SurfaceKind::Herdr => "herdr",
+        }
+        .into();
         let directory = self.log_root.join(&scope.scope_id.0);
         fs::create_dir_all(&directory).map_err(io_error)?;
         let path = directory.join(format!(
@@ -324,8 +342,22 @@ impl Coordinator {
             cwd: request.cwd.clone(),
             log_path: log_path.clone(),
         };
-        let process = match self.backend.spawn(&spawn_request) {
-            Ok(process) => process,
+        let spawned = match placement.kind {
+            SurfaceKind::Managed => {
+                self.backend
+                    .spawn(&spawn_request)
+                    .map(|process| SurfaceSpawn {
+                        surface: surface(process.boundary_quality),
+                        process,
+                    })
+            }
+            SurfaceKind::Herdr => self.placement.spawn_herdr(&spawn_request),
+        };
+        let SurfaceSpawn {
+            process,
+            surface: reference,
+        } = match spawned {
+            Ok(spawned) => spawned,
             Err(cause) => {
                 scope.process_status = ProcessStatus::Failed;
                 self.registry.create(&ScopeRecord {
@@ -352,7 +384,7 @@ impl Coordinator {
             cwd: request.cwd.clone(),
             log_path: Some(log_path),
             root_pid: Some(process.identity.pid),
-            surface: surface(process.boundary_quality),
+            surface: reference,
         };
         let registered = self
             .registry
@@ -371,7 +403,16 @@ impl Coordinator {
             });
         if let Err(cause) = registered {
             if scope.boundary_verified {
-                let _ = self.backend.terminate(&process.boundary, &process.identity);
+                match placement.kind {
+                    SurfaceKind::Managed => {
+                        let _ = self.backend.terminate(&process.boundary, &process.identity);
+                    }
+                    SurfaceKind::Herdr => {
+                        let _ = self
+                            .placement
+                            .terminate_herdr(&process.boundary, &process.identity);
+                    }
+                }
             }
             scope.process_status = ProcessStatus::Failed;
             scope.boundary_verified = false;
@@ -384,7 +425,11 @@ impl Coordinator {
         self.registry.save(&scope)?;
         readiness?;
         let pending = scope.readiness == Readiness::Pending;
-        Ok(ensured(scope, EnsureResult::Started, true, pending))
+        let mut response = ensured(scope, EnsureResult::Started, true, pending);
+        if let Response::Ensure(ref mut result) = response {
+            result.surface_fallback_reason = placement.fallback_reason;
+        }
+        Ok(response)
     }
 
     /// 身分與邊界確認先於 readiness；不明狀態不得視為存活。
@@ -934,6 +979,7 @@ fn ensured(
         scope,
         started_new_process,
         readiness_pending,
+        surface_fallback_reason: None,
     }))
 }
 
