@@ -166,6 +166,24 @@ fn ready_adapter_and_session_target_are_independent() {
 }
 
 #[test]
+fn consecutive_completed_probes_never_report_busy() {
+    let (probe, resolver, transport) = fixture(|call, _, _| Ok(reply(call % 2)), 0, 0, true);
+    for attempt in 0..1_000 {
+        let report = probe.probe(&HerdrTarget::Default);
+        assert_eq!(
+            report.result,
+            Ok(ProbeSuccess {
+                version: "preview".into(),
+                protocol: 22,
+            }),
+            "第 {attempt} 次已完成探測後不應回報繁忙"
+        );
+    }
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 1_000);
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 2_000);
+}
+
+#[test]
 fn unavailable_and_permission_denied_are_redacted() {
     for error in [ProbeError::NotFound, ProbeError::PermissionDenied] {
         let (probe, _, transport) = fixture(move |_, _, _| Err(error), 0, 0, true);
