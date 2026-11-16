@@ -63,6 +63,7 @@ impl RequestHandler for FakeHandler {
                 scope: summary(),
                 started_new_process: false,
                 readiness_pending: false,
+                surface_fallback_reason: None,
             })),
             Request::List(_) => Response::List {
                 scopes: vec![summary()],

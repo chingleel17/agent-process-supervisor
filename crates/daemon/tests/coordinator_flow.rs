@@ -14,8 +14,8 @@ use agent_proc_core::discovery::{
 use agent_proc_core::error::{CoreError, ErrorCode};
 use agent_proc_core::evidence::{Evidence, MissingReason, ProcessEvidence};
 use agent_proc_core::protocol::{
-    CallerSource, EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
-    RequestHandler, Response, ScopeTarget, StopRequest, StopResponse, SurfacePreference,
+    CallerSource, EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest,
+    Request, RequestHandler, Response, ScopeTarget, StopRequest, StopResponse, SurfacePreference,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::traits::{
@@ -492,6 +492,8 @@ impl Fixture {
             surface: SurfacePreference::Managed,
             create_workspace: false,
             session_id: Some("first".into()),
+            ci: false,
+            herdr_target: HerdrTarget::default(),
             mode: LaunchMode::Ensure,
             readiness_timeout_ms: 70,
         }

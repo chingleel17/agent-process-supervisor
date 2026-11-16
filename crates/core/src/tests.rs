@@ -1,6 +1,16 @@
 //! core 型別序列化與 stoppable 推導的單元測試。
 use super::*;
+use serde::Deserialize;
 use serde_json::{json, to_value};
+
+#[derive(Deserialize)]
+struct LegacyEnsureResponse {
+    result: EnsureResult,
+    #[serde(flatten)]
+    scope: ScopeSummary,
+    started_new_process: bool,
+    readiness_pending: bool,
+}
 
 fn summary(ownership: Ownership) -> ScopeSummary {
     ScopeSummary {
@@ -76,6 +86,7 @@ fn ensure_json_has_snake_case_fields_and_uppercase_values() {
         scope: summary(Ownership::Observed),
         started_new_process: false,
         readiness_pending: false,
+        surface_fallback_reason: None,
     };
     let value = to_value(&response).unwrap();
     assert_eq!(value["result"], "REUSED_EXISTING");
@@ -102,6 +113,32 @@ fn ensure_json_has_snake_case_fields_and_uppercase_values() {
         serde_json::from_value::<EnsureResponse>(value).unwrap(),
         response
     );
+}
+
+#[test]
+fn ensure_response_fields_are_backward_compatible() {
+    let response = EnsureResponse {
+        result: EnsureResult::ReusedExisting,
+        scope: summary(Ownership::Observed),
+        started_new_process: false,
+        readiness_pending: false,
+        surface_fallback_reason: None,
+    };
+    let legacy = to_value(&response).unwrap();
+    assert!(legacy.get("surface_fallback_reason").is_none());
+    let parsed: EnsureResponse = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed, response);
+    assert_eq!(parsed.surface_fallback_reason, None);
+
+    let mut updated = response;
+    updated.surface_fallback_reason = Some("provider_not_ready".into());
+    let wire = to_value(&updated).unwrap();
+    assert_eq!(wire["surface_fallback_reason"], "provider_not_ready");
+    let old: LegacyEnsureResponse = serde_json::from_value(wire).unwrap();
+    assert_eq!(old.result, EnsureResult::ReusedExisting);
+    assert_eq!(old.scope, updated.scope);
+    assert!(!old.started_new_process);
+    assert!(!old.readiness_pending);
 }
 
 #[test]

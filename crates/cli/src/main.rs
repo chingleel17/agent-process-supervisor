@@ -11,8 +11,8 @@ use agent_proc_core::error::ErrorCode;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
     CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
-    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request, RequestHandler,
-    Response, ScopeTarget, StopRequest, SurfacePreference,
+    EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
+    RequestHandler, Response, ScopeTarget, StopRequest, SurfacePreference,
 };
 use agent_proc_core::types::{ExecutionDomain, Ownership, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint};
@@ -453,6 +453,8 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                         surface,
                         create_workspace,
                         session_id: session,
+                        ci: false,
+                        herdr_target: HerdrTarget::default(),
                         mode,
                         readiness_timeout_ms: DEFAULT_READINESS_TIMEOUT_MS,
                     }))

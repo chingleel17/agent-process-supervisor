@@ -934,6 +934,7 @@ fn ensured(
         scope,
         started_new_process,
         readiness_pending,
+        surface_fallback_reason: None,
     }))
 }
 

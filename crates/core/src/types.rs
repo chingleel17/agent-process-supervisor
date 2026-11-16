@@ -179,6 +179,8 @@ pub struct EnsureResponse {
     pub scope: ScopeSummary,
     pub started_new_process: bool,
     pub readiness_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_fallback_reason: Option<String>,
 }
 
 /// 完整 scope 資料；`ScopeSummary` 之外的欄位供程序身分驗證使用。
