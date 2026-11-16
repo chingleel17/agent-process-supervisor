@@ -60,6 +60,10 @@ impl TestArea {
             .args(["daemon", action, "--json"])
             .env("AGENT_PROC_STATE_DIR", &self.endpoint.state_dir)
             .env("AGENT_PROC_RUNTIME_DIR", self.root.join("runtime"))
+            .env_remove("CI")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION")
             .current_dir(cwd);
         command
     }
@@ -197,6 +201,10 @@ fn cli(area: &TestArea, project: &Path, args: &[&str]) -> (bool, Value) {
         .args(args)
         .env("AGENT_PROC_STATE_DIR", &area.endpoint.state_dir)
         .env("AGENT_PROC_RUNTIME_DIR", area.root.join("runtime"))
+        .env_remove("CI")
+        .env_remove("HERDR_ENV")
+        .env_remove("HERDR_SESSION")
+        .env("HERDR_SOCKET_PATH", missing_herdr_endpoint(area))
         .current_dir(project)
         .output()
         .unwrap();
@@ -208,6 +216,24 @@ fn cli(area: &TestArea, project: &Path, args: &[&str]) -> (bool, Value) {
         )
     });
     (output.status.success(), value)
+}
+
+/// 每個測試使用獨立且不存在的原生端點，避免接觸使用者的 Herdr 服務。
+fn missing_herdr_endpoint(area: &TestArea) -> String {
+    #[cfg(windows)]
+    {
+        format!(
+            r"\\.\pipe\agent-proc-herdr-{}",
+            area.root.file_name().unwrap().to_string_lossy()
+        )
+    }
+    #[cfg(unix)]
+    {
+        area.root
+            .join("herdr-absent.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 fn fixture_binary() -> PathBuf {
@@ -246,7 +272,7 @@ fn tracked_member(detail: &Value, pid: u64) -> (u64, u64) {
 fn client_ci_overrides_opposite_daemon_environment() {
     let fixture = fixture_binary();
     for (daemon_ci, client_ci, reason) in [
-        (true, false, "provider_not_ready"),
+        (true, false, "endpoint_not_found"),
         (false, true, "ci_policy"),
     ] {
         let mut area = TestArea::new();
@@ -255,8 +281,11 @@ fn client_ci_overrides_opposite_daemon_environment() {
         daemon
             .env_remove("CI")
             .env_remove("HERDR_ENV")
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_SESSION");
+            .env_remove("HERDR_SESSION")
+            .env(
+                "HERDR_SOCKET_PATH",
+                format!("{}-daemon", missing_herdr_endpoint(&area)),
+            );
         if daemon_ci {
             daemon.env("CI", "false");
         }
@@ -275,6 +304,7 @@ fn client_ci_overrides_opposite_daemon_environment() {
             .env_remove("HERDR_ENV")
             .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_SESSION")
+            .env("HERDR_SOCKET_PATH", missing_herdr_endpoint(&area))
             .current_dir(&area.root);
         if client_ci {
             client.env("CI", "");
@@ -298,6 +328,50 @@ fn client_ci_overrides_opposite_daemon_environment() {
         let pid = detail["root_pid"].as_u64().unwrap();
         let _cleanup = OwnedPids(vec![tracked_member(&detail, pid)]);
     }
+}
+
+#[test]
+fn native_probe_missing_client_endpoint_falls_back_and_explicit_herdr_never_spawns() {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let fixture = fixture.to_string_lossy();
+    let args = ["--json", "--", &fixture, "--exit-after-secs", "15"];
+    let mut auto = vec!["ensure", "native-auto", "--surface", "auto"];
+    auto.extend(args);
+    let (ok, response) = cli(&area, &area.root, &auto);
+    assert!(ok, "{response}");
+    assert_eq!(response["result"], "STARTED");
+    assert_eq!(response["host_surface"], "managed");
+    assert!(
+        response["surface_fallback_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("endpoint_not_found")
+    );
+    let (ok, detail) = cli(
+        &area,
+        &area.root,
+        &["inspect", response["scope_id"].as_str().unwrap(), "--json"],
+    );
+    assert!(ok, "{detail}");
+    let pid = detail["root_pid"].as_u64().unwrap();
+    let _cleanup = OwnedPids(vec![tracked_member(&detail, pid)]);
+
+    let mut explicit = vec!["ensure", "native-explicit", "--surface", "herdr"];
+    explicit.extend(args);
+    let (ok, error) = cli(&area, &area.root, &explicit);
+    assert!(!ok, "{error}");
+    assert_eq!(error["error"]["code"], "SURFACE_UNAVAILABLE");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("endpoint_not_found")
+    );
+    let (ok, scopes) = cli(&area, &area.root, &["list", "--all", "--json"]);
+    assert!(ok, "{scopes}");
+    assert_eq!(scopes["scopes"].as_array().unwrap().len(), 1);
 }
 
 struct OwnedPids(Vec<(u64, u64)>);

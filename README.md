@@ -53,6 +53,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 已有 `stop <scope> [--dry-run] [--json]`：重新驗證 managed 邊界與程序身分，優雅停止後按平台政策強制回收，再回報清理結果；不停止 OBSERVED 外部服務。
 - 待完成獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。
 - `ensure`／`start` 可用 `--surface auto|managed|herdr` 與 `--herdr-session <name>` 指定落點；`--session` 僅標記 Agent 來源。auto 的降級原因見 `surface_fallback_reason`，CI 已設定時預設 managed。Herdr 探測完成不等於 Herdr 服務管理可用；在 adapter 啟動、查詢與安全停止能力完成並通過整合驗收前，正式 provider 維持不可用，明確 herdr 會回報 `SURFACE_UNAVAILABLE`。
+- 非 CI 的 auto 會以本次 client 指定的 Herdr 目標進行最多 500ms 的唯讀探測；連線成功但 adapter 未就緒時回 `provider_not_ready`，端點不存在、權限拒絕、逾時、不相容、CLI 缺失或 probe 繁忙時回對應的固定分類。原因不包含端點路徑或 Herdr 回應內容；明確 managed 與 auto+CI 不執行 Herdr 探測。
 
 先預覽明確 scope，再依使用者需求停止；名稱必須在 project／domain 中唯一，否則回報候選 ID：
 

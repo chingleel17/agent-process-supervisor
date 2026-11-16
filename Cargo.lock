@@ -32,6 +32,7 @@ dependencies = [
  "agent-proc-platform-posix",
  "agent-proc-platform-windows",
  "agent-proc-registry-sqlite",
+ "agent-proc-surface-herdr",
  "serde",
  "serde_json",
  "windows-sys",

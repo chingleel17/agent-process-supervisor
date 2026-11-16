@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use agent_proc_core::protocol::{EnsureRequest, SurfacePreference};
+use agent_proc_core::protocol::{EnsureRequest, HerdrTarget, SurfacePreference};
 use agent_proc_core::surface::{
     HostSurfaceProvider, OutputLimits, OutputSnapshot, SurfaceAvailability, SurfaceKind,
     SurfaceSpawn,
@@ -10,10 +10,15 @@ use agent_proc_core::surface::{
 use agent_proc_core::traits::SpawnRequest;
 use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
 use agent_proc_core::{CoreError, ErrorCode};
+use agent_proc_surface_herdr::{HerdrProbe, ProbeError};
 
 const CI_FALLBACK: &str = "ci_policy：CI 環境預設使用 managed surface";
 const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具備完整服務管理能力";
-const PROVIDER_UNAVAILABLE: &str = "provider_unavailable：Herdr provider 無法使用";
+
+/// 探測結果與 adapter 能力分離；測試可注入可用的 provider。
+pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
+    fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
@@ -22,7 +27,7 @@ pub struct Placement {
 }
 
 pub struct PlacementEngine {
-    herdr: Arc<dyn HostSurfaceProvider + Send + Sync>,
+    herdr: Arc<dyn HerdrPlacementProvider>,
 }
 
 impl Default for PlacementEngine {
@@ -32,7 +37,7 @@ impl Default for PlacementEngine {
 }
 
 impl PlacementEngine {
-    pub fn new(herdr: Arc<dyn HostSurfaceProvider + Send + Sync>) -> Self {
+    pub fn new(herdr: Arc<dyn HerdrPlacementProvider>) -> Self {
         Self { herdr }
     }
 
@@ -46,18 +51,16 @@ impl PlacementEngine {
                 kind: SurfaceKind::Managed,
                 fallback_reason: Some(CI_FALLBACK.into()),
             }),
-            preference => match self.herdr.availability() {
-                Ok(SurfaceAvailability {
-                    available: true, ..
-                }) => Ok(Placement {
+            preference => match self.herdr.availability_for(&request.herdr_target) {
+                Ok(true) => Ok(Placement {
                     kind: SurfaceKind::Herdr,
                     fallback_reason: None,
                 }),
                 result => {
-                    let reason = if result.is_err() {
-                        PROVIDER_UNAVAILABLE
-                    } else {
-                        PROVIDER_NOT_READY
+                    let reason = match result {
+                        Ok(false) => PROVIDER_NOT_READY,
+                        Err(error) => error.reason(),
+                        Ok(true) => unreachable!(),
                     };
                     if preference == SurfacePreference::Herdr {
                         Err(CoreError {
@@ -95,8 +98,70 @@ impl PlacementEngine {
     }
 }
 
+/// 正式探測使用 client 的目標；PendingAdapter 仍不提供服務管理能力。
+pub struct ProbedHerdr {
+    probe: HerdrProbe,
+}
+
+impl ProbedHerdr {
+    pub fn new(probe: HerdrProbe) -> Self {
+        Self { probe }
+    }
+
+    pub fn native() -> Self {
+        Self::new(HerdrProbe::native())
+    }
+}
+
+impl HerdrPlacementProvider for ProbedHerdr {
+    fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError> {
+        let report = self.probe.probe(target);
+        report.result.map(|_| report.availability.available)
+    }
+}
+
+impl HostSurfaceProvider for ProbedHerdr {
+    fn availability(&self) -> Result<SurfaceAvailability, CoreError> {
+        UnavailableHerdr.availability()
+    }
+
+    fn spawn(&self, request: &SpawnRequest) -> Result<SurfaceSpawn, CoreError> {
+        UnavailableHerdr.spawn(request)
+    }
+
+    fn read_output(
+        &self,
+        request: &SpawnRequest,
+        limits: OutputLimits,
+    ) -> Result<OutputSnapshot, CoreError> {
+        UnavailableHerdr.read_output(request, limits)
+    }
+
+    fn liveness(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<ProcessStatus, CoreError> {
+        UnavailableHerdr.liveness(boundary, identity)
+    }
+
+    fn terminate(
+        &self,
+        boundary: &BoundaryReference,
+        identity: &ProcessIdentity,
+    ) -> Result<(), CoreError> {
+        UnavailableHerdr.terminate(boundary, identity)
+    }
+}
+
 /// 6.4–6.7 整合驗收前，正式 provider 不得宣稱 available。
 pub struct UnavailableHerdr;
+
+impl HerdrPlacementProvider for UnavailableHerdr {
+    fn availability_for(&self, _: &HerdrTarget) -> Result<bool, ProbeError> {
+        Ok(false)
+    }
+}
 
 impl HostSurfaceProvider for UnavailableHerdr {
     fn availability(&self) -> Result<SurfaceAvailability, CoreError> {
@@ -137,6 +202,152 @@ fn unavailable() -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use agent_proc_core::protocol::LaunchMode;
+    use agent_proc_core::types::{ExecutionDomain, ProjectId};
+    use agent_proc_surface_herdr::{
+        Clock, EndpointResolver, PendingAdapter, SystemClock, Transport,
+    };
+
+    struct Resolver(Arc<AtomicUsize>);
+
+    impl EndpointResolver for Resolver {
+        fn resolve(
+            &self,
+            target: &HerdrTarget,
+            _: Instant,
+            _: &dyn Clock,
+        ) -> Result<String, ProbeError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            match target {
+                HerdrTarget::Endpoint(endpoint) => Ok(endpoint.clone()),
+                _ => panic!("只接受測試指定的端點"),
+            }
+        }
+    }
+
+    struct TransportFixture {
+        calls: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    impl Transport for TransportFixture {
+        fn exchange(
+            &self,
+            endpoint: &str,
+            request: &[u8],
+            _: Instant,
+            _: &dyn Clock,
+        ) -> Result<Vec<u8>, ProbeError> {
+            assert_eq!(endpoint, "isolated-endpoint");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            let value: serde_json::Value = serde_json::from_slice(request).unwrap();
+            match value["method"].as_str() {
+                Some("ping") => Ok(b"{\"id\":\"probe:ping\",\"result\":{\"type\":\"pong\"}}\n".to_vec()),
+                Some("session.snapshot") => Ok(b"{\"id\":\"probe:snapshot\",\"result\":{\"type\":\"session_snapshot\",\"snapshot\":{\"version\":\"test\",\"protocol\":22}}}\n".to_vec()),
+                _ => panic!("不可呼叫非唯讀探測方法"),
+            }
+        }
+    }
+
+    fn fixture(delay: Duration) -> (PlacementEngine, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let probe = HerdrProbe::new(
+            Arc::new(Resolver(resolves.clone())),
+            Arc::new(TransportFixture {
+                calls: exchanges.clone(),
+                delay,
+            }),
+            Arc::new(SystemClock),
+            Arc::new(PendingAdapter),
+        );
+        (
+            PlacementEngine::new(Arc::new(ProbedHerdr::new(probe))),
+            resolves,
+            exchanges,
+        )
+    }
+
+    fn request(surface: SurfacePreference, ci: bool) -> EnsureRequest {
+        EnsureRequest {
+            project: ProjectId("project".into()),
+            project_root: "project".into(),
+            domain: ExecutionDomain("local".into()),
+            service_name: "test".into(),
+            argv: vec!["test".into()],
+            cwd: "project".into(),
+            declared_port: None,
+            surface,
+            create_workspace: false,
+            session_id: None,
+            ci,
+            herdr_target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+            mode: LaunchMode::Ensure,
+            readiness_timeout_ms: 0,
+        }
+    }
+
+    #[test]
+    fn managed_and_ci_do_not_resolve_or_exchange() {
+        let (engine, resolves, exchanges) = fixture(Duration::ZERO);
+        let managed = engine
+            .select(&request(SurfacePreference::Managed, false))
+            .unwrap();
+        let ci = engine
+            .select(&request(SurfacePreference::Auto, true))
+            .unwrap();
+        assert_eq!(managed.fallback_reason, None);
+        assert!(ci.fallback_reason.unwrap().starts_with("ci_policy"));
+        assert_eq!(resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn successful_read_only_probe_still_falls_back_to_managed() {
+        let (engine, resolves, exchanges) = fixture(Duration::ZERO);
+        let placement = engine
+            .select(&request(SurfacePreference::Auto, false))
+            .unwrap();
+        assert_eq!(placement.kind, SurfaceKind::Managed);
+        assert!(
+            placement
+                .fallback_reason
+                .unwrap()
+                .starts_with("provider_not_ready")
+        );
+        assert_eq!(resolves.load(Ordering::SeqCst), 1);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+        let error = engine
+            .select(&request(SurfacePreference::Herdr, false))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::SurfaceUnavailable);
+        assert!(error.message.starts_with("provider_not_ready"));
+    }
+
+    #[test]
+    fn probe_timeout_and_busy_are_bounded_for_placement() {
+        let (engine, _, exchanges) = fixture(Duration::from_millis(750));
+        let started = Instant::now();
+        let placement = engine
+            .select(&request(SurfacePreference::Auto, false))
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(650));
+        assert!(
+            placement
+                .fallback_reason
+                .unwrap()
+                .starts_with("probe_timeout")
+        );
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        let next = engine
+            .select(&request(SurfacePreference::Auto, false))
+            .unwrap();
+        assert!(next.fallback_reason.unwrap().starts_with("probe_busy"));
+    }
 
     #[test]
     fn production_provider_is_unavailable_even_without_probe() {

@@ -33,8 +33,9 @@ use agent_proc_core::types::{
 use agent_proc_daemon::coordinator::{
     Clock, Coordinator, HealthProbe, PortProbe, ScopeIdGenerator,
 };
-use agent_proc_daemon::placement::PlacementEngine;
+use agent_proc_daemon::placement::{HerdrPlacementProvider, PlacementEngine};
 use agent_proc_daemon::stub_backend::StubBackend;
+use agent_proc_surface_herdr::ProbeError;
 
 #[derive(Default)]
 struct MemoryRegistry {
@@ -436,6 +437,8 @@ struct TestHerdr {
     available: bool,
     probes: AtomicUsize,
     spawns: AtomicUsize,
+    targets: Mutex<Vec<HerdrTarget>>,
+    error: Mutex<Option<ProbeError>>,
 }
 
 impl TestHerdr {
@@ -445,13 +448,25 @@ impl TestHerdr {
             available,
             probes: AtomicUsize::new(0),
             spawns: AtomicUsize::new(0),
+            targets: Mutex::new(Vec::new()),
+            error: Mutex::new(None),
+        }
+    }
+}
+
+impl HerdrPlacementProvider for TestHerdr {
+    fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError> {
+        self.targets.lock().unwrap().push(target.clone());
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        match *self.error.lock().unwrap() {
+            Some(error) => Err(error),
+            None => Ok(self.available),
         }
     }
 }
 
 impl HostSurfaceProvider for TestHerdr {
     fn availability(&self) -> Result<SurfaceAvailability, CoreError> {
-        self.probes.fetch_add(1, Ordering::SeqCst);
         Ok(SurfaceAvailability {
             available: self.available,
             reason: (!self.available).then(|| "provider_not_ready".into()),
@@ -657,6 +672,7 @@ fn managed_and_auto_ci_skip_provider_even_with_opposite_daemon_environment() {
     );
     assert_eq!(provider.probes.load(Ordering::SeqCst), 0);
     assert_eq!(provider.spawns.load(Ordering::SeqCst), 0);
+    assert!(provider.targets.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -665,6 +681,7 @@ fn auto_non_ci_queries_provider_without_tty_policy() {
     let mut request = fixture.request("auto-no-tty");
     request.surface = SurfacePreference::Auto;
     request.ci = false;
+    request.herdr_target = HerdrTarget::Session("client-only".into());
     let response = result(fixture.ensure(request));
     assert_eq!(response.scope.host_surface, "managed");
     assert!(
@@ -689,6 +706,61 @@ fn auto_non_ci_queries_provider_without_tty_policy() {
         .unwrap()
         .unwrap();
     assert_eq!(launch.surface.kind, SurfaceKind::Managed);
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .targets
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[HerdrTarget::Session("client-only".into())]
+    );
+}
+
+#[test]
+fn probe_errors_have_distinct_redacted_fallback_and_explicit_failure() {
+    for error in [
+        ProbeError::NotFound,
+        ProbeError::PermissionDenied,
+        ProbeError::Timeout,
+        ProbeError::Incompatible,
+        ProbeError::CliNotFound,
+        ProbeError::Busy,
+        ProbeError::Discovery,
+        ProbeError::InvalidResponse,
+        ProbeError::Io,
+    ] {
+        let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(false));
+        let provider = fixture.herdr.as_ref().unwrap();
+        *provider.error.lock().unwrap() = Some(error);
+        let mut request = fixture.request("error-auto");
+        request.surface = SurfacePreference::Auto;
+        request.herdr_target = HerdrTarget::Endpoint("private-endpoint".into());
+        let response = result(fixture.ensure(request.clone()));
+        assert_eq!(response.scope.host_surface, "managed");
+        assert_eq!(
+            response.surface_fallback_reason.as_deref(),
+            Some(error.reason())
+        );
+        assert!(!error.reason().contains("private-endpoint"));
+
+        request.service_name = "error-explicit".into();
+        request.surface = SurfacePreference::Herdr;
+        let response = fixture.ensure(request);
+        assert!(
+            matches!(response, Response::Error { code: ErrorCode::SurfaceUnavailable, message, .. } if message == error.reason())
+        );
+        assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            provider.targets.lock().unwrap().as_slice(),
+            &[
+                HerdrTarget::Endpoint("private-endpoint".into()),
+                HerdrTarget::Endpoint("private-endpoint".into())
+            ]
+        );
+    }
 }
 
 #[test]
@@ -805,6 +877,16 @@ fn reused_scope_retains_surface_without_auto_placement_reason_or_probe() {
             .probes
             .load(Ordering::SeqCst),
         0
+    );
+    assert!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .targets
+            .lock()
+            .unwrap()
+            .is_empty()
     );
 }
 
