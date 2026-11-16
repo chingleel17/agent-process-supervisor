@@ -10,6 +10,11 @@ use agent_proc_core::protocol::HerdrTarget;
 use agent_proc_core::surface::SurfaceAvailability;
 use serde_json::{Value, json};
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -127,11 +132,15 @@ impl EndpointResolver for CliResolver {
         if clock.now() >= deadline {
             return Err(ProbeError::Timeout);
         }
-        let mut child = Command::new("herdr")
+        let mut command = Command::new("herdr");
+        command
             .args(["session", "list", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let mut child = command
             .spawn()
             .map_err(|error| classify_cli_spawn(&error))?;
         let mut stdout = child.stdout.take().ok_or(ProbeError::Discovery)?;
@@ -310,8 +319,9 @@ impl HerdrProbe {
                 )
             }))
             .unwrap_or(Err(ProbeError::Io));
-            let _ = sender.send(result);
             worker_done.store(true, Ordering::Release);
+            // 完成旗標必須先於結果可見，避免下一次探測誤判為仍在清理。
+            let _ = sender.send(result);
         });
         *pending = Some(done);
         drop(pending);
