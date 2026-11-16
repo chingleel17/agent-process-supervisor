@@ -8,6 +8,7 @@ agent-proc-core = { path = "../core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 agent-proc-registry-sqlite = { path = "../registry-sqlite" }
+agent-proc-surface-herdr = { version = "0.1.0", path = "../surface-herdr" }
 
 [target."cfg(unix)".dependencies]
 agent-proc-platform-posix = { path = "../platform-posix" }

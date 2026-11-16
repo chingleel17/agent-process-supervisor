@@ -404,7 +404,9 @@ pub fn build_handler(
             Arc::new(SystemClock),
             Arc::new(SystemScopeIds::default()),
         )
-        .with_placement(crate::placement::PlacementEngine::default()),
+        .with_placement(crate::placement::PlacementEngine::new(Arc::new(
+            crate::placement::ProbedHerdr::native(),
+        ))),
     ))
 }
 

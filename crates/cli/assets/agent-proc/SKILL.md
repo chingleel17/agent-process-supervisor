@@ -33,6 +33,8 @@ agent-proc ensure frontend --project "<project-root>" --cwd "<service-directory>
 
 `ensure`／`start` 可指定 `--surface auto|managed|herdr` 與 `--herdr-session <name>`；`--session` 只作為 Agent 來源標籤，不能代替 Herdr session。Herdr 目標優先序為 `--herdr-session`、`HERDR_SOCKET_PATH`、`HERDR_SESSION`、default。CI 變數已設定時 auto 預設 managed；`surface_fallback_reason` 有值時，應向使用者說明降級原因。正式 Herdr 服務管理尚未就緒，明確 herdr 可能回 `SURFACE_UNAVAILABLE`。
 
+非 CI 的 auto 會唯讀探測本次 client 的 Herdr 目標；降級原因以固定分類區分 `provider_not_ready`、`endpoint_not_found`、`permission_denied`、`probe_timeout`、`incompatible`、`cli_not_found` 與 `probe_busy` 等狀態。明確 managed 及 auto+CI 不探測；勿依 ping 成功推論 Herdr 程序管理已可使用。
+
 - STARTED：檢查 readiness_pending；尚未就緒不能聲稱服務已可使用。
 - REUSED_EXISTING：使用回傳的 actual_port，未啟動第二個程序。
 - REUSED_UNHEALTHY：取得診斷與日誌，向使用者說明，不自行重啟。
