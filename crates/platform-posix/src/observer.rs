@@ -224,6 +224,11 @@ mod platform {
     // 來源：Apple XNU bsd/sys/proc_info.h、bsd/sys/sysctl.h。
     const KERN_PROCARGS2: c_int = 49;
     const PROC_PIDLISTFDS: c_int = 1;
+    const PROC_PIDTBSDINFO: c_int = 3;
+    /// LP64 的 sizeof(struct proc_bsdinfo)，最後欄位為 pbi_start_tvusec。
+    const PROC_BSDINFO_SIZE: usize = 136;
+    /// bsd/sys/proc.h 的 SZOMB。
+    const SZOMB: u32 = 5;
     const PROC_PIDFDSOCKETINFO: c_int = 3;
     const PROX_FDTYPE_SOCKET: u32 = 2;
     const SOCKINFO_TCP: c_int = 2;
@@ -562,29 +567,36 @@ mod platform {
             )
         };
         if read < size as i32 {
-            return Err(match io::Error::last_os_error().kind() {
-                io::ErrorKind::PermissionDenied => MissingReason::AccessDenied,
-                io::ErrorKind::NotFound => MissingReason::ProcessExited,
+            // ESRCH 在 Rust 不屬於 ErrorKind::NotFound，須依 errno 判斷程序已結束。
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(libc::EPERM | libc::EACCES | libc::ESRCH | libc::ENOENT) => reason(error),
                 _ => MissingReason::Unavailable("libproc 查詢失敗或資料不完整".into()),
             });
         }
         Ok(buffer)
     }
 
-    pub fn observe(pid: u32) -> ProcessEvidence {
+    /// proc_bsdinfo 的 pbi_status 位於 offset 4；SZOMB 表示程序已結束、僅待回收。
+    fn bsd_start_time(info: &[u8]) -> Evidence<u64> {
+        if u32::from_ne_bytes(info[4..8].try_into().unwrap()) == SZOMB {
+            return Evidence::Missing(MissingReason::ProcessExited);
+        }
         // proc_bsdinfo: pbi_start_tvsec/usec 在 LP64 的 offset 120/128。
-        let start_time = match read_info(pid, 3, 136) {
-            Ok(info) => {
-                let seconds = u64::from_ne_bytes(info[120..128].try_into().unwrap());
-                let micros = u64::from_ne_bytes(info[128..136].try_into().unwrap());
-                seconds
-                    .checked_mul(1_000_000)
-                    .and_then(|time| time.checked_add(micros))
-                    .map_or(
-                        Evidence::Missing(MissingReason::Unavailable("啟動時間無效".into())),
-                        Evidence::Present,
-                    )
-            }
+        let seconds = u64::from_ne_bytes(info[120..128].try_into().unwrap());
+        let micros = u64::from_ne_bytes(info[128..136].try_into().unwrap());
+        seconds
+            .checked_mul(1_000_000)
+            .and_then(|time| time.checked_add(micros))
+            .map_or(
+                Evidence::Missing(MissingReason::Unavailable("啟動時間無效".into())),
+                Evidence::Present,
+            )
+    }
+
+    pub fn observe(pid: u32) -> ProcessEvidence {
+        let start_time = match read_info(pid, PROC_PIDTBSDINFO, PROC_BSDINFO_SIZE) {
+            Ok(info) => bsd_start_time(&info),
             Err(why) => Evidence::Missing(why),
         };
         // proc_vnodepathinfo.pvi_cdir.vip_path：offset 152，MAXPATHLEN 1024。
@@ -619,6 +631,32 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn zombie_bsdinfo_is_exited_and_live_bsdinfo_keeps_start_time() {
+            let mut info = vec![0u8; PROC_BSDINFO_SIZE];
+            info[120..128].copy_from_slice(&7u64.to_ne_bytes());
+            info[128..136].copy_from_slice(&5u64.to_ne_bytes());
+            info[4..8].copy_from_slice(&2u32.to_ne_bytes());
+            assert_eq!(bsd_start_time(&info), Evidence::Present(7_000_005));
+            info[4..8].copy_from_slice(&SZOMB.to_ne_bytes());
+            assert_eq!(
+                bsd_start_time(&info),
+                Evidence::Missing(MissingReason::ProcessExited)
+            );
+        }
+
+        #[test]
+        fn vanished_pid_is_reported_as_exited() {
+            // 子程序結束並由 wait 回收後，該 PID 對 libproc 回 ESRCH。
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            assert_eq!(
+                observe(pid).start_time,
+                Evidence::Missing(MissingReason::ProcessExited)
+            );
+        }
 
         #[test]
         fn argv_stops_before_environment_and_preserves_empty_argument() {
