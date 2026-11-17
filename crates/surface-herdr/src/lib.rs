@@ -15,10 +15,25 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+mod label;
+mod launch;
+mod quoting;
+mod selection;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+pub use label::workspace_label;
+pub use launch::{
+    ForegroundProcess, HERDR_LAUNCH_TIMEOUT, LaunchError, LaunchLocation, LaunchOutcome,
+    LaunchRequest, PendingResource,
+};
+pub use quoting::{QuoteError, encode_pwsh_argv};
+pub use selection::{
+    CwdResolver, OsCwdResolver, PaneInfo, WorkspaceDecision, WorkspaceInfo, WorkspaceIssue,
+    WorkspaceSnapshot, select_workspace,
+};
 
 pub const HERDR_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 pub const MAX_HERDR_LINE_BYTES: usize = 1024 * 1024;
@@ -72,6 +87,10 @@ fn classify_cli_spawn(error: &std::io::Error) -> ProbeError {
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 pub struct SystemClock;
@@ -241,6 +260,7 @@ pub struct HerdrProbe {
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
     readiness: Arc<dyn AdapterReadiness>,
+    cwd_resolver: Arc<dyn CwdResolver>,
     pending: Mutex<Option<Arc<AtomicBool>>>,
 }
 
@@ -256,6 +276,7 @@ impl HerdrProbe {
             transport,
             clock,
             readiness,
+            cwd_resolver: Arc::new(OsCwdResolver),
             pending: Mutex::new(None),
         }
     }
@@ -267,6 +288,12 @@ impl HerdrProbe {
             Arc::new(SystemClock),
             Arc::new(PendingAdapter),
         )
+    }
+
+    /// 可注入 canonical cwd 解析器，測試不依賴使用者檔案系統。
+    pub fn with_cwd_resolver(mut self, resolver: Arc<dyn CwdResolver>) -> Self {
+        self.cwd_resolver = resolver;
+        self
     }
 
     /// 此結果可供 HostSurfaceProvider::availability 使用，不授予 spawn 能力。
@@ -344,13 +371,22 @@ fn probe_inner(
     deadline: Instant,
 ) -> Result<ProbeSuccess, ProbeError> {
     let endpoint = resolver.resolve(target, deadline, clock)?;
-    let ping = request(transport, &endpoint, "probe:ping", "ping", deadline, clock)?;
+    probe_at_endpoint(&endpoint, transport, clock, deadline)
+}
+
+fn probe_at_endpoint(
+    endpoint: &str,
+    transport: &dyn Transport,
+    clock: &dyn Clock,
+    deadline: Instant,
+) -> Result<ProbeSuccess, ProbeError> {
+    let ping = request(transport, endpoint, "probe:ping", "ping", deadline, clock)?;
     if ping["type"].as_str() != Some("pong") {
         return Err(ProbeError::Incompatible);
     }
     let snapshot = request(
         transport,
-        &endpoint,
+        endpoint,
         "probe:snapshot",
         "session.snapshot",
         deadline,
@@ -380,10 +416,22 @@ fn request(
     deadline: Instant,
     clock: &dyn Clock,
 ) -> Result<Value, ProbeError> {
+    request_params(transport, endpoint, id, method, json!({}), deadline, clock)
+}
+
+fn request_params(
+    transport: &dyn Transport,
+    endpoint: &str,
+    id: &str,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    clock: &dyn Clock,
+) -> Result<Value, ProbeError> {
     if clock.now() >= deadline {
         return Err(ProbeError::Timeout);
     }
-    let mut bytes = serde_json::to_vec(&json!({"id": id, "method": method, "params": {}}))
+    let mut bytes = serde_json::to_vec(&json!({"id": id, "method": method, "params": params}))
         .map_err(|_| ProbeError::InvalidResponse)?;
     bytes.push(b'\n');
     let response = transport.exchange(endpoint, &bytes, deadline, clock)?;

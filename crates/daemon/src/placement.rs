@@ -9,8 +9,8 @@ use agent_proc_core::surface::{
 };
 use agent_proc_core::traits::SpawnRequest;
 use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
-use agent_proc_core::{CoreError, ErrorCode};
-use agent_proc_surface_herdr::{HerdrProbe, ProbeError};
+use agent_proc_core::{CoreError, ErrorCode, ProjectId};
+use agent_proc_surface_herdr::{HerdrProbe, LaunchError, LaunchOutcome, ProbeError};
 
 const CI_FALLBACK: &str = "ci_policy：CI 環境預設使用 managed surface";
 const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具備完整服務管理能力";
@@ -18,6 +18,19 @@ const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具�
 /// 探測結果與 adapter 能力分離；測試可注入可用的 provider。
 pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
     fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError>;
+
+    fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
+        LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
+    }
+}
+
+/// daemon 內部上下文，絕不以 Agent 來源標籤取代 HerdrTarget。
+pub struct HerdrLaunchContext {
+    pub target: HerdrTarget,
+    pub project: ProjectId,
+    pub create_workspace: bool,
+    pub argv: Vec<String>,
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +102,10 @@ impl PlacementEngine {
         Ok(spawned)
     }
 
+    pub fn launch_herdr(&self, context: &HerdrLaunchContext) -> LaunchOutcome {
+        self.herdr.launch(context)
+    }
+
     pub fn terminate_herdr(
         &self,
         boundary: &BoundaryReference,
@@ -117,6 +134,11 @@ impl HerdrPlacementProvider for ProbedHerdr {
     fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError> {
         let report = self.probe.probe(target);
         report.result.map(|_| report.availability.available)
+    }
+
+    // pane.process_info 不含可信 pwsh 版本；正式 adapter 在 6.7 前不可寫入。
+    fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
+        LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     }
 }
 
@@ -360,4 +382,20 @@ mod tests {
                 .starts_with("provider_not_ready")
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_provider_refuses_launch_without_trusted_shell_version() {
+    let context = HerdrLaunchContext {
+        target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+        project: ProjectId("project".into()),
+        create_workspace: true,
+        argv: vec!["node".into(), "app.js".into()],
+        cwd: "project".into(),
+    };
+    assert!(matches!(
+        ProbedHerdr::native().launch(&context),
+        LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
+    ));
 }

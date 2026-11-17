@@ -30,7 +30,10 @@ use agent_proc_core::types::{
 };
 
 use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
-use crate::placement::{Placement, PlacementEngine};
+use crate::placement::{HerdrLaunchContext, Placement, PlacementEngine};
+use agent_proc_surface_herdr::{
+    ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, PendingResource, WorkspaceIssue,
+};
 
 #[path = "stop.rs"]
 mod stop;
@@ -80,6 +83,7 @@ pub struct Coordinator {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn ScopeIdGenerator>,
     placement: PlacementEngine,
+    herdr_pending: Mutex<HashMap<ServiceKey, PendingResource>>,
     log_root: PathBuf,
     locks: Mutex<HashMap<ServiceKey, Weak<Mutex<()>>>>,
     readiness: Mutex<HashMap<ScopeId, ReadinessResult>>,
@@ -112,6 +116,7 @@ impl Coordinator {
             clock,
             ids,
             placement: PlacementEngine::default(),
+            herdr_pending: Mutex::new(HashMap::new()),
             log_root,
             locks: Mutex::new(HashMap::new()),
             readiness: Mutex::new(HashMap::new()),
@@ -194,6 +199,17 @@ impl Coordinator {
         request: &EnsureRequest,
         key: &ServiceKey,
     ) -> Result<Response, CoreError> {
+        if self
+            .herdr_pending
+            .lock()
+            .map_err(lock_error)?
+            .contains_key(key)
+        {
+            return Err(error(
+                ErrorCode::IdentityUnverified,
+                "Herdr 上次啟動狀態未驗證，不得重複啟動",
+            ));
+        }
         // 明確要求 Herdr 必須先驗證 provider；auto 則在重用流程之後才決定落點。
         let explicit_herdr = if request.surface == SurfacePreference::Herdr {
             Some(self.placement.select(request)?)
@@ -321,21 +337,91 @@ impl Coordinator {
         request: &EnsureRequest,
         key: &ServiceKey,
         fingerprint: String,
-        placement: Placement,
+        mut placement: Placement,
     ) -> Result<Response, CoreError> {
         let mut scope = self.new_summary(key, request, Ownership::Managed);
+        let herdr = if placement.kind == SurfaceKind::Herdr {
+            let context = HerdrLaunchContext {
+                target: request.herdr_target.clone(),
+                project: request.project.clone(),
+                create_workspace: request.create_workspace,
+                argv: request.argv.clone(),
+                cwd: request.cwd.clone(),
+            };
+            match self.placement.launch_herdr(&context) {
+                LaunchOutcome::SafeFallback(reason)
+                    if request.surface == SurfacePreference::Auto =>
+                {
+                    placement.kind = SurfaceKind::Managed;
+                    placement.fallback_reason = Some(herdr_reason(reason).into());
+                    None
+                }
+                LaunchOutcome::SafeFallback(reason) => {
+                    return Err(error(ErrorCode::SurfaceUnavailable, herdr_reason(reason)));
+                }
+                LaunchOutcome::CreatedUnsubmitted { resource, .. } => {
+                    let _ = self.record_uncertain(&mut scope, request, &fingerprint, &resource);
+                    return Err(error(
+                        ErrorCode::IdentityUnverified,
+                        "Herdr pane 可能已建立，命令未確認提交；不可自動重試",
+                    ));
+                }
+                LaunchOutcome::SubmittedUnconfirmed { location, .. } => {
+                    let _ = self.record_uncertain(
+                        &mut scope,
+                        request,
+                        &fingerprint,
+                        &PendingResource::from(&location),
+                    );
+                    return Err(error(
+                        ErrorCode::IdentityUnverified,
+                        "Herdr 命令可能已排入佇列，身分未驗證；不可自動重試",
+                    ));
+                }
+                LaunchOutcome::Candidate {
+                    location,
+                    foreground,
+                    ..
+                } => {
+                    let Some(identity) = self.verify_herdr_candidate(request, &foreground) else {
+                        let _ = self.record_uncertain(
+                            &mut scope,
+                            request,
+                            &fingerprint,
+                            &PendingResource::from(&location),
+                        );
+                        return Err(error(
+                            ErrorCode::IdentityUnverified,
+                            "Herdr 前景程序身分不足或不唯一；不可自動重試",
+                        ));
+                    };
+                    Some((location, identity))
+                }
+            }
+        } else {
+            None
+        };
+        let herdr_resource = herdr
+            .as_ref()
+            .map(|(location, _)| PendingResource::from(location));
         scope.host_surface = match placement.kind {
             SurfaceKind::Managed => "managed",
             SurfaceKind::Herdr => "herdr",
         }
         .into();
-        let directory = self.log_root.join(&scope.scope_id.0);
-        fs::create_dir_all(&directory).map_err(io_error)?;
-        let path = directory.join(format!(
-            "{}.log",
-            self.clock.now().replace(['/', ':', '\\'], "-")
-        ));
-        let log_path = path.to_string_lossy().into_owned();
+        let log_path = if placement.kind == SurfaceKind::Managed {
+            let directory = self.log_root.join(&scope.scope_id.0);
+            fs::create_dir_all(&directory).map_err(io_error)?;
+            directory
+                .join(format!(
+                    "{}.log",
+                    self.clock.now().replace(['/', ':', '\\'], "-")
+                ))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
         let spawn_request = SpawnRequest {
             service_key: key.clone(),
             argv: request.argv.clone(),
@@ -351,7 +437,19 @@ impl Coordinator {
                         process,
                     })
             }
-            SurfaceKind::Herdr => self.placement.spawn_herdr(&spawn_request),
+            SurfaceKind::Herdr => {
+                let (location, identity) = herdr.expect("已驗證 Herdr 候選");
+                Ok(SurfaceSpawn {
+                    process: agent_proc_core::traits::SpawnedProcess {
+                        identity,
+                        boundary: BoundaryReference::HerdrPane {
+                            scope_id: scope.scope_id.0.clone(),
+                        },
+                        boundary_quality: BoundaryQuality::Degraded,
+                    },
+                    surface: self.herdr_reference(request, &location),
+                })
+            }
         };
         let SurfaceSpawn {
             process,
@@ -382,7 +480,7 @@ impl Coordinator {
             scope_id: scope.scope_id.clone(),
             argv_redacted: redact_argv(&request.argv),
             cwd: request.cwd.clone(),
-            log_path: Some(log_path),
+            log_path: (placement.kind == SurfaceKind::Managed).then_some(log_path),
             root_pid: Some(process.identity.pid),
             surface: reference,
         };
@@ -414,15 +512,49 @@ impl Coordinator {
                     }
                 }
             }
-            scope.process_status = ProcessStatus::Failed;
+            scope.process_status = if placement.kind == SurfaceKind::Herdr {
+                ProcessStatus::Unknown
+            } else {
+                ProcessStatus::Failed
+            };
             scope.boundary_verified = false;
             let _ = self.registry.save(&scope);
-            return Err(cause);
+            if let Some(resource) = herdr_resource {
+                self.herdr_pending
+                    .lock()
+                    .map_err(lock_error)?
+                    .insert(key.clone(), resource);
+            }
+            return Err(if placement.kind == SurfaceKind::Herdr {
+                error(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 服務可能已啟動但登錄未完成；不可自動重試",
+                )
+            } else {
+                cause
+            });
         }
-        let timeout = Duration::from_millis(request.readiness_timeout_ms);
-        let readiness = self.check_readiness(&mut scope, true, timeout);
+        let readiness = if placement.kind == SurfaceKind::Herdr {
+            scope.readiness = Readiness::Unknown;
+            Ok(EnsureResult::Started)
+        } else {
+            self.check_readiness(
+                &mut scope,
+                true,
+                Duration::from_millis(request.readiness_timeout_ms),
+            )
+        };
         scope.process_status = ProcessStatus::Running;
-        self.registry.save(&scope)?;
+        if let Err(cause) = self.registry.save(&scope) {
+            return Err(if placement.kind == SurfaceKind::Herdr {
+                error(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 服務可能已啟動但登錄未完成；不可自動重試",
+                )
+            } else {
+                cause
+            });
+        }
         readiness?;
         let pending = scope.readiness == Readiness::Pending;
         let mut response = ensured(scope, EnsureResult::Started, true, pending);
@@ -432,6 +564,123 @@ impl Coordinator {
         Ok(response)
     }
 
+    fn herdr_reference(
+        &self,
+        request: &EnsureRequest,
+        location: &LaunchLocation,
+    ) -> SurfaceReference {
+        SurfaceReference {
+            kind: SurfaceKind::Herdr,
+            workspace_id: Some(location.workspace_id.clone()),
+            pane_id: Some(location.pane_id.clone()),
+            boundary_quality: BoundaryQuality::Degraded,
+            tab_id: Some(location.tab_id.clone()),
+            terminal_id: Some(location.terminal_id.clone()),
+            herdr_target: Some(request.herdr_target.clone()),
+            created_workspace: location.created_workspace,
+            created_pane: location.created_pane,
+        }
+    }
+
+    fn record_uncertain(
+        &self,
+        scope: &mut ScopeSummary,
+        request: &EnsureRequest,
+        fingerprint: &str,
+        resource: &PendingResource,
+    ) -> Result<(), CoreError> {
+        self.herdr_pending
+            .lock()
+            .map_err(lock_error)?
+            .insert(scope.service_key.clone(), resource.clone());
+        scope.host_surface = "herdr".into();
+        scope.process_status = ProcessStatus::Unknown;
+        scope.boundary_quality = BoundaryQuality::Degraded;
+        scope.boundary_verified = false;
+        scope.boundary_reference = Some(BoundaryReference::HerdrPane {
+            scope_id: scope.scope_id.0.clone(),
+        });
+        let reference = SurfaceReference {
+            kind: SurfaceKind::Herdr,
+            workspace_id: resource.workspace_id.clone(),
+            pane_id: resource.pane_id.clone(),
+            boundary_quality: BoundaryQuality::Degraded,
+            tab_id: resource.tab_id.clone(),
+            terminal_id: resource.terminal_id.clone(),
+            herdr_target: Some(request.herdr_target.clone()),
+            created_workspace: resource.created_workspace && resource.workspace_id.is_some(),
+            created_pane: resource.pane_creation_attempted && resource.pane_id.is_some(),
+        };
+        self.registry.create(&ScopeRecord {
+            summary: scope.clone(),
+            argv_fingerprint: fingerprint.into(),
+            pid_start_time: None,
+        })?;
+        self.registry.save_launch(&ScopeLaunch {
+            scope_id: scope.scope_id.clone(),
+            argv_redacted: redact_argv(&request.argv),
+            cwd: request.cwd.clone(),
+            log_path: None,
+            root_pid: None,
+            surface: reference,
+        })?;
+        self.event(
+            &scope.scope_id,
+            "herdr_identity_unverified",
+            "Herdr 建立或命令提交狀態不確定；不可自動重試",
+        )
+    }
+
+    fn verify_herdr_candidate(
+        &self,
+        request: &EnsureRequest,
+        foreground: &[ForegroundProcess],
+    ) -> Option<ProcessIdentity> {
+        let cwd = self.paths.canonicalize(Path::new(&request.cwd)).ok()?;
+        let mut matches = foreground.iter().filter_map(|candidate| {
+            if candidate
+                .argv
+                .as_ref()
+                .is_some_and(|argv| argv != &request.argv)
+                || candidate.cwd.as_deref().is_some_and(|path| {
+                    self.paths.canonicalize(Path::new(path)).ok().as_deref() != Some(cwd.as_path())
+                })
+            {
+                return None;
+            }
+            let evidence = self.observer.observe(&request.domain, candidate.pid);
+            let (
+                Evidence::Present(pid),
+                Evidence::Present(start_time),
+                Evidence::Present(argv),
+                Evidence::Present(path),
+            ) = (
+                evidence.pid,
+                evidence.start_time,
+                evidence.argv,
+                evidence.cwd,
+            )
+            else {
+                return None;
+            };
+            if pid != candidate.pid
+                || argv != request.argv
+                || self.paths.canonicalize(Path::new(&path)).ok()? != cwd
+            {
+                return None;
+            }
+            let identity = ProcessIdentity {
+                domain: request.domain.clone(),
+                pid,
+                start_time,
+            };
+            (self.observer.inspect(&request.domain, pid).ok()? == Some(identity.clone()))
+                .then_some(identity)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     /// 身分與邊界確認先於 readiness；不明狀態不得視為存活。
     fn verify(
         &self,
@@ -439,6 +688,7 @@ impl Coordinator {
     ) -> Result<(bool, Option<ProcessIdentity>), CoreError> {
         let scope = &mut record.summary;
         let launch = self.registry.get_launch(&scope.scope_id)?;
+        let herdr_launch_missing = scope.host_surface == "herdr" && launch.is_none();
         let identity = match (
             launch.and_then(|launch| launch.root_pid),
             record.pid_start_time,
@@ -451,7 +701,8 @@ impl Coordinator {
             _ => None,
         };
         let mut alive = false;
-        let mut unknown = false;
+        let mut unknown =
+            scope.host_surface == "herdr" && identity.is_none() || herdr_launch_missing;
         if let Some(identity) = &identity {
             if scope.ownership == Ownership::Observed {
                 alive = self
@@ -460,6 +711,26 @@ impl Coordinator {
                     .as_ref()
                     == Some(identity)
                     && self.verify_observed(&scope.service_key, &record.argv_fingerprint, identity);
+            } else if herdr_launch_missing {
+                unknown = true;
+            } else if matches!(
+                scope.boundary_reference,
+                Some(BoundaryReference::HerdrPane { .. })
+            ) {
+                // 6.6 前僅以作業系統證據保守確認 root；不得用平台 backend 停止 Herdr pane。
+                let evidence = self
+                    .observer
+                    .observe(&scope.service_key.domain, identity.pid);
+                if let (Evidence::Present(start), Evidence::Present(argv)) =
+                    (evidence.start_time, evidence.argv)
+                {
+                    alive = start == identity.start_time
+                        && fingerprint_argv(&argv, windows_domain(&scope.service_key))
+                            == record.argv_fingerprint;
+                }
+                if !alive {
+                    unknown = true;
+                }
             } else if let Some(boundary) = &scope.boundary_reference {
                 // root 可先退出；由 backend 的完整邊界證據判斷後代，不只查 root PID。
                 // 狀態不明時不可視為已退出，交由呼叫端決定拒絕或僅更新顯示。
@@ -544,6 +815,11 @@ impl Coordinator {
         wait: bool,
         timeout: Duration,
     ) -> Result<EnsureResult, CoreError> {
+        if scope.host_surface == "herdr" {
+            // 6.5 前不能以 pane 或後端程序邊界推導 Herdr 的 port readiness。
+            scope.readiness = Readiness::Unknown;
+            return Ok(EnsureResult::ReusedExisting);
+        }
         let Some(declared) = scope.declared_port else {
             scope.readiness = Readiness::Unknown;
             self.readiness
@@ -565,7 +841,9 @@ impl Coordinator {
             });
         loop {
             let members = match (scope.boundary_reference.as_ref(), identity.as_ref()) {
-                (Some(boundary), Some(identity)) if scope.ownership == Ownership::Managed => {
+                (Some(boundary), Some(identity))
+                    if scope.ownership == Ownership::Managed && scope.host_surface == "managed" =>
+                {
                     self.backend.members(boundary, identity)?
                 }
                 (_, Some(identity)) => vec![identity.clone()],
@@ -805,7 +1083,10 @@ impl Coordinator {
                 start_time,
             });
         let identities = match (record.summary.boundary_reference.as_ref(), root_identity) {
-            (Some(boundary), Some(identity)) if record.summary.ownership == Ownership::Managed => {
+            (Some(boundary), Some(identity))
+                if record.summary.ownership == Ownership::Managed
+                    && record.summary.host_surface == "managed" =>
+            {
                 self.backend.members(boundary, &identity)?
             }
             (_, Some(identity)) => vec![identity],
@@ -946,11 +1227,36 @@ fn surface(quality: BoundaryQuality) -> SurfaceReference {
         workspace_id: None,
         pane_id: None,
         boundary_quality: quality,
+        ..SurfaceReference::default()
     }
 }
 
 fn verified_boundary(reference: &BoundaryReference, quality: BoundaryQuality) -> bool {
-    quality != BoundaryQuality::Unverified && !matches!(reference, BoundaryReference::Stub { .. })
+    quality != BoundaryQuality::Unverified
+        && !matches!(
+            reference,
+            BoundaryReference::Stub { .. } | BoundaryReference::HerdrPane { .. }
+        )
+}
+
+fn herdr_reason(reason: LaunchError) -> &'static str {
+    match reason {
+        LaunchError::Probe(error) => error.reason(),
+        LaunchError::Workspace(WorkspaceIssue::NoMatch) => {
+            "workspace_not_found：沒有相符的 Herdr 工作區"
+        }
+        LaunchError::Workspace(WorkspaceIssue::Ambiguous) => {
+            "workspace_ambiguous：Herdr 工作區不唯一"
+        }
+        LaunchError::Workspace(WorkspaceIssue::MissingPane) => {
+            "pane_unavailable：工作區沒有可明確分割的 pane"
+        }
+        LaunchError::Workspace(WorkspaceIssue::UnreadableCwd) => "cwd_unverified：無法確認工作目錄",
+        LaunchError::UnsupportedCommand | LaunchError::ShellUnverified => {
+            "shell_unverified：shell 或 argv 不在已驗證範圍"
+        }
+        LaunchError::IdentityUnverified => "identity_unverified：服務程序身分尚未驗證",
+    }
 }
 
 fn windows_domain(key: &ServiceKey) -> bool {

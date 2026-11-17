@@ -33,9 +33,12 @@ use agent_proc_core::types::{
 use agent_proc_daemon::coordinator::{
     Clock, Coordinator, HealthProbe, PortProbe, ScopeIdGenerator,
 };
-use agent_proc_daemon::placement::{HerdrPlacementProvider, PlacementEngine};
+use agent_proc_daemon::placement::{HerdrLaunchContext, HerdrPlacementProvider, PlacementEngine};
 use agent_proc_daemon::stub_backend::StubBackend;
-use agent_proc_surface_herdr::ProbeError;
+use agent_proc_surface_herdr::{
+    ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, PendingResource, ProbeError,
+    WorkspaceIssue,
+};
 
 #[derive(Default)]
 struct MemoryRegistry {
@@ -45,6 +48,7 @@ struct MemoryRegistry {
     fail_launch: AtomicBool,
     fail_event: AtomicBool,
     fail_save: AtomicBool,
+    fail_create: AtomicBool,
 }
 
 impl Registry for MemoryRegistry {
@@ -69,6 +73,12 @@ impl Registry for MemoryRegistry {
     }
 
     fn create(&self, record: &ScopeRecord) -> Result<(), CoreError> {
+        if self.fail_create.swap(false, Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::StartFailed,
+                message: "模擬登錄失敗".into(),
+            });
+        }
         self.records
             .lock()
             .unwrap()
@@ -167,6 +177,7 @@ struct FakeBackend {
     /// 停止後第二次盤點才出現的邊界成員。
     late_member: AtomicBool,
     post_stop_member_calls: AtomicUsize,
+    herdr_evidence: Mutex<HashMap<u32, (Vec<String>, String)>>,
 }
 
 impl ProcessBackend for FakeBackend {
@@ -347,6 +358,7 @@ impl ProcessObserver for Observer {
 
     fn observe(&self, domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
         let identity = self.inspect(domain, pid).unwrap();
+        let herdr = self.0.herdr_evidence.lock().unwrap().get(&pid).cloned();
         ProcessEvidence {
             pid: Evidence::Present(pid),
             start_time: if self.0.unreadable_after_stop.load(Ordering::SeqCst)
@@ -359,8 +371,11 @@ impl ProcessObserver for Observer {
                     |identity| Evidence::Present(identity.start_time),
                 )
             },
-            argv: Evidence::Present(vec!["vite".into(), "--token=private".into()]),
-            cwd: Evidence::Present("/project".into()),
+            argv: Evidence::Present(herdr.as_ref().map_or_else(
+                || vec!["vite".into(), "--token=private".into()],
+                |(argv, _)| argv.clone(),
+            )),
+            cwd: Evidence::Present(herdr.map_or_else(|| "/project".into(), |(_, cwd)| cwd)),
             listeners: Evidence::Present(Vec::new()),
         }
     }
@@ -432,6 +447,8 @@ impl ScopeIdGenerator for Ids {
     }
 }
 
+type LaunchContextSnapshot = (HerdrTarget, ProjectId, bool, Vec<String>, String);
+
 struct TestHerdr {
     backend: Arc<FakeBackend>,
     available: bool,
@@ -439,6 +456,8 @@ struct TestHerdr {
     spawns: AtomicUsize,
     targets: Mutex<Vec<HerdrTarget>>,
     error: Mutex<Option<ProbeError>>,
+    outcome: Mutex<Option<LaunchOutcome>>,
+    contexts: Mutex<Vec<LaunchContextSnapshot>>,
 }
 
 impl TestHerdr {
@@ -450,6 +469,8 @@ impl TestHerdr {
             spawns: AtomicUsize::new(0),
             targets: Mutex::new(Vec::new()),
             error: Mutex::new(None),
+            outcome: Mutex::new(None),
+            contexts: Mutex::new(Vec::new()),
         }
     }
 }
@@ -461,6 +482,54 @@ impl HerdrPlacementProvider for TestHerdr {
         match *self.error.lock().unwrap() {
             Some(error) => Err(error),
             None => Ok(self.available),
+        }
+    }
+
+    fn launch(&self, context: &HerdrLaunchContext) -> LaunchOutcome {
+        self.contexts.lock().unwrap().push((
+            context.target.clone(),
+            context.project.clone(),
+            context.create_workspace,
+            context.argv.clone(),
+            context.cwd.clone(),
+        ));
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        if let Some(outcome) = self.outcome.lock().unwrap().clone() {
+            return outcome;
+        }
+        let request = SpawnRequest {
+            service_key: ServiceKey {
+                project: context.project.clone(),
+                domain: ExecutionDomain("local".into()),
+                service_name: "test".into(),
+            },
+            argv: context.argv.clone(),
+            cwd: context.cwd.clone(),
+            log_path: "test.log".into(),
+        };
+        let process = self.backend.spawn(&request).unwrap();
+        self.backend.herdr_evidence.lock().unwrap().insert(
+            process.identity.pid,
+            (context.argv.clone(), context.cwd.clone()),
+        );
+        LaunchOutcome::Candidate {
+            location: LaunchLocation {
+                workspace_id: "workspace-test".into(),
+                tab_id: "tab-test".into(),
+                pane_id: "pane-test".into(),
+                terminal_id: "term-test".into(),
+                created_workspace: context.create_workspace,
+                created_pane: true,
+            },
+            shell_pid: Some(42),
+            foreground: vec![ForegroundProcess {
+                pid: process.identity.pid,
+                name: "vite".into(),
+                argv: Some(context.argv.clone()),
+                argv0: None,
+                cmdline: None,
+                cwd: Some(context.cwd.clone()),
+            }],
         }
     }
 }
@@ -482,6 +551,7 @@ impl HostSurfaceProvider for TestHerdr {
                 workspace_id: Some("workspace-test".into()),
                 pane_id: Some("pane-test".into()),
                 boundary_quality: process.boundary_quality,
+                ..SurfaceReference::default()
             },
             process,
         })
@@ -846,6 +916,169 @@ fn ready_test_provider_spawns_herdr_with_matching_launch_and_summary() {
             .load(Ordering::SeqCst),
         2
     );
+}
+
+fn herdr_location() -> LaunchLocation {
+    LaunchLocation {
+        workspace_id: "workspace-test".into(),
+        tab_id: "tab-test".into(),
+        pane_id: "pane-test".into(),
+        terminal_id: "term-test".into(),
+        created_workspace: true,
+        created_pane: true,
+    }
+}
+
+#[test]
+fn herdr_safe_fallback_respects_surface_and_client_context() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::SafeFallback(LaunchError::Workspace(
+        WorkspaceIssue::NoMatch,
+    )));
+    let mut request = fixture.request("fallback-auto");
+    request.surface = SurfacePreference::Auto;
+    request.create_workspace = false;
+    request.herdr_target = HerdrTarget::Session("client-herdr".into());
+    request.session_id = Some("agent-label".into());
+    let response = result(fixture.ensure(request));
+    assert_eq!(response.scope.host_surface, "managed");
+    assert!(
+        response
+            .surface_fallback_reason
+            .unwrap()
+            .starts_with("workspace_not_found")
+    );
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+    let contexts = provider.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(contexts[0].0, HerdrTarget::Session("client-herdr".into()));
+    assert_eq!(contexts[0].1, ProjectId("/project".into()));
+    assert!(!contexts[0].2);
+    assert_eq!(contexts[0].3, vec!["vite", "--token=private"]);
+    assert_eq!(contexts[0].4, fixture.directory.to_string_lossy());
+    drop(contexts);
+    let mut explicit = fixture.request("fallback-explicit");
+    explicit.surface = SurfacePreference::Herdr;
+    assert!(
+        matches!(fixture.ensure(explicit), Response::Error {code:ErrorCode::SurfaceUnavailable, message, ..} if message.starts_with("workspace_not_found"))
+    );
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn herdr_partial_and_submitted_outcomes_persist_opaque_reference_without_retry() {
+    for submitted in [false, true] {
+        let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+        let provider = fixture.herdr.as_ref().unwrap();
+        let location = herdr_location();
+        *provider.outcome.lock().unwrap() = Some(if submitted {
+            LaunchOutcome::SubmittedUnconfirmed {
+                location: location.clone(),
+                error: LaunchError::IdentityUnverified,
+            }
+        } else {
+            LaunchOutcome::CreatedUnsubmitted {
+                resource: PendingResource::from(&location),
+                error: LaunchError::ShellUnverified,
+            }
+        });
+        let mut request = fixture.request("partial-herdr");
+        request.surface = SurfacePreference::Auto;
+        request.herdr_target = HerdrTarget::Endpoint("private-endpoint".into());
+        assert!(
+            matches!(fixture.ensure(request.clone()), Response::Error {code:ErrorCode::IdentityUnverified, message, ..} if !message.contains("private-endpoint"))
+        );
+        let stored = fixture
+            .registry
+            .get_record(&ServiceKey {
+                project: request.project.clone(),
+                domain: request.domain.clone(),
+                service_name: request.service_name.clone(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.summary.process_status, ProcessStatus::Unknown);
+        let surface = fixture
+            .registry
+            .get_launch(&stored.summary.scope_id)
+            .unwrap()
+            .unwrap()
+            .surface;
+        assert_eq!(surface.herdr_target, Some(request.herdr_target.clone()));
+        assert_eq!(surface.pane_id.as_deref(), Some("pane-test"));
+        assert!(!stored.summary.stoppable());
+        assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            fixture.ensure(request),
+            Response::Error {
+                code: ErrorCode::IdentityUnverified,
+                ..
+            }
+        ));
+        assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn herdr_candidate_requires_unique_os_identity_and_registry_failure_never_closes_pane() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let mut request = fixture.request("candidate-herdr");
+    request.surface = SurfacePreference::Herdr;
+    request.herdr_target = HerdrTarget::Endpoint("private-endpoint".into());
+    let response = result(fixture.ensure(request.clone()));
+    assert_eq!(response.scope.host_surface, "herdr");
+    assert_eq!(response.scope.boundary_quality, BoundaryQuality::Degraded);
+    assert!(!response.scope.stoppable());
+    let launch = fixture
+        .registry
+        .get_launch(&response.scope.scope_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(launch.surface.tab_id.as_deref(), Some("tab-test"));
+    assert_eq!(launch.surface.terminal_id.as_deref(), Some("term-test"));
+    assert_eq!(
+        launch.surface.herdr_target,
+        Some(request.herdr_target.clone())
+    );
+    let wire = serde_json::to_string(&response).unwrap();
+    assert!(!wire.contains("private-endpoint"));
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::Candidate {
+        location: herdr_location(),
+        shell_pid: Some(42),
+        foreground: vec![ForegroundProcess {
+            pid: 12345,
+            name: "vite".into(),
+            argv: Some(vec!["vite".into()]),
+            argv0: None,
+            cmdline: None,
+            cwd: Some("/wrong".into()),
+        }],
+    });
+    let mut request = fixture.request("unverified-herdr");
+    request.surface = SurfacePreference::Auto;
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 0);
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    fixture.registry.fail_launch.store(true, Ordering::SeqCst);
+    let mut request = fixture.request("registry-failure-herdr");
+    request.surface = SurfacePreference::Auto;
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -1889,4 +2122,143 @@ fn fixture_binary() -> PathBuf {
         );
     }
     path
+}
+
+#[test]
+fn herdr_duplicate_os_candidates_and_missing_launch_metadata_never_restart() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let seed = fixture.managed("seed-identity");
+    let pid = fixture.root(&seed).pid;
+    let provider = fixture.herdr.as_ref().unwrap();
+    let mut request = fixture.request("ambiguous-herdr");
+    request.surface = SurfacePreference::Auto;
+    fixture
+        .backend
+        .herdr_evidence
+        .lock()
+        .unwrap()
+        .insert(pid, (request.argv.clone(), request.cwd.clone()));
+    let candidate = ForegroundProcess {
+        pid,
+        name: "vite".into(),
+        argv: Some(request.argv.clone()),
+        argv0: None,
+        cmdline: None,
+        cwd: Some(request.cwd.clone()),
+    };
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::Candidate {
+        location: herdr_location(),
+        shell_pid: Some(42),
+        foreground: vec![candidate.clone(), candidate],
+    });
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    fixture.registry.fail_launch.store(true, Ordering::SeqCst);
+    let mut request = fixture.request("missing-launch-herdr");
+    request.surface = SurfacePreference::Auto;
+    assert!(matches!(
+        fixture.ensure(request.clone()),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .spawns
+            .load(Ordering::SeqCst),
+        1
+    );
+}
+
+#[test]
+fn herdr_uncertain_registry_failure_blocks_retry_and_unknown_pane_is_not_claimed_created() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::CreatedUnsubmitted {
+        resource: PendingResource {
+            created_workspace: true,
+            pane_creation_attempted: true,
+            ..Default::default()
+        },
+        error: LaunchError::Probe(ProbeError::Timeout),
+    });
+    let mut request = fixture.request("unknown-pane-herdr");
+    request.surface = SurfacePreference::Auto;
+    assert!(matches!(
+        fixture.ensure(request.clone()),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    let record = fixture
+        .registry
+        .get_record(&ServiceKey {
+            project: request.project.clone(),
+            domain: request.domain.clone(),
+            service_name: request.service_name.clone(),
+        })
+        .unwrap()
+        .unwrap();
+    let surface = fixture
+        .registry
+        .get_launch(&record.summary.scope_id)
+        .unwrap()
+        .unwrap()
+        .surface;
+    assert!(!surface.created_pane && !surface.created_workspace);
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    fixture.registry.fail_create.store(true, Ordering::SeqCst);
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::SubmittedUnconfirmed {
+        location: herdr_location(),
+        error: LaunchError::IdentityUnverified,
+    });
+    let mut request = fixture.request("failed-create-herdr");
+    request.surface = SurfacePreference::Auto;
+    assert!(matches!(
+        fixture.ensure(request.clone()),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
 }
