@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 mod label;
 mod launch;
 mod quoting;
+mod readonly;
 mod selection;
 #[cfg(unix)]
 mod unix;
@@ -30,6 +31,10 @@ pub use launch::{
     LaunchRequest, PendingResource,
 };
 pub use quoting::{QuoteError, encode_pwsh_argv};
+pub use readonly::{
+    DiscoveryCandidate, DiscoveryRequest, HERDR_READ_TIMEOUT, MAX_PANE_READ_LINES, PaneReadRequest,
+    PaneReadSnapshot, ReadonlyError,
+};
 pub use selection::{
     CwdResolver, OsCwdResolver, PaneInfo, WorkspaceDecision, WorkspaceInfo, WorkspaceIssue,
     WorkspaceSnapshot, select_workspace,
@@ -49,6 +54,7 @@ pub enum ProbeError {
     Discovery,
     Incompatible,
     InvalidResponse,
+    ResponseTooLarge,
     Io,
 }
 
@@ -63,6 +69,7 @@ impl ProbeError {
             Self::Discovery => "discovery_failed: 無法解析 Herdr session 清單",
             Self::Incompatible => "incompatible: Herdr 方法或回應封套不相容",
             Self::InvalidResponse => "invalid_response: Herdr 回應格式錯誤",
+            Self::ResponseTooLarge => "response_too_large: Herdr 回應超過上限",
             Self::Io => "transport_error: Herdr 本機連線失敗",
         }
     }
@@ -428,6 +435,26 @@ fn request_params(
     deadline: Instant,
     clock: &dyn Clock,
 ) -> Result<Value, ProbeError> {
+    let value = request_envelope(transport, endpoint, id, method, params, deadline, clock)?;
+    if !value["error"].is_null() {
+        return Err(ProbeError::Incompatible);
+    }
+    value
+        .get("result")
+        .filter(|result| result.is_object())
+        .cloned()
+        .ok_or(ProbeError::Incompatible)
+}
+
+fn request_envelope(
+    transport: &dyn Transport,
+    endpoint: &str,
+    id: &str,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    clock: &dyn Clock,
+) -> Result<Value, ProbeError> {
     if clock.now() >= deadline {
         return Err(ProbeError::Timeout);
     }
@@ -438,10 +465,10 @@ fn request_params(
     if clock.now() >= deadline {
         return Err(ProbeError::Timeout);
     }
-    if response.len() > MAX_HERDR_LINE_BYTES
-        || response.last() != Some(&b'\n')
-        || response[..response.len() - 1].contains(&b'\n')
-    {
+    if response.len() > MAX_HERDR_LINE_BYTES {
+        return Err(ProbeError::ResponseTooLarge);
+    }
+    if response.last() != Some(&b'\n') || response[..response.len() - 1].contains(&b'\n') {
         return Err(ProbeError::InvalidResponse);
     }
     let text = std::str::from_utf8(&response).map_err(|_| ProbeError::InvalidResponse)?;
@@ -449,14 +476,7 @@ fn request_params(
     if value["id"].as_str() != Some(id) {
         return Err(ProbeError::InvalidResponse);
     }
-    if !value["error"].is_null() {
-        return Err(ProbeError::Incompatible);
-    }
-    value
-        .get("result")
-        .filter(|result| result.is_object())
-        .cloned()
-        .ok_or(ProbeError::Incompatible)
+    Ok(value)
 }
 
 #[cfg(test)]

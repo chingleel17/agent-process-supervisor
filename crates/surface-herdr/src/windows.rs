@@ -162,9 +162,9 @@ pub(super) fn exchange(
             return if position < MAX_HERDR_LINE_BYTES {
                 Ok(bytes[..=position].to_vec())
             } else {
-                Err(ProbeError::InvalidResponse)
+                Err(ProbeError::ResponseTooLarge)
             };
         }
     }
-    Err(ProbeError::InvalidResponse)
+    Err(ProbeError::ResponseTooLarge)
 }

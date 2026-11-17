@@ -237,18 +237,23 @@ fn wrong_id_envelope_and_unsupported_method_are_rejected() {
 
 #[test]
 fn malformed_utf8_json_truncated_and_oversized_lines_are_rejected() {
-    for bytes in [
-        vec![0xff, b'\n'],
-        b"not json\n".to_vec(),
-        b"{}".to_vec(),
-        vec![b'x'; MAX_HERDR_LINE_BYTES + 1],
-    ] {
+    for bytes in [vec![0xff, b'\n'], b"not json\n".to_vec(), b"{}".to_vec()] {
         let (probe, _, _) = fixture(move |_, _, _| Ok(bytes.clone()), 0, 0, true);
         assert_eq!(
             probe.probe(&HerdrTarget::Default).result,
             Err(ProbeError::InvalidResponse)
         );
     }
+    let (probe, _, _) = fixture(
+        |_, _, _| Ok(vec![b'x'; MAX_HERDR_LINE_BYTES + 1]),
+        0,
+        0,
+        true,
+    );
+    assert_eq!(
+        probe.probe(&HerdrTarget::Default).result,
+        Err(ProbeError::ResponseTooLarge)
+    );
 }
 
 #[test]
