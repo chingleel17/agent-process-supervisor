@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use agent_proc_core::protocol::HerdrTarget;
 use agent_proc_core::surface::{SurfaceKind, SurfaceReference};
 use agent_proc_core::{
     BoundaryQuality, BoundaryReference, ErrorCode, ExecutionDomain, OwnerStatus, Ownership,
@@ -383,6 +384,11 @@ fn launch_round_trips_updates_and_returns_none_when_missing() {
             workspace_id: Some("workspace-1".into()),
             pane_id: Some("pane-1".into()),
             boundary_quality: BoundaryQuality::Degraded,
+            tab_id: Some("tab-1".into()),
+            terminal_id: Some("term-1".into()),
+            herdr_target: Some(HerdrTarget::Endpoint("private-endpoint".into())),
+            created_workspace: true,
+            created_pane: true,
         },
     };
     registry.save_launch(&launch).unwrap();
@@ -417,6 +423,45 @@ fn launch_round_trips_updates_and_returns_none_when_missing() {
     drop(registry);
     let reopened = SqliteRegistry::open(&database.path, "boot-a").unwrap();
     assert_eq!(reopened.get_launch(&launch.scope_id).unwrap(), Some(launch));
+}
+
+#[test]
+fn version_three_launch_reference_reads_old_and_new_surface_json() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let original = record("old-herdr", "project-a", "web");
+    registry.create(&original).unwrap();
+    let launch = ScopeLaunch {
+        scope_id: original.summary.scope_id.clone(),
+        argv_redacted: vec!["node".into()],
+        cwd: "C:/project".into(),
+        log_path: None,
+        root_pid: None,
+        surface: SurfaceReference::default(),
+    };
+    registry.save_launch(&launch).unwrap();
+    drop(registry);
+    let connection = Connection::open(&database.path).unwrap();
+    connection.execute("UPDATE scope_launch SET surface_json = ?1 WHERE scope_id = ?2", params![r#"{"kind":"HERDR","workspace_id":"w1","pane_id":"w1:p1","boundary_quality":"DEGRADED"}"#, original.summary.scope_id.0]).unwrap();
+    drop(connection);
+    let reopened = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let surface = reopened
+        .get_launch(&launch.scope_id)
+        .unwrap()
+        .unwrap()
+        .surface;
+    assert_eq!(surface.kind, SurfaceKind::Herdr);
+    assert_eq!(surface.tab_id, None);
+    assert_eq!(surface.herdr_target, None);
+    assert!(!surface.created_pane);
+    let connection = Connection::open(&database.path).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT version FROM schema_version", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
 }
 
 #[test]

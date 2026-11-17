@@ -96,6 +96,10 @@ pub enum BoundaryReference {
     LinuxCgroup {
         path: String,
     },
+    /// Herdr pane 只作候選定位，6.6 前不得據此取得停止權。
+    HerdrPane {
+        scope_id: String,
+    },
     /// 暫代 backend 的識別，不對應任何作業系統邊界，不可用於取得停止權。
     Stub {
         root_start_time: u64,
@@ -134,7 +138,12 @@ impl ScopeSummary {
     pub fn stoppable(&self) -> bool {
         matches!(self.ownership, Ownership::Managed | Ownership::Descendant)
             && self.boundary_verified
-            && self.boundary_reference.is_some()
+            && self.boundary_reference.as_ref().is_some_and(|reference| {
+                !matches!(
+                    reference,
+                    BoundaryReference::HerdrPane { .. } | BoundaryReference::Stub { .. }
+                )
+            })
     }
 }
 

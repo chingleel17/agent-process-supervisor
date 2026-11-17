@@ -17,6 +17,7 @@ use crate::{
 };
 
 pub const HERDR_LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct LaunchRequest {
     pub target: HerdrTarget,
@@ -444,27 +445,39 @@ fn launch_inner(
     )?;
     expect_type(&submitted, "ok")?;
     set_phase(progress, Phase::Submitted(location.clone()));
-    let after = process_info(
-        transport,
-        clock,
-        &endpoint,
-        &location.pane_id,
-        "launch:postprocess",
-        deadline,
-    )?;
-    let foreground: Vec<_> = after
-        .foreground
-        .into_iter()
-        .filter(|process| Some(process.pid) != after.shell_pid)
-        .collect();
-    if foreground.is_empty() {
-        return Err(LaunchError::IdentityUnverified);
+    loop {
+        if clock.now() >= deadline {
+            return Err(LaunchError::IdentityUnverified);
+        }
+        let after = process_info(
+            transport,
+            clock,
+            &endpoint,
+            &location.pane_id,
+            "launch:postprocess",
+            deadline,
+        )?;
+        if after.shell_pid != Some(shell_pid) {
+            return Err(LaunchError::IdentityUnverified);
+        }
+        let foreground: Vec<_> = after
+            .foreground
+            .into_iter()
+            .filter(|process| process.pid != shell_pid)
+            .collect();
+        if !foreground.is_empty() {
+            return Ok(LaunchOutcome::Candidate {
+                location,
+                shell_pid: Some(shell_pid),
+                foreground,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(clock.now());
+        if remaining.is_zero() {
+            return Err(LaunchError::IdentityUnverified);
+        }
+        clock.wait(remaining.min(PROCESS_POLL_INTERVAL));
     }
-    Ok(LaunchOutcome::Candidate {
-        location,
-        shell_pid: after.shell_pid,
-        foreground,
-    })
 }
 
 fn incompatible() -> LaunchError {
@@ -662,6 +675,10 @@ mod tests {
         fn now(&self) -> Instant {
             self.start + Duration::from_millis(self.elapsed.load(Ordering::SeqCst))
         }
+
+        fn wait(&self, duration: Duration) {
+            self.advance(duration.as_millis() as u64);
+        }
     }
 
     struct TestPaths;
@@ -703,6 +720,7 @@ mod tests {
         stall: Option<(&'static str, Arc<AtomicBool>)>,
         shell: bool,
         candidate: bool,
+        candidate_after: usize,
     }
     impl Default for Scene {
         fn default() -> Self {
@@ -714,6 +732,7 @@ mod tests {
                 stall: None,
                 shell: true,
                 candidate: true,
+                candidate_after: 2,
             }
         }
     }
@@ -796,7 +815,7 @@ mod tests {
                     } else {
                         vec![json!({"pid":10,"name":"cmd.exe"})]
                     };
-                    if process_calls > 0 && scene.candidate {
+                    if process_calls + 1 >= scene.candidate_after && scene.candidate {
                         foreground.push(json!({"pid":20,"name":"node","argv":["node","app.js"],"cwd":"c:/work/app"}));
                     }
                     json!({"type":"pane_process_info", "process_info":{"pane_id":pane_id,"shell_pid":10,"foreground_processes":foreground}})
@@ -1119,6 +1138,37 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
+    }
+
+    #[test]
+    fn launch_polls_until_late_foreground_candidate_without_resubmitting() {
+        let harness = make_harness(Scene {
+            candidate_after: 5,
+            ..Default::default()
+        });
+        assert!(
+            matches!(harness.probe.launch(input(true)), LaunchOutcome::Candidate {foreground, ..} if foreground.len() == 1 && foreground[0].pid == 20)
+        );
+        assert_eq!(harness.transport.requests_for("pane.process_info").len(), 5);
+        assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
+    }
+
+    #[test]
+    fn launch_shell_only_polls_within_one_deadline_and_bounded_read_count() {
+        let harness = make_harness(Scene {
+            candidate: false,
+            ..Default::default()
+        });
+        assert!(matches!(
+            harness.probe.launch(input(true)),
+            LaunchOutcome::SubmittedUnconfirmed {
+                error: LaunchError::IdentityUnverified,
+                ..
+            }
+        ));
+        let reads = harness.transport.requests_for("pane.process_info").len();
+        assert!((2..=122).contains(&reads), "無界輪詢：{reads}");
         assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
     }
 

@@ -42,6 +42,7 @@ impl<B: ProcessBackend + ?Sized> HostSurfaceProvider for ManagedSurface<B> {
             workspace_id: None,
             pane_id: None,
             boundary_quality: process.boundary_quality,
+            ..SurfaceReference::default()
         };
         Ok(SurfaceSpawn { process, surface })
     }

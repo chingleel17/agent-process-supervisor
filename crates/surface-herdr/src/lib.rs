@@ -87,6 +87,10 @@ fn classify_cli_spawn(error: &std::io::Error) -> ProbeError {
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 pub struct SystemClock;

@@ -116,6 +116,18 @@ fn ensure_json_has_snake_case_fields_and_uppercase_values() {
 }
 
 #[test]
+fn herdr_boundary_cannot_become_stoppable_even_if_marked_verified() {
+    let mut scope = summary(Ownership::Managed);
+    scope.boundary_reference = Some(BoundaryReference::HerdrPane {
+        scope_id: scope.scope_id.0.clone(),
+    });
+    scope.boundary_quality = BoundaryQuality::Degraded;
+    scope.boundary_verified = true;
+    assert!(!scope.stoppable());
+    assert_eq!(to_value(scope).unwrap()["stoppable"], false);
+}
+
+#[test]
 fn ensure_response_fields_are_backward_compatible() {
     let response = EnsureResponse {
         result: EnsureResult::ReusedExisting,
