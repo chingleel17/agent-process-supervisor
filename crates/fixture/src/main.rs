@@ -1,6 +1,6 @@
 use std::env;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{self, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -342,14 +342,32 @@ fn run(options: Options) -> io::Result<i32> {
 fn respond(stream: &mut TcpStream, fail: bool) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
     let mut request = [0; 1024];
-    let _ = stream.read(&mut request)?;
+    let mut received = 0;
+    loop {
+        let count = stream.read(&mut request[received..])?;
+        if count == 0 {
+            // Port 探測只連線就關閉；沒有 HTTP 請求就不寫入回應。
+            return Ok(());
+        }
+        received += count;
+        if request[..received].ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if received == request.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "測試請求標頭過長",
+            ));
+        }
+    }
     let response = if fail {
         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .as_slice()
     } else {
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
     };
-    stream.write_all(response)
+    stream.write_all(response)?;
+    stream.shutdown(Shutdown::Write)
 }
 
 fn main() {

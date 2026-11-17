@@ -195,6 +195,33 @@ fn incompatible_version_returns_both_versions_and_daemon_survives() {
     assert!(area.invoke("status", &area.root).status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_client_disconnect_before_handshake_does_not_stop_listener() {
+    struct NoBusiness;
+    impl RequestHandler for NoBusiness {
+        fn handle(&self, _: Request) -> Response {
+            panic!("此測試只有 IPC 控制請求");
+        }
+    }
+    let area = TestArea::new();
+    let listener = match Listener::bind(area.endpoint.clone()).unwrap() {
+        BindResult::Acquired(listener) => listener,
+        BindResult::AlreadyRunning => panic!("測試端點不可被其他 daemon 占用"),
+    };
+    let worker = thread::spawn(move || listener.run(Arc::new(NoBusiness)).unwrap());
+    drop(std::os::unix::net::UnixStream::connect(&area.endpoint.socket).unwrap());
+    assert!(matches!(
+        ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Ping).unwrap(),
+        Response::Pong
+    ));
+    assert!(matches!(
+        ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown).unwrap(),
+        Response::Shutdown
+    ));
+    worker.join().unwrap();
+}
+
 /// 以 CLI 對測試專用 daemon 執行命令，回傳 JSON 與是否成功。
 fn cli(area: &TestArea, project: &Path, args: &[&str]) -> (bool, Value) {
     let output = Command::new(binary())
