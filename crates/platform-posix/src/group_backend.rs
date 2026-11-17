@@ -155,7 +155,16 @@ impl PosixBackend {
         if let Some(root) = list.iter().find(|member| member.pid == identity.pid) {
             // root 仍佔用 PID 時，observer 必須證明其啟動時間相符；不可只憑 pgid。
             let observed = PosixObserver.observe(identity.pid).start_time;
-            if root.pgid != pgid || observed != Evidence::Present(start) {
+            #[cfg(target_os = "linux")]
+            let root_matches = root.start_time == start
+                && (observed == Evidence::Present(start)
+                    || observed
+                        == Evidence::Missing(
+                            agent_proc_core::evidence::MissingReason::ProcessExited,
+                        ));
+            #[cfg(not(target_os = "linux"))]
+            let root_matches = observed == Evidence::Present(start);
+            if root.pgid != pgid || !root_matches {
                 return Err(error(
                     ErrorCode::IdentityUnverified,
                     "root PID 已被重用或無法驗證",
@@ -485,7 +494,11 @@ impl ProcessBackend for PosixBackend {
             }
         };
         let pid = child.id();
-        // 不保留 Child；daemon／client 離開不會停止服務。
+        // daemon 不持有停止權，但仍需回收直屬子程序的殭屍；wait 不會停止服務。
+        thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
         let identity = ProcessIdentity {
             domain: request.service_key.domain.clone(),
             pid,

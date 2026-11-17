@@ -52,19 +52,28 @@ mod platform {
         }
     }
 
-    fn start_time(pid: u32) -> Evidence<u64> {
-        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(error) => return Evidence::Missing(reason(error)),
-        };
+    fn parse_start_time(stat: &str) -> Evidence<u64> {
         // comm 可含空白及右括號，從最後一個右括號之後才開始分欄。
-        stat.rsplit_once(')')
-            .and_then(|(_, suffix)| suffix.split_whitespace().nth(19))
+        let fields = stat.rsplit_once(')').map(|(_, suffix)| suffix);
+        if fields.is_some_and(|suffix| matches!(suffix.split_whitespace().next(), Some("Z" | "X")))
+        {
+            // /proc 仍保留殭屍 PID 與 starttime，但它已不是存活的服務程序。
+            return Evidence::Missing(MissingReason::ProcessExited);
+        }
+        fields
+            .and_then(|suffix| suffix.split_whitespace().nth(19))
             .and_then(|value| value.parse().ok())
             .map_or_else(
                 || Evidence::Missing(MissingReason::Unavailable("stat starttime 格式錯誤".into())),
                 Evidence::Present,
             )
+    }
+
+    fn start_time(pid: u32) -> Evidence<u64> {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => parse_start_time(&stat),
+            Err(error) => Evidence::Missing(reason(error)),
+        }
     }
 
     fn argv(pid: u32) -> Evidence<Vec<String>> {
@@ -181,6 +190,23 @@ mod platform {
                     .to_string(),
                 "::1"
             );
+        }
+
+        #[test]
+        fn zombie_and_dead_proc_stat_are_not_live_process_identity() {
+            let stat = |state| {
+                let mut fields = vec!["0"; 20];
+                fields[0] = state;
+                fields[19] = "456";
+                format!("123 (shell ) with spaces) {}", fields.join(" "))
+            };
+            assert_eq!(parse_start_time(&stat("S")), Evidence::Present(456));
+            for state in ["Z", "X"] {
+                assert_eq!(
+                    parse_start_time(&stat(state)),
+                    Evidence::Missing(MissingReason::ProcessExited)
+                );
+            }
         }
     }
 }

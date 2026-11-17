@@ -83,6 +83,15 @@ impl Listener {
             }
             match connection {
                 Connection::Owned(mut stream) => {
+                    #[cfg(unix)]
+                    if stream
+                        .set_read_timeout(Some(ipc::IO_TIMEOUT))
+                        .and_then(|()| stream.set_write_timeout(Some(ipc::IO_TIMEOUT)))
+                        .is_err()
+                    {
+                        // 對端已關閉時 macOS 的 setsockopt 可能回 EINVAL；只丟棄此連線。
+                        continue;
+                    }
                     let handler = handler.clone();
                     let shared = shared.clone();
                     shared.active.fetch_add(1, Ordering::SeqCst);
@@ -114,8 +123,6 @@ impl Listener {
     #[cfg(unix)]
     fn accept(&mut self) -> io::Result<Connection> {
         let (stream, _) = self.socket.accept()?;
-        stream.set_read_timeout(Some(ipc::IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(ipc::IO_TIMEOUT))?;
         Ok(Connection::Owned(stream))
     }
 

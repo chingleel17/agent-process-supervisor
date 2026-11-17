@@ -38,6 +38,10 @@ fn parse_stat(stat: &str) -> io::Result<Member> {
     })
 }
 
+fn process_disappeared(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 pub(super) fn members() -> io::Result<Vec<Member>> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc")? {
@@ -47,7 +51,7 @@ pub(super) fn members() -> io::Result<Vec<Member>> {
         }
         match fs::read_to_string(entry.path().join("stat")) {
             Ok(stat) => found.push(parse_stat(&stat)?),
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+            Err(cause) if process_disappeared(&cause) => {}
             Err(cause) => return Err(cause),
         }
     }
@@ -156,7 +160,7 @@ fn cgroup_members(path: &Path) -> io::Result<Vec<Member>> {
         let pid: u32 = line.parse().map_err(io::Error::other)?;
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => all.push(parse_stat(&stat)?),
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+            Err(cause) if process_disappeared(&cause) => {}
             Err(cause) => return Err(cause),
         }
     }
@@ -243,9 +247,11 @@ pub(super) fn state(
         return Err(error(ErrorCode::IdentityUnverified, "cgroup 成員早於 root"));
     }
     if let Some(root) = list.iter().find(|member| member.pid == identity.pid) {
+        let observed = PosixObserver.observe(identity.pid).start_time;
         if root.start_time != identity.start_time
-            || PosixObserver.observe(identity.pid).start_time
-                != Evidence::Present(identity.start_time)
+            || (observed != Evidence::Present(identity.start_time)
+                && observed
+                    != Evidence::Missing(agent_proc_core::evidence::MissingReason::ProcessExited))
         {
             return Err(error(
                 ErrorCode::IdentityUnverified,
@@ -381,5 +387,18 @@ mod tests {
             (member.pid, member.pgid, member.session, member.start_time),
             (123, 123, 123, 456)
         );
+    }
+
+    #[test]
+    fn vanished_proc_entry_is_not_a_failed_group_inventory() {
+        assert!(process_disappeared(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(process_disappeared(&io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(!process_disappeared(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
     }
 }
