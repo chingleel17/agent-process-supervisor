@@ -1,5 +1,6 @@
 //! 同專案服務探索與外部候選的保守分類。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -65,6 +66,15 @@ pub struct ClassifiedCandidate {
     pub ownership: Ownership,
     pub matched_by: Vec<MatchCriterion>,
     pub evidence: CandidateEvidence,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<CandidateSourceDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSourceDetail {
+    pub source: CandidateSource,
+    #[serde(default)]
+    pub listener_ports: Vec<u16>,
 }
 
 impl ClassifiedCandidate {
@@ -123,6 +133,17 @@ impl<
         argv: &[String],
         windows: bool,
     ) -> Result<DiscoveryResult, CoreError> {
+        self.discover_with_candidates(key, argv, windows, Vec::new())
+    }
+
+    /// Herdr 候選只由呼叫端本次 target 提供；仍須通過與 OS 候選相同的核對。
+    pub fn discover_with_candidates(
+        &self,
+        key: &ServiceKey,
+        argv: &[String],
+        windows: bool,
+        extra: Vec<ProcessCandidate>,
+    ) -> Result<DiscoveryResult, CoreError> {
         if let Some(scope) = self.registry.get(key)? {
             return Ok(DiscoveryResult::Registry {
                 scope: Box::new(scope),
@@ -139,7 +160,7 @@ impl<
             })?;
         let expected = (!argv.is_empty()).then(|| fingerprint_argv(argv, windows));
         let mut candidates = Vec::new();
-        for candidate in self.enumerator.enumerate(key)? {
+        for candidate in self.enumerator.enumerate(key)?.into_iter().chain(extra) {
             // 執行域不同的 PID 完全不參與這次探索。
             if candidate.domain != key.domain {
                 continue;
@@ -193,6 +214,14 @@ impl<
                 matched_by.push(MatchCriterion::ProcessIdentity);
             }
             candidates.push(ClassifiedCandidate {
+                sources: vec![CandidateSourceDetail {
+                    source: candidate.source,
+                    listener_ports: candidate
+                        .port
+                        .filter(|_| candidate.source == CandidateSource::Listener)
+                        .into_iter()
+                        .collect(),
+                }],
                 candidate,
                 ownership: if observed {
                     Ownership::Observed
@@ -208,9 +237,70 @@ impl<
                 },
             });
         }
+        let mut unique: Vec<ClassifiedCandidate> = Vec::new();
+        let mut by_identity = HashMap::new();
+        for mut candidate in candidates {
+            let key = match (
+                &candidate.evidence.identity,
+                &candidate.evidence.process.start_time,
+            ) {
+                (Evidence::Present(identity), Evidence::Present(start_time))
+                    if identity.start_time == *start_time =>
+                {
+                    Some((identity.domain.clone(), identity.pid, identity.start_time))
+                }
+                _ => None,
+            };
+            if let Some(index) = key.as_ref().and_then(|key| by_identity.get(key).copied()) {
+                let existing: &mut ClassifiedCandidate = &mut unique[index];
+                if candidate.ownership != Ownership::Observed {
+                    existing.ownership = Ownership::Suspected;
+                }
+                existing
+                    .matched_by
+                    .retain(|criterion| candidate.matched_by.contains(criterion));
+                for source in candidate.sources.drain(..) {
+                    if let Some(saved) = existing
+                        .sources
+                        .iter_mut()
+                        .find(|saved| saved.source == source.source)
+                    {
+                        saved.listener_ports.extend(source.listener_ports);
+                    } else {
+                        existing.sources.push(source);
+                    }
+                }
+                if source_rank(candidate.candidate.source) < source_rank(existing.candidate.source)
+                {
+                    existing.candidate = candidate.candidate;
+                }
+            } else {
+                if let Some(key) = key {
+                    by_identity.insert(key, unique.len());
+                }
+                unique.push(candidate);
+            }
+        }
+        for candidate in &mut unique {
+            candidate
+                .sources
+                .sort_by_key(|source| source_rank(source.source));
+            for source in &mut candidate.sources {
+                source.listener_ports.sort_unstable();
+                source.listener_ports.dedup();
+            }
+        }
         // 同專案、同命令的完整匹配先於僅有線索的外部候選。
-        candidates.sort_by_key(|candidate| !candidate.reusable());
-        Ok(DiscoveryResult::Candidates { candidates })
+        unique.sort_by_key(|candidate| !candidate.reusable());
+        Ok(DiscoveryResult::Candidates { candidates: unique })
+    }
+}
+
+fn source_rank(source: CandidateSource) -> u8 {
+    match source {
+        CandidateSource::Process => 0,
+        CandidateSource::Listener => 1,
+        CandidateSource::Herdr => 2,
     }
 }
 
@@ -658,6 +748,7 @@ mod tests {
             port_drifted: false,
             started_by_session_id: None,
             last_verified: None,
+            readiness_reason: None,
         };
         let (observer, enumerator) = setup(vec![]);
         let result = Discovery::new(
@@ -678,5 +769,151 @@ mod tests {
             }
         );
         assert_eq!(enumerator.calls.get(), 0);
+    }
+
+    #[test]
+    fn same_os_identity_merges_sources_without_changing_match_criteria_or_stop_rights() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let observation = evidence(
+            42,
+            Evidence::Present(project.to_string_lossy().into_owned()),
+            Evidence::Present(args()),
+        );
+        let entries = vec![
+            (
+                ProcessCandidate {
+                    source: CandidateSource::Process,
+                    port: None,
+                    ..candidate(42, "local", 5173)
+                },
+                observation.clone(),
+            ),
+            (candidate(42, "local", 5174), observation.clone()),
+            (candidate(42, "local", 5173), observation.clone()),
+            (candidate(42, "local", 5174), observation.clone()),
+            (
+                ProcessCandidate {
+                    source: CandidateSource::Herdr,
+                    port: None,
+                    ..candidate(42, "local", 5173)
+                },
+                observation,
+            ),
+        ];
+        let (observer, enumerator) = setup(entries);
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].ownership, Ownership::Observed);
+        assert!(!items[0].stoppable());
+        assert_eq!(items[0].candidate.source, CandidateSource::Process);
+        assert_eq!(items[0].candidate.port, None);
+        assert_eq!(
+            items[0].matched_by,
+            vec![
+                MatchCriterion::ProjectCwd,
+                MatchCriterion::ArgvFingerprint,
+                MatchCriterion::ProcessIdentity
+            ]
+        );
+        assert_eq!(
+            items[0].sources,
+            vec![
+                CandidateSourceDetail {
+                    source: CandidateSource::Process,
+                    listener_ports: vec![]
+                },
+                CandidateSourceDetail {
+                    source: CandidateSource::Listener,
+                    listener_ports: vec![5173, 5174]
+                },
+                CandidateSourceDetail {
+                    source: CandidateSource::Herdr,
+                    listener_ports: vec![]
+                },
+            ]
+        );
+        let mut old = serde_json::to_value(&items[0]).unwrap();
+        old.as_object_mut().unwrap().remove("sources");
+        assert!(
+            serde_json::from_value::<ClassifiedCandidate>(old)
+                .unwrap()
+                .sources
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_start_time_never_merges_into_a_verified_identity() {
+        struct AlternatingObserver {
+            calls: Cell<usize>,
+            path: String,
+        }
+        impl ProcessObserver for AlternatingObserver {
+            fn inspect(
+                &self,
+                domain: &ExecutionDomain,
+                pid: u32,
+            ) -> Result<Option<ProcessIdentity>, CoreError> {
+                Ok(Some(ProcessIdentity {
+                    domain: domain.clone(),
+                    pid,
+                    start_time: 42,
+                }))
+            }
+            fn observe(&self, _: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+                let call = self.calls.get();
+                self.calls.set(call + 1);
+                ProcessEvidence {
+                    pid: Evidence::Present(pid),
+                    start_time: if call == 0 {
+                        Evidence::Missing(MissingReason::AccessDenied)
+                    } else {
+                        Evidence::Present(42)
+                    },
+                    argv: Evidence::Present(args()),
+                    cwd: Evidence::Present(self.path.clone()),
+                    listeners: Evidence::Present(vec![]),
+                }
+            }
+        }
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let observer = AlternatingObserver {
+            calls: Cell::new(0),
+            path: project.to_string_lossy().into_owned(),
+        };
+        let enumerator = FakeEnumerator {
+            candidates: vec![
+                ProcessCandidate {
+                    source: CandidateSource::Herdr,
+                    port: None,
+                    ..candidate(42, "local", 5173)
+                },
+                candidate(42, "local", 5173),
+            ],
+            calls: Cell::new(0),
+        };
+        let items = discovered(
+            Discovery::new(
+                &FakeRegistry { scope: None },
+                &observer,
+                &enumerator,
+                &paths(),
+            )
+            .discover(&key(project, "local"), &args(), false)
+            .unwrap(),
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].ownership, Ownership::Observed);
+        assert_eq!(items[1].ownership, Ownership::Suspected);
+        assert_eq!(items[1].sources[0].source, CandidateSource::Herdr);
     }
 }

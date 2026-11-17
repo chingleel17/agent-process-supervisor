@@ -44,6 +44,7 @@ fn summary() -> ScopeSummary {
         port_drifted: false,
         started_by_session_id: None,
         last_verified: Some("now".into()),
+        readiness_reason: None,
     }
 }
 
@@ -79,8 +80,15 @@ impl RequestHandler for FakeHandler {
             Request::List(_) => Response::List {
                 scopes: vec![summary()],
             },
-            Request::Inspect(_) => Response::Inspect(Box::new(ScopeDetail {
-                summary: summary(),
+            Request::Inspect(request) => Response::Inspect(Box::new(ScopeDetail {
+                summary: {
+                    let mut scope = summary();
+                    if matches!(request.target, ScopeTarget::Id { ref scope_id } if scope_id.0 == "scope-herdr")
+                    {
+                        scope.host_surface = "herdr".into();
+                    }
+                    scope
+                },
                 argv: vec!["程式".into()],
                 cwd: Some("工作目錄".into()),
                 log_path: None,
@@ -98,6 +106,7 @@ impl RequestHandler for FakeHandler {
             Request::Logs(_) => Response::Logs {
                 text: "日誌內容\n".into(),
                 truncated: false,
+                source: None,
             },
             Request::Stop(request) => {
                 let denied = matches!(&request.target, ScopeTarget::Id { scope_id } if scope_id.0 == "scope-denied");
@@ -486,6 +495,22 @@ fn list_inspect_and_logs_forward_scopes_and_bounds() {
     };
     assert_eq!((request.max_lines, request.max_bytes), (12, 1024));
     assert!(matches!(request.target, ScopeTarget::Name { .. }));
+}
+
+#[test]
+fn herdr_since_rejects_before_logs_ipc_with_exit_one() {
+    let area = Area::new();
+    let output = area.invoke(
+        &area.root,
+        &["logs", "scope-herdr", "--since", "2026-11-17T00:00:00Z"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("INVALID_REQUEST"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Herdr pane 日誌不支援 --since"));
+    assert!(output.stdout.is_empty());
+    let requests = area.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(requests[0], Request::Inspect(_)));
 }
 
 #[test]

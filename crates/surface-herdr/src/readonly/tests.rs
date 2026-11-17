@@ -1,0 +1,712 @@
+use super::*;
+use crate::AdapterReadiness;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+struct TestClock {
+    start: Instant,
+    elapsed: AtomicU64,
+}
+impl TestClock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            elapsed: AtomicU64::new(0),
+        }
+    }
+    fn advance(&self, millis: u64) {
+        self.elapsed.fetch_add(millis, Ordering::SeqCst);
+    }
+}
+impl Clock for TestClock {
+    fn now(&self) -> Instant {
+        self.start + Duration::from_millis(self.elapsed.load(Ordering::SeqCst))
+    }
+}
+
+struct TestResolver {
+    clock: Arc<TestClock>,
+    delay: u64,
+    calls: AtomicUsize,
+    default_endpoint: Mutex<String>,
+}
+impl EndpointResolver for TestResolver {
+    fn resolve(
+        &self,
+        target: &HerdrTarget,
+        _: Instant,
+        _: &dyn Clock,
+    ) -> Result<String, ProbeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.clock.advance(self.delay);
+        match target {
+            HerdrTarget::Endpoint(value) if value == "isolated-endpoint" => Ok(value.clone()),
+            HerdrTarget::Session(name) if name == "selected" => Ok("isolated-endpoint".into()),
+            HerdrTarget::Default => Ok(self.default_endpoint.lock().unwrap().clone()),
+            _ => Err(ProbeError::NotFound),
+        }
+    }
+}
+
+struct TestPaths;
+impl CwdResolver for TestPaths {
+    fn canonicalize(&self, path: &str) -> Option<String> {
+        Some(path.into())
+    }
+}
+
+type Reply = dyn Fn(usize, &Value) -> Result<Vec<u8>, ProbeError> + Send + Sync;
+struct TestTransport {
+    requests: Mutex<Vec<Value>>,
+    endpoints: Mutex<Vec<String>>,
+    clock: Arc<TestClock>,
+    delay: u64,
+    reply: Box<Reply>,
+}
+impl TestTransport {
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+    fn methods(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .map(|row| row["method"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn endpoints(&self) -> Vec<String> {
+        self.endpoints.lock().unwrap().clone()
+    }
+}
+impl Transport for TestTransport {
+    fn exchange(
+        &self,
+        endpoint: &str,
+        request: &[u8],
+        _: Instant,
+        _: &dyn Clock,
+    ) -> Result<Vec<u8>, ProbeError> {
+        assert!(matches!(endpoint, "isolated-endpoint" | "other-server"));
+        let request: Value = serde_json::from_slice(request).unwrap();
+        assert!(matches!(
+            request["method"].as_str(),
+            Some("pane.get" | "pane.read" | "pane.process_info" | "session.snapshot")
+        ));
+        let mut calls = self.requests.lock().unwrap();
+        let call = calls.len();
+        calls.push(request.clone());
+        drop(calls);
+        self.endpoints.lock().unwrap().push(endpoint.into());
+        self.clock.advance(self.delay);
+        (self.reply)(call, &request)
+    }
+}
+
+struct NotReady;
+impl AdapterReadiness for NotReady {
+    fn ready(&self) -> bool {
+        false
+    }
+}
+
+struct Harness {
+    probe: HerdrProbe,
+    transport: Arc<TestTransport>,
+    resolver: Arc<TestResolver>,
+}
+fn harness(
+    resolver_delay: u64,
+    transport_delay: u64,
+    reply: impl Fn(usize, &Value) -> Result<Vec<u8>, ProbeError> + Send + Sync + 'static,
+) -> Harness {
+    let clock = Arc::new(TestClock::new());
+    let resolver = Arc::new(TestResolver {
+        clock: clock.clone(),
+        delay: resolver_delay,
+        calls: AtomicUsize::new(0),
+        default_endpoint: Mutex::new("isolated-endpoint".into()),
+    });
+    let transport = Arc::new(TestTransport {
+        requests: Mutex::new(Vec::new()),
+        endpoints: Mutex::new(Vec::new()),
+        clock: clock.clone(),
+        delay: transport_delay,
+        reply: Box::new(reply),
+    });
+    let probe = HerdrProbe::new(
+        resolver.clone(),
+        transport.clone(),
+        clock,
+        Arc::new(NotReady),
+    )
+    .with_cwd_resolver(Arc::new(TestPaths));
+    Harness {
+        probe,
+        transport,
+        resolver,
+    }
+}
+
+fn location() -> LaunchLocation {
+    LaunchLocation {
+        workspace_id: "w".into(),
+        tab_id: "w:t".into(),
+        pane_id: "w:p".into(),
+        terminal_id: "term-w".into(),
+        created_workspace: false,
+        created_pane: true,
+    }
+}
+fn read_request() -> PaneReadRequest {
+    PaneReadRequest {
+        target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+        location: location(),
+        max_lines: u32::MAX,
+    }
+}
+fn discovery_request() -> DiscoveryRequest {
+    DiscoveryRequest {
+        target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+        project_id: "c:/project".into(),
+        cwd: "c:/project".into(),
+        windows: true,
+    }
+}
+fn pane(id: &str, workspace: &str, terminal: &str, cwd: &str) -> Value {
+    json!({"pane_id":id,"workspace_id":workspace,"tab_id":format!("{workspace}:t"),"terminal_id":terminal,"cwd":cwd,"focused":false,"agent_status":"unknown","revision":1})
+}
+fn result(request: &Value, body: Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&json!({"id":request["id"],"result":body})).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+fn standard(call: usize, request: &Value) -> Vec<u8> {
+    match request["method"].as_str().unwrap() {
+        "pane.get" => result(
+            request,
+            json!({"type":"pane_info","pane":pane("w:p","w","term-w","c:/project")}),
+        ),
+        "pane.read" => result(
+            request,
+            json!({"type":"pane_read","read":{"pane_id":"w:p","workspace_id":"w","tab_id":"w:t","source":"recent_unwrapped","format":"text","text":"hello\n","truncated":false,"revision":7}}),
+        ),
+        "session.snapshot" => result(
+            request,
+            json!({"type":"session_snapshot","snapshot":{"version":"test","protocol":22,"workspaces":[{"workspace_id":"w","label":workspace_label("c:/project")},{"workspace_id":"other","label":"other"}],"panes":[pane("w:p","w","term-w","c:/project"),pane("other:p","other","term-other","c:/elsewhere")],"tabs":[],"layouts":[],"agents":[]}}),
+        ),
+        "pane.process_info" => result(
+            request,
+            json!({"type":"pane_process_info","process_info":{"pane_id":request["params"]["pane_id"],"shell_pid":10,"foreground_processes":[{"pid":10,"name":"pwsh.exe"},{"pid":20,"name":"node","argv":["node","app.js"],"cwd":"c:/project"}]}}),
+        ),
+        _ => panic!("不允許方法：{}（第 {call} 次）", request["method"]),
+    }
+}
+
+#[test]
+fn pane_read_uses_only_explicit_target_and_readonly_methods() {
+    let fixture = harness(0, 0, |call, request| Ok(standard(call, request)));
+    assert!(!fixture.probe.readiness.ready());
+    assert_eq!(
+        fixture.probe.read_pane(read_request()).unwrap(),
+        PaneReadSnapshot {
+            text: "hello\n".into(),
+            truncated: false,
+            revision: 7
+        }
+    );
+    assert_eq!(
+        fixture.transport.methods(),
+        ["pane.get", "pane.read", "pane.get"]
+    );
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 1);
+    let requests = fixture.transport.requests();
+    assert_eq!(requests[0]["params"], json!({"pane_id":"w:p"}));
+    assert_eq!(
+        requests[1]["params"],
+        json!({"pane_id":"w:p","source":"recent_unwrapped","format":"text","strip_ansi":true,"lines":256})
+    );
+    assert_eq!(requests[2]["params"], json!({"pane_id":"w:p"}));
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        if call == 1 {
+            body["result"]["read"]["text"] = json!("");
+            body["result"]["read"]["truncated"] = json!(true);
+        }
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()).unwrap(),
+        PaneReadSnapshot {
+            text: String::new(),
+            truncated: true,
+            revision: 7,
+        }
+    );
+    let fixture = harness(0, 0, |call, request| Ok(standard(call, request)));
+    let mut request = read_request();
+    request.max_lines = 0;
+    fixture.probe.read_pane(request).unwrap();
+    assert_eq!(fixture.transport.requests()[1]["params"]["lines"], 1);
+}
+
+#[test]
+fn pane_not_found_permission_denied_and_transport_errors_are_distinct() {
+    for (code, expected) in [
+        ("pane_not_found", ReadonlyError::PaneNotFound),
+        ("permission_denied", ReadonlyError::PermissionDenied),
+        ("unauthorized", ReadonlyError::PermissionDenied),
+        ("unsupported_method", ReadonlyError::Incompatible),
+    ] {
+        let fixture = harness(0, 0, move |_, request| {
+            Ok(format!(
+                "{{\"id\":\"{}\",\"error\":{{\"code\":\"{code}\",\"message\":\"hidden\"}}}}\n",
+                request["id"].as_str().unwrap()
+            )
+            .into_bytes())
+        });
+        assert_eq!(fixture.probe.read_pane(read_request()), Err(expected));
+        assert_eq!(fixture.transport.methods(), ["pane.get"]);
+    }
+    let fixture = harness(0, 0, |_, _| Err(ProbeError::PermissionDenied));
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::PermissionDenied)
+    );
+    let fixture = harness(0, 0, |_, _| Err(ProbeError::NotFound));
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Transport(ProbeError::NotFound))
+    );
+}
+
+#[test]
+fn wrong_id_envelope_and_required_fields_never_return_pane_text() {
+    let fixture = harness(0, 0, |call, request| {
+        if call == 1 {
+            return Ok(b"{\"id\":\"other\",\"result\":{\"type\":\"pane_read\"}}\n".to_vec());
+        }
+        Ok(standard(call, request))
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Incompatible)
+    );
+    assert_eq!(fixture.transport.methods(), ["pane.get", "pane.read"]);
+    for changed_at in [0, 1, 2] {
+        let fixture = harness(0, 0, move |call, request| {
+            let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+            if call == changed_at {
+                body["result"]["type"] = json!("unexpected");
+            }
+            Ok(serde_json::to_vec(&body)
+                .unwrap()
+                .into_iter()
+                .chain(Some(b'\n'))
+                .collect())
+        });
+        assert_eq!(
+            fixture.probe.read_pane(read_request()),
+            Err(ReadonlyError::Incompatible)
+        );
+    }
+    for key in [
+        "pane_id",
+        "workspace_id",
+        "tab_id",
+        "source",
+        "format",
+        "text",
+        "truncated",
+        "revision",
+    ] {
+        let fixture = harness(0, 0, move |call, request| {
+            if call != 1 {
+                return Ok(standard(call, request));
+            }
+            let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+            body["result"]["read"].as_object_mut().unwrap().remove(key);
+            Ok(serde_json::to_vec(&body)
+                .unwrap()
+                .into_iter()
+                .chain(Some(b'\n'))
+                .collect())
+        });
+        assert_eq!(
+            fixture.probe.read_pane(read_request()),
+            Err(ReadonlyError::Incompatible),
+            "缺少 {key}"
+        );
+    }
+    for key in [
+        "pane_id",
+        "workspace_id",
+        "tab_id",
+        "terminal_id",
+        "focused",
+        "agent_status",
+        "revision",
+    ] {
+        let fixture = harness(0, 0, move |call, request| {
+            if call != 0 {
+                return Ok(standard(call, request));
+            }
+            let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+            body["result"]["pane"].as_object_mut().unwrap().remove(key);
+            Ok(serde_json::to_vec(&body)
+                .unwrap()
+                .into_iter()
+                .chain(Some(b'\n'))
+                .collect())
+        });
+        assert_eq!(
+            fixture.probe.read_pane(read_request()),
+            Err(ReadonlyError::Incompatible),
+            "缺少 {key}"
+        );
+    }
+}
+
+#[test]
+fn mismatched_read_fields_and_terminal_replacement_are_rejected() {
+    for (key, value) in [
+        ("pane_id", "other:p"),
+        ("workspace_id", "other"),
+        ("tab_id", "other:t"),
+        ("source", "visible"),
+        ("format", "ansi"),
+    ] {
+        let fixture = harness(0, 0, move |call, request| {
+            if call != 1 {
+                return Ok(standard(call, request));
+            }
+            let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+            body["result"]["read"][key] = json!(value);
+            Ok(serde_json::to_vec(&body)
+                .unwrap()
+                .into_iter()
+                .chain(Some(b'\n'))
+                .collect())
+        });
+        assert_eq!(
+            fixture.probe.read_pane(read_request()),
+            Err(ReadonlyError::Incompatible)
+        );
+    }
+    for replaced_at in [0, 2] {
+        let fixture = harness(0, 0, move |call, request| {
+            let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+            if call == replaced_at {
+                body["result"]["pane"]["terminal_id"] = json!("term-other");
+            }
+            Ok(serde_json::to_vec(&body)
+                .unwrap()
+                .into_iter()
+                .chain(Some(b'\n'))
+                .collect())
+        });
+        assert_eq!(
+            fixture.probe.read_pane(read_request()),
+            Err(ReadonlyError::TerminalMismatch)
+        );
+        assert_eq!(
+            fixture.transport.methods().len(),
+            if replaced_at == 0 { 1 } else { 3 }
+        );
+    }
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        if call == 2 {
+            body["result"]["pane"]["workspace_id"] = json!("other");
+        }
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Incompatible)
+    );
+}
+
+#[test]
+fn invalid_utf8_oversized_envelope_and_output_are_rejected() {
+    let fixture = harness(0, 0, |call, request| {
+        if call == 1 {
+            Ok(vec![0xff, b'\n'])
+        } else {
+            Ok(standard(call, request))
+        }
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Incompatible)
+    );
+    let fixture = harness(0, 0, |call, request| {
+        if call == 1 {
+            Ok(vec![b'x'; crate::MAX_HERDR_LINE_BYTES + 1])
+        } else {
+            Ok(standard(call, request))
+        }
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::ResponseTooLarge)
+    );
+    let fixture = harness(0, 0, |call, request| {
+        if call != 1 {
+            return Ok(standard(call, request));
+        }
+        Ok(result(
+            request,
+            json!({"type":"pane_read","read":{"pane_id":"w:p","workspace_id":"w","tab_id":"w:t","source":"recent_unwrapped","format":"text","text":"x".repeat(MAX_PANE_OUTPUT_BYTES+1),"truncated":false,"revision":1}}),
+        ))
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::ResponseTooLarge)
+    );
+}
+
+#[test]
+fn read_deadline_includes_resolver_and_all_three_requests() {
+    let fixture = harness(200, 120, |call, request| Ok(standard(call, request)));
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Timeout)
+    );
+    assert_eq!(
+        fixture.transport.methods(),
+        ["pane.get", "pane.read", "pane.get"]
+    );
+    let fixture = harness(501, 0, |call, request| Ok(standard(call, request)));
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Timeout)
+    );
+    assert!(fixture.transport.methods().is_empty());
+}
+
+#[test]
+fn only_dedicated_panes_are_read_and_default_target_is_resolved() {
+    let fixture = harness(0, 0, |call, request| Ok(standard(call, request)));
+    let mut request = read_request();
+    request.location.created_pane = false;
+    assert_eq!(
+        fixture.probe.read_pane(request),
+        Err(ReadonlyError::NotDedicatedPane)
+    );
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 0);
+    let mut request = read_request();
+    request.target = HerdrTarget::Default;
+    assert_eq!(fixture.probe.read_pane(request).unwrap().text, "hello\n");
+    let mut request = discovery_request();
+    request.target = HerdrTarget::Default;
+    assert_eq!(fixture.probe.discover_panes(request).unwrap().len(), 1);
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fixture.transport.methods(),
+        [
+            "pane.get",
+            "pane.read",
+            "pane.get",
+            "session.snapshot",
+            "pane.process_info"
+        ]
+    );
+}
+
+#[test]
+fn default_target_moved_to_another_server_rejects_same_pane_id_before_read() {
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        body["result"]["pane"]["terminal_id"] = json!("term-from-other-server");
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    *fixture.resolver.default_endpoint.lock().unwrap() = "other-server".into();
+    let mut request = read_request();
+    request.target = HerdrTarget::Default;
+    assert_eq!(
+        fixture.probe.read_pane(request),
+        Err(ReadonlyError::TerminalMismatch)
+    );
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.transport.endpoints(), ["other-server"]);
+    assert_eq!(fixture.transport.methods(), ["pane.get"]);
+}
+
+#[test]
+fn discovery_uses_selected_workspace_only_and_excludes_shell() {
+    let fixture = harness(0, 0, |call, request| Ok(standard(call, request)));
+    let candidates = fixture.probe.discover_panes(discovery_request()).unwrap();
+    assert_eq!(
+        candidates,
+        vec![DiscoveryCandidate {
+            pane_id: "w:p".into(),
+            pid: 20,
+            name: "node".into(),
+            argv: Some(vec!["node".into(), "app.js".into()]),
+            cwd: Some("c:/project".into())
+        }]
+    );
+    assert_eq!(
+        fixture.transport.methods(),
+        ["session.snapshot", "pane.process_info"]
+    );
+    assert_eq!(
+        fixture.transport.requests()[1]["params"],
+        json!({"pane_id":"w:p"})
+    );
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        if call == 1 {
+            body["result"]["process_info"]["foreground_processes"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        }
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    assert_eq!(
+        fixture.probe.discover_panes(discovery_request()),
+        Ok(Vec::new())
+    );
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        if call == 0 {
+            body["result"]["snapshot"]["workspaces"][0]["label"] = json!("other");
+        }
+        if call == 1 {
+            body["result"]["process_info"]["shell_pid"] = Value::Null;
+        }
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    assert_eq!(
+        fixture.probe.discover_panes(discovery_request()),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        fixture.transport.methods(),
+        ["session.snapshot", "pane.process_info"]
+    );
+}
+
+#[test]
+fn discovery_rejects_ambiguous_workspace_and_invalid_process_info() {
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        if call == 0 {
+            body["result"]["snapshot"]["workspaces"][1]["label"] =
+                json!(workspace_label("c:/project"));
+        }
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    assert_eq!(
+        fixture.probe.discover_panes(discovery_request()),
+        Err(ReadonlyError::Workspace(WorkspaceIssue::Ambiguous))
+    );
+    assert_eq!(fixture.transport.methods(), ["session.snapshot"]);
+    for changed in ["pane_id", "foreground_processes"] {
+        let fixture = harness(0, 0, move |call, request| {
+            let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+            if call == 1 {
+                body["result"]["process_info"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(changed);
+            }
+            Ok(serde_json::to_vec(&body)
+                .unwrap()
+                .into_iter()
+                .chain(Some(b'\n'))
+                .collect())
+        });
+        assert_eq!(
+            fixture.probe.discover_panes(discovery_request()),
+            Err(ReadonlyError::Incompatible)
+        );
+    }
+    let fixture = harness(0, 0, |call, request| {
+        let mut body: Value = serde_json::from_slice(&standard(call, request)).unwrap();
+        if call == 1 {
+            body["id"] = json!("wrong-id");
+        }
+        Ok(serde_json::to_vec(&body)
+            .unwrap()
+            .into_iter()
+            .chain(Some(b'\n'))
+            .collect())
+    });
+    assert_eq!(
+        fixture.probe.discover_panes(discovery_request()),
+        Err(ReadonlyError::Incompatible)
+    );
+}
+
+#[test]
+fn discovery_requests_share_one_deadline() {
+    let fixture = harness(200, 300, |call, request| Ok(standard(call, request)));
+    assert_eq!(
+        fixture.probe.discover_panes(discovery_request()),
+        Err(ReadonlyError::Timeout)
+    );
+    assert_eq!(fixture.transport.methods(), ["session.snapshot"]);
+}
+
+#[test]
+fn timed_out_reader_owns_shared_slot_until_cleanup() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let blocking = gate.clone();
+    let fixture = harness(0, 0, move |call, request| {
+        if call == 0 {
+            while !blocking.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(standard(call, request))
+    });
+    assert_eq!(
+        fixture.probe.read_pane(read_request()),
+        Err(ReadonlyError::Timeout)
+    );
+    assert_eq!(
+        fixture.probe.discover_panes(discovery_request()),
+        Err(ReadonlyError::Busy)
+    );
+    assert_eq!(fixture.transport.methods(), ["pane.get"]);
+    gate.store(true, Ordering::Release);
+    let limit = Instant::now() + Duration::from_secs(1);
+    while !fixture
+        .probe
+        .pending
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .load(Ordering::Acquire)
+    {
+        assert!(Instant::now() < limit, "唯讀 worker 未完成清理");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(fixture.probe.discover_panes(discovery_request()).is_ok());
+}

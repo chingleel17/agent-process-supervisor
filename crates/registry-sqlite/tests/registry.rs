@@ -61,6 +61,7 @@ fn scope(id: &str, project: &str, name: &str) -> ScopeSummary {
         port_drifted: true,
         started_by_session_id: Some("session-a".to_owned()),
         last_verified: Some("2026-11-12T00:00:00Z".to_owned()),
+        readiness_reason: None,
     }
 }
 

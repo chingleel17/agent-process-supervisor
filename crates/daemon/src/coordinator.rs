@@ -13,11 +13,11 @@ use agent_proc_core::discovery::{
     ProjectPaths,
 };
 use agent_proc_core::error::{CoreError, ErrorCode};
-use agent_proc_core::evidence::Evidence;
+use agent_proc_core::evidence::{Evidence, MissingReason};
 use agent_proc_core::fingerprint::fingerprint_argv;
 use agent_proc_core::protocol::{
-    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogsRequest, ProcessMember, Request,
-    RequestHandler, Response, ScopeDetail, ScopeTarget, SurfacePreference,
+    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogSource, LogsRequest, ProcessMember,
+    Request, RequestHandler, Response, ScopeDetail, ScopeTarget, SurfacePreference,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::redact::{redact_argv, redact_text};
@@ -245,9 +245,12 @@ impl Coordinator {
                 self.enumerator.as_ref(),
                 self.paths.as_ref(),
             );
-            if let DiscoveryResult::Candidates { candidates } =
-                discovery.discover(key, &request.argv, windows_domain(key))?
-            {
+            if let DiscoveryResult::Candidates { candidates } = discovery.discover_with_candidates(
+                key,
+                &request.argv,
+                windows_domain(key),
+                self.placement.discover(request, key),
+            )? {
                 if let Some(candidate) = candidates.iter().find(|candidate| candidate.reusable()) {
                     return self.observe_candidate(request, key, &fingerprint, candidate);
                 }
@@ -534,17 +537,12 @@ impl Coordinator {
                 cause
             });
         }
-        let readiness = if placement.kind == SurfaceKind::Herdr {
-            scope.readiness = Readiness::Unknown;
-            Ok(EnsureResult::Started)
-        } else {
-            self.check_readiness(
-                &mut scope,
-                true,
-                Duration::from_millis(request.readiness_timeout_ms),
-            )
-        };
         scope.process_status = ProcessStatus::Running;
+        let readiness = self.check_readiness(
+            &mut scope,
+            true,
+            Duration::from_millis(request.readiness_timeout_ms),
+        );
         if let Err(cause) = self.registry.save(&scope) {
             return Err(if placement.kind == SurfaceKind::Herdr {
                 error(
@@ -690,7 +688,7 @@ impl Coordinator {
         let launch = self.registry.get_launch(&scope.scope_id)?;
         let herdr_launch_missing = scope.host_surface == "herdr" && launch.is_none();
         let identity = match (
-            launch.and_then(|launch| launch.root_pid),
+            launch.as_ref().and_then(|launch| launch.root_pid),
             record.pid_start_time,
         ) {
             (Some(pid), Some(start_time)) => Some(ProcessIdentity {
@@ -717,19 +715,36 @@ impl Coordinator {
                 scope.boundary_reference,
                 Some(BoundaryReference::HerdrPane { .. })
             ) {
-                // 6.6 前僅以作業系統證據保守確認 root；不得用平台 backend 停止 Herdr pane。
+                // Herdr pane 只定位，服務身分由 OS 證據與保存的 cwd 核對。
                 let evidence = self
                     .observer
                     .observe(&scope.service_key.domain, identity.pid);
-                if let (Evidence::Present(start), Evidence::Present(argv)) =
-                    (evidence.start_time, evidence.argv)
-                {
-                    alive = start == identity.start_time
-                        && fingerprint_argv(&argv, windows_domain(&scope.service_key))
-                            == record.argv_fingerprint;
-                }
-                if !alive {
-                    unknown = true;
+                match evidence.start_time {
+                    Evidence::Missing(MissingReason::ProcessExited) => {}
+                    Evidence::Present(start) if start != identity.start_time => {}
+                    Evidence::Present(_) => {
+                        let cwd_matches = matches!(
+                            (&evidence.cwd, launch.as_ref()),
+                            (Evidence::Present(cwd), Some(launch))
+                                if matches!(
+                                    (self.paths.canonicalize(Path::new(cwd)), self.paths.canonicalize(Path::new(&launch.cwd))),
+                                    (Ok(actual), Ok(expected)) if actual == expected
+                                )
+                        );
+                        alive = evidence.pid == Evidence::Present(identity.pid)
+                            && matches!(&evidence.argv, Evidence::Present(argv)
+                                if fingerprint_argv(argv, windows_domain(&scope.service_key)) == record.argv_fingerprint)
+                            && cwd_matches
+                            && self
+                                .observer
+                                .inspect(&identity.domain, identity.pid)
+                                .ok()
+                                .flatten()
+                                .as_ref()
+                                == Some(identity);
+                        unknown = !alive;
+                    }
+                    Evidence::Missing(_) => unknown = true,
                 }
             } else if let Some(boundary) = &scope.boundary_reference {
                 // root 可先退出；由 backend 的完整邊界證據判斷後代，不只查 root PID。
@@ -757,6 +772,7 @@ impl Coordinator {
         };
         if !alive {
             scope.readiness = Readiness::Unknown;
+            scope.readiness_reason = None;
             scope.actual_port = None;
             scope.port_drifted = false;
             self.readiness
@@ -816,9 +832,7 @@ impl Coordinator {
         timeout: Duration,
     ) -> Result<EnsureResult, CoreError> {
         if scope.host_surface == "herdr" {
-            // 6.5 前不能以 pane 或後端程序邊界推導 Herdr 的 port readiness。
-            scope.readiness = Readiness::Unknown;
-            return Ok(EnsureResult::ReusedExisting);
+            return self.check_herdr_readiness(scope, wait, timeout);
         }
         let Some(declared) = scope.declared_port else {
             scope.readiness = Readiness::Unknown;
@@ -931,6 +945,156 @@ impl Coordinator {
         }
     }
 
+    /// Herdr 沒有受管理的程序邊界；只接受重新核身分後的原服務 listener。
+    fn check_herdr_readiness(
+        &self,
+        scope: &mut ScopeSummary,
+        wait: bool,
+        timeout: Duration,
+    ) -> Result<EnsureResult, CoreError> {
+        let Some(declared) = scope.declared_port else {
+            scope.readiness = Readiness::Unknown;
+            scope.readiness_reason = None;
+            self.readiness
+                .lock()
+                .map_err(lock_error)?
+                .insert(scope.scope_id.clone(), ReadinessResult::unknown());
+            return Ok(EnsureResult::ReusedExisting);
+        };
+        let started = Instant::now();
+        loop {
+            let Some(mut record) = self.registry.find(&scope.scope_id)? else {
+                scope.readiness = Readiness::Unknown;
+                scope.readiness_reason = None;
+                return Ok(EnsureResult::ReusedUnhealthy);
+            };
+            record.summary = scope.clone();
+            let (alive, identity) = self.verify(&mut record)?;
+            if !alive {
+                *scope = record.summary;
+                return Ok(EnsureResult::ReusedUnhealthy);
+            }
+            scope.last_verified = record.summary.last_verified.clone();
+            scope.process_status = ProcessStatus::Running;
+            let identity = identity.expect("已驗證 Herdr 程序身分");
+            let mut found = None;
+            let mut foreign_declared = false;
+            let mut owner_unverified = false;
+            for port in declared..=declared.saturating_add(10) {
+                match self.ports.owner(&identity.domain, port) {
+                    Err(_) => owner_unverified = true,
+                    Ok(Evidence::Present(Some(pid))) if pid == identity.pid => {
+                        if self
+                            .observer
+                            .inspect(&identity.domain, pid)
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            == Some(&identity)
+                        {
+                            found = Some(port);
+                            break;
+                        }
+                        owner_unverified = true;
+                    }
+                    Ok(Evidence::Present(Some(_))) if port == declared => foreign_declared = true,
+                    Ok(Evidence::Missing(_)) => owner_unverified = true,
+                    _ => {}
+                }
+            }
+            if foreign_declared || owner_unverified && found.is_none() {
+                if owner_unverified && !foreign_declared {
+                    self.event(
+                        &scope.scope_id,
+                        "port_ownership_unverified",
+                        "port 歸屬未驗證；不宣稱 Herdr readiness",
+                    )?;
+                }
+                self.herdr_pending_readiness(scope)?;
+                if owner_unverified && !foreign_declared {
+                    scope.readiness_reason = Some("port_ownership_unverified".into());
+                }
+                return Ok(if foreign_declared {
+                    EnsureResult::PortConflict
+                } else {
+                    EnsureResult::ReusedUnhealthy
+                });
+            }
+            if let Some(port) = found {
+                let budget = timeout.saturating_sub(started.elapsed());
+                let result = self.health.probe(
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                    if wait {
+                        budget.min(PROBE_INTERVAL).max(Duration::from_millis(1))
+                    } else {
+                        PROBE_INTERVAL
+                    },
+                );
+                // 探測期間可能換 PID 或接手埠；重新核對後才可發佈 READY。
+                let (still_alive, _) = self.verify(&mut record)?;
+                if !still_alive {
+                    *scope = record.summary;
+                    return Ok(EnsureResult::ReusedUnhealthy);
+                }
+                if !matches!(self.ports.owner(&identity.domain, port), Ok(Evidence::Present(Some(pid))) if pid == identity.pid)
+                    || self
+                        .observer
+                        .inspect(&identity.domain, identity.pid)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(&identity)
+                {
+                    self.event(
+                        &scope.scope_id,
+                        "port_ownership_unverified",
+                        "port 在健康探測後無法重新確認歸屬",
+                    )?;
+                    self.herdr_pending_readiness(scope)?;
+                    scope.readiness_reason = Some("port_ownership_unverified".into());
+                    return Ok(EnsureResult::ReusedUnhealthy);
+                }
+                scope.actual_port = Some(port);
+                scope.port_drifted = port != declared;
+                scope.readiness = result.readiness;
+                scope.readiness_reason = None;
+                self.readiness
+                    .lock()
+                    .map_err(lock_error)?
+                    .insert(scope.scope_id.clone(), result);
+                if result.readiness != Readiness::Pending {
+                    return Ok(if result.readiness == Readiness::Unhealthy {
+                        EnsureResult::ReusedUnhealthy
+                    } else {
+                        EnsureResult::ReusedExisting
+                    });
+                }
+            } else {
+                self.herdr_pending_readiness(scope)?;
+            }
+            if !wait || started.elapsed() >= timeout {
+                return Ok(EnsureResult::ReusedUnhealthy);
+            }
+            thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
+        }
+    }
+
+    fn herdr_pending_readiness(&self, scope: &mut ScopeSummary) -> Result<(), CoreError> {
+        scope.readiness = Readiness::Pending;
+        scope.readiness_reason = None;
+        scope.actual_port = None;
+        scope.port_drifted = false;
+        self.readiness.lock().map_err(lock_error)?.insert(
+            scope.scope_id.clone(),
+            ReadinessResult {
+                readiness: Readiness::Pending,
+                basis: ReadinessBasis::None,
+                http_status: None,
+            },
+        );
+        Ok(())
+    }
+
     fn new_summary(
         &self,
         key: &ServiceKey,
@@ -945,6 +1109,7 @@ impl Coordinator {
             owner_status: OwnerStatus::Unknown,
             surface_status: SurfaceStatus::Active,
             readiness: Readiness::Unknown,
+            readiness_reason: None,
             host_surface: "managed".into(),
             ownership,
             boundary_quality: BoundaryQuality::Unverified,
@@ -1042,6 +1207,16 @@ impl Coordinator {
                             record.summary.process_status = ProcessStatus::Unknown;
                             record.summary.boundary_verified = false;
                             record.summary.last_verified = Some(self.clock.now());
+                            if record.summary.host_surface == "herdr" {
+                                record.summary.readiness = Readiness::Unknown;
+                                record.summary.readiness_reason = None;
+                                record.summary.actual_port = None;
+                                record.summary.port_drifted = false;
+                                self.readiness
+                                    .lock()
+                                    .map_err(lock_error)?
+                                    .remove(&record.summary.scope_id);
+                            }
                         }
                     }
                     self.registry.save(&record.summary)?;
@@ -1152,11 +1327,44 @@ impl Coordinator {
     }
 
     fn logs(&self, request: &LogsRequest) -> Result<Response, CoreError> {
-        let record = self.resolve(&request.target)?;
-        let path = self
+        let mut record = self.resolve(&request.target)?;
+        let launch = self
             .registry
             .get_launch(&record.summary.scope_id)?
-            .and_then(|launch| launch.log_path)
+            .ok_or_else(|| error(ErrorCode::InvalidRequest, "此 scope 沒有日誌"))?;
+        if record.summary.host_surface == "herdr" {
+            if launch.surface.kind != SurfaceKind::Herdr || !launch.surface.created_pane {
+                return Err(error(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 專用 pane 證據不足，不可讀取日誌",
+                ));
+            }
+            let (alive, _) = self.verify(&mut record)?;
+            if !alive {
+                return Err(error(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 原服務身分無法確認，不可讀取日誌",
+                ));
+            }
+            let lines = request.max_lines.min(MAX_OUTPUT_LINES).min(256);
+            let bytes = request.max_bytes.min(MAX_OUTPUT_BYTES);
+            let snapshot = self.placement.read_pane(&launch.surface, lines as u32)?;
+            let (alive, _) = self.verify(&mut record)?;
+            if !alive {
+                return Err(error(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 原服務已換工作或退出，不回傳日誌",
+                ));
+            }
+            let snapshot = bounded_pane_output(&snapshot.text, snapshot.truncated, bytes, lines)?;
+            return Ok(Response::Logs {
+                text: redact_text(&snapshot.text),
+                truncated: snapshot.truncated,
+                source: Some(LogSource::Herdr),
+            });
+        }
+        let path = launch
+            .log_path
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "此 scope 沒有日誌"))?;
         if !Path::new(&path).starts_with(&self.log_root) {
             return Err(error(ErrorCode::InvalidRequest, "日誌路徑不在指定根目錄"));
@@ -1170,6 +1378,7 @@ impl Coordinator {
             return Ok(Response::Logs {
                 text: String::new(),
                 truncated: length > 0,
+                source: Some(LogSource::Managed),
             });
         }
         let start = length.saturating_sub(bytes as u64);
@@ -1198,8 +1407,53 @@ impl Coordinator {
         Ok(Response::Logs {
             text: redact_text(&text[offset..]),
             truncated: start > 0 || offset > 0,
+            source: Some(LogSource::Managed),
         })
     }
+}
+
+fn bounded_pane_output(
+    text: &str,
+    truncated: bool,
+    bytes: usize,
+    lines: usize,
+) -> Result<agent_proc_core::surface::OutputSnapshot, CoreError> {
+    if text.len() > MAX_OUTPUT_BYTES {
+        return Err(error(
+            ErrorCode::SurfaceUnreachable,
+            "Herdr 日誌回應超過位元組上限",
+        ));
+    }
+    if bytes == 0 || lines == 0 {
+        return Ok(agent_proc_core::surface::OutputSnapshot {
+            text: String::new(),
+            truncated: truncated || !text.is_empty(),
+        });
+    }
+    let mut start = text.len().saturating_sub(bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    let skip = if tail.ends_with('\n') {
+        lines
+    } else {
+        lines - 1
+    };
+    let line_start = tail
+        .rmatch_indices('\n')
+        .nth(skip)
+        .map_or(0, |(at, _)| at + 1);
+    let incomplete = if start > 0 {
+        tail.find('\n').map_or(tail.len(), |at| at + 1)
+    } else {
+        0
+    };
+    let offset = line_start.max(incomplete);
+    Ok(agent_proc_core::surface::OutputSnapshot {
+        text: tail[offset..].into(),
+        truncated: truncated || start > 0 || offset > 0,
+    })
 }
 
 impl RequestHandler for Coordinator {

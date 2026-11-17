@@ -103,6 +103,13 @@ pub struct LogsRequest {
     pub max_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogSource {
+    Managed,
+    Herdr,
+}
+
 /// 僅供稽核分類，不構成停止授權。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +209,8 @@ pub enum Response {
     Logs {
         text: String,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<LogSource>,
     },
     Stop(Box<StopResponse>),
     /// 業務錯誤；`existing` 供 SERVICE_CONFLICT、PORT_CONFLICT 等附上既有 scope 摘要。
@@ -345,5 +354,33 @@ mod tests {
         assert_eq!(value["source"], "cli");
         assert_eq!(value["target"]["scope_id"], "scope-test");
         assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+    }
+
+    #[test]
+    fn log_source_is_optional_and_protocol_two_response_remains_readable() {
+        let old = json!({"kind":"logs","text":"old","truncated":false});
+        assert_eq!(
+            serde_json::from_value::<Response>(old).unwrap(),
+            Response::Logs {
+                text: "old".into(),
+                truncated: false,
+                source: None,
+            }
+        );
+        let new = Response::Logs {
+            text: "pane".into(),
+            truncated: true,
+            source: Some(LogSource::Herdr),
+        };
+        let json = to_value(new).unwrap();
+        assert_eq!(json["source"], "herdr");
+        #[derive(Deserialize)]
+        struct OldLogs {
+            text: String,
+            truncated: bool,
+        }
+        let old: OldLogs = serde_json::from_value(json).unwrap();
+        assert_eq!(old.text, "pane");
+        assert!(old.truncated);
     }
 }

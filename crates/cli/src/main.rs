@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 #[cfg(unix)]
@@ -24,6 +24,7 @@ mod init;
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOG_BYTES: usize = 128 * 1024;
 const MAX_LOG_LINES: usize = 10_000;
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 struct CliError {
@@ -114,6 +115,8 @@ enum Action {
         domain: String,
         lines: usize,
         bytes: usize,
+        follow: bool,
+        since: Option<String>,
     },
     Stop {
         scope: String,
@@ -164,6 +167,8 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut refresh = false;
     let mut lines = DEFAULT_LOG_LINES;
     let mut bytes = DEFAULT_LOG_BYTES;
+    let mut follow = false;
+    let mut since = None;
     let mut json_output = false;
     let mut dry_run = false;
     let mut index = 0;
@@ -187,6 +192,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 | "--herdr-session"
                 | "--lines"
                 | "--bytes"
+                | "--since"
         );
         let value = if takes_value {
             index += 1;
@@ -241,9 +247,10 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                     .parse()
                     .map_err(|_| CliError::invalid("--bytes 必須是整數"))?
             }
+            "--since" => since = value.map(str::to_owned),
+            "--follow" => follow = true,
             "--json" => json_output = true,
             "--dry-run" => dry_run = true,
-            "--follow" | "--since" => return Err(CliError::invalid(format!("{option} 尚未支援"))),
             "--stop-on-session-end" => {
                 return Err(CliError::invalid(
                     "不支援自動停止旗標 --stop-on-session-end",
@@ -259,6 +266,9 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         || !create_workspace
         || session.is_some()
         || herdr_session.is_some();
+    if command != "logs" && (follow || since.is_some()) {
+        return Err(CliError::invalid("--follow 與 --since 僅供 logs 使用"));
+    }
     if dry_run && command != "stop" {
         return Err(CliError::invalid("此命令不支援 --dry-run"));
     }
@@ -347,6 +357,8 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 domain,
                 lines,
                 bytes,
+                follow,
+                since,
             }
         }
         "daemon"
@@ -452,7 +464,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
-                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope>；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；daemon start|stop|status\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
+                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
         }
@@ -464,6 +476,64 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             Ok(status.code().unwrap_or(1))
         }
         Action::Daemon { command } => daemon_command(&command, json_output),
+        Action::Logs {
+            scope,
+            project,
+            domain,
+            lines,
+            bytes,
+            follow,
+            since,
+        } if follow || since.is_some() => {
+            if follow && json_output {
+                return Err(CliError::invalid("logs --follow 不支援 --json"));
+            }
+            let resolver = ProjectResolver::new(OsProjectFileSystem);
+            let target = target(&resolver, &scope, project.as_deref(), &domain)?;
+            let endpoint = Endpoint::for_user()?;
+            start(&endpoint)?;
+            let detail = ipc::call(
+                &endpoint,
+                ipc::PROTOCOL_VERSION,
+                Request::Inspect(InspectRequest {
+                    target: target.clone(),
+                    refresh: false,
+                }),
+            )?;
+            let Response::Inspect(detail) = detail else {
+                return render(detail, json_output);
+            };
+            if let Some(_since) = since {
+                return Err(CliError::invalid(
+                    if detail.summary.host_surface == "herdr" {
+                        "Herdr pane 日誌不支援 --since"
+                    } else {
+                        "此日誌來源尚未支援 --since"
+                    },
+                ));
+            }
+            if detail.summary.host_surface != "herdr" {
+                return Err(CliError::invalid("managed 日誌尚未支援 --follow"));
+            }
+            eprintln!("Herdr pane 日誌 best-effort 追蹤；快照可能漏行或重複");
+            let request = LogsRequest {
+                target,
+                max_lines: lines,
+                max_bytes: bytes,
+            };
+            follow_logs(
+                || {
+                    ipc::call(
+                        &endpoint,
+                        ipc::PROTOCOL_VERSION,
+                        Request::Logs(request.clone()),
+                    )
+                    .map_err(CliError::from)
+                },
+                || true,
+                &mut io::stdout().lock(),
+            )
+        }
         action => {
             let resolver = ProjectResolver::new(OsProjectFileSystem);
             let request = match action {
@@ -536,6 +606,8 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     domain,
                     lines,
                     bytes,
+                    follow: _,
+                    since: _,
                 } => Request::Logs(LogsRequest {
                     target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
                     max_lines: lines,
@@ -559,6 +631,61 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             render(response, json_output)
         }
     }
+}
+
+/// 每次呼叫使用既有 Logs operation；離線／取消時 client 不再發下一筆請求。
+fn follow_logs<F, C, W>(mut fetch: F, mut active: C, output: &mut W) -> Result<i32, CliError>
+where
+    F: FnMut() -> Result<Response, CliError>,
+    C: FnMut() -> bool,
+    W: Write,
+{
+    let mut previous = String::new();
+    while active() {
+        let response = fetch()?;
+        let Response::Logs {
+            text,
+            truncated,
+            source,
+        } = response
+        else {
+            return render(response, false);
+        };
+        if source != Some(agent_proc_core::protocol::LogSource::Herdr) {
+            return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
+        }
+        let next = follow_delta(&previous, &text);
+        if let Err(error) = output
+            .write_all(next.as_bytes())
+            .and_then(|()| output.flush())
+        {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(0);
+            }
+            return Err(CliError::from(error));
+        }
+        if truncated {
+            eprintln!("Herdr pane 快照已截斷，追蹤可能漏行或重複");
+        }
+        previous = text;
+        if active() {
+            thread::sleep(FOLLOW_INTERVAL);
+        }
+    }
+    Ok(0)
+}
+
+fn follow_delta<'a>(previous: &str, current: &'a str) -> &'a str {
+    if previous == current {
+        return "";
+    }
+    current
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain(Some(current.len()))
+        .rev()
+        .find(|&at| previous.ends_with(&current[..at]))
+        .map_or(current, |at| &current[at..])
 }
 
 fn target(
@@ -657,11 +784,27 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        Response::Logs { text, truncated } => {
+        Response::Logs {
+            text,
+            truncated,
+            source,
+        } => {
             if json_output {
-                println!("{}", json!({"text": text, "truncated": truncated}));
+                println!(
+                    "{}",
+                    json!({"text": text, "truncated": truncated, "source": source})
+                );
             } else {
                 print!("{text}");
+                if let Some(source) = source {
+                    eprintln!(
+                        "日誌來源：{}",
+                        match source {
+                            agent_proc_core::protocol::LogSource::Herdr => "herdr pane",
+                            agent_proc_core::protocol::LogSource::Managed => "managed 檔案",
+                        }
+                    );
+                }
                 if truncated {
                     eprintln!("日誌已截斷");
                 }
@@ -1143,5 +1286,106 @@ mod tests {
             parse_words(&["list", "--all"]).unwrap().action,
             Action::List { all: true, .. }
         ));
+    }
+
+    #[test]
+    fn logs_flags_are_scoped_to_logs_and_since_requires_value() {
+        assert!(matches!(
+            parse_words(&["logs", "scope-test", "--follow"])
+                .unwrap()
+                .action,
+            Action::Logs {
+                follow: true,
+                since: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_words(&["logs", "scope-test", "--since", "2026-11-17T00:00:00Z"])
+                .unwrap()
+                .action,
+            Action::Logs { since: Some(_), .. }
+        ));
+        for args in [
+            vec!["logs", "scope-test", "--since"],
+            vec!["list", "--follow"],
+            vec!["ensure", "web", "--follow", "--", "vite"],
+        ] {
+            assert_eq!(parse_words(&args).unwrap_err().code, "INVALID_REQUEST");
+        }
+    }
+
+    #[test]
+    fn follow_uses_existing_snapshots_without_reprinting_overlap_and_stops_on_cancel() {
+        use std::cell::Cell;
+        let snapshots = ["前段\n", "前段\n新增\n"];
+        let fetches = Cell::new(0);
+        let checks = Cell::new(0);
+        let mut output = Vec::new();
+        let exit = follow_logs(
+            || {
+                let index = fetches.get();
+                fetches.set(index + 1);
+                Ok(Response::Logs {
+                    text: snapshots[index].into(),
+                    truncated: false,
+                    source: Some(agent_proc_core::protocol::LogSource::Herdr),
+                })
+            },
+            || {
+                let index = checks.get();
+                checks.set(index + 1);
+                index < 4
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(String::from_utf8(output).unwrap(), "前段\n新增\n");
+        assert_eq!(follow_delta("abc\n", "bc\ndef\n"), "def\n");
+    }
+
+    #[test]
+    fn follow_rejects_changed_source_and_broken_pipe_ends_client_polling() {
+        let mut output = Vec::new();
+        let error = follow_logs(
+            || {
+                Ok(Response::Logs {
+                    text: "x".into(),
+                    truncated: false,
+                    source: Some(agent_proc_core::protocol::LogSource::Managed),
+                })
+            },
+            || true,
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_REQUEST");
+        struct ClosedPipe;
+        impl Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut calls = 0;
+        let exit = follow_logs(
+            || {
+                calls += 1;
+                Ok(Response::Logs {
+                    text: "x".into(),
+                    truncated: false,
+                    source: Some(agent_proc_core::protocol::LogSource::Herdr),
+                })
+            },
+            || true,
+            &mut ClosedPipe,
+        )
+        .unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(calls, 1);
     }
 }

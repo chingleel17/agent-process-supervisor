@@ -169,6 +169,7 @@ fn managed_is_always_available_and_client_exit_does_not_stop_fixture() {
         port_drifted: false,
         started_by_session_id: None,
         last_verified: None,
+        readiness_reason: None,
     };
     assert!(!scope.stoppable());
     scope.boundary_quality = BoundaryQuality::Verified;

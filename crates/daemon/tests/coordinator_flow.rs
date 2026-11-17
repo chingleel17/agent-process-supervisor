@@ -170,6 +170,7 @@ struct FakeBackend {
     stop_entered: AtomicBool,
     change_on_stop: AtomicBool,
     unreadable_after_stop: AtomicBool,
+    unreadable_identity: AtomicBool,
     /// 模擬邊界存在性無法確認（例如 Job 名稱消失但沒有結束證明）。
     boundary_unknown: AtomicBool,
     /// 模擬邊界已確認清空（群組無成員或持有程序已證明結束）後 root PID 才被重用。
@@ -361,8 +362,9 @@ impl ProcessObserver for Observer {
         let herdr = self.0.herdr_evidence.lock().unwrap().get(&pid).cloned();
         ProcessEvidence {
             pid: Evidence::Present(pid),
-            start_time: if self.0.unreadable_after_stop.load(Ordering::SeqCst)
-                && self.0.terminations.load(Ordering::SeqCst) > 0
+            start_time: if self.0.unreadable_identity.load(Ordering::SeqCst)
+                || self.0.unreadable_after_stop.load(Ordering::SeqCst)
+                    && self.0.terminations.load(Ordering::SeqCst) > 0
             {
                 Evidence::Missing(MissingReason::AccessDenied)
             } else {
@@ -400,9 +402,15 @@ impl ProjectPaths for Paths {
 }
 
 #[derive(Default)]
-struct Ports(Mutex<HashMap<u16, u32>>, AtomicBool);
+struct Ports(Mutex<HashMap<u16, u32>>, AtomicBool, AtomicBool);
 impl PortProbe for Ports {
     fn owner(&self, _: &ExecutionDomain, port: u16) -> Result<Evidence<Option<u32>>, CoreError> {
+        if self.2.load(Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::SurfaceUnreachable,
+                message: "listener 暫時不可讀".into(),
+            });
+        }
         if self.1.load(Ordering::SeqCst) {
             return Ok(Evidence::Missing(MissingReason::Unsupported));
         }
@@ -412,9 +420,12 @@ impl PortProbe for Ports {
     }
 }
 
-struct Health(AtomicBool);
+struct Health(AtomicBool, Mutex<Option<Box<dyn Fn() + Send + Sync>>>);
 impl HealthProbe for Health {
     fn probe(&self, _: SocketAddr, _: Duration) -> ReadinessResult {
+        if let Some(callback) = self.1.lock().unwrap().as_ref() {
+            callback();
+        }
         if self.0.load(Ordering::SeqCst) {
             ReadinessResult {
                 readiness: Readiness::Unhealthy,
@@ -458,6 +469,13 @@ struct TestHerdr {
     error: Mutex<Option<ProbeError>>,
     outcome: Mutex<Option<LaunchOutcome>>,
     contexts: Mutex<Vec<LaunchContextSnapshot>>,
+    log_text: Mutex<String>,
+    log_error: AtomicBool,
+    read_calls: AtomicUsize,
+    candidates: Mutex<Vec<ProcessCandidate>>,
+    discovery_error: AtomicBool,
+    discovery_calls: AtomicUsize,
+    discovery_targets: Mutex<Vec<HerdrTarget>>,
 }
 
 impl TestHerdr {
@@ -471,11 +489,57 @@ impl TestHerdr {
             error: Mutex::new(None),
             outcome: Mutex::new(None),
             contexts: Mutex::new(Vec::new()),
+            log_text: Mutex::new("Herdr pane 內容\n".into()),
+            log_error: AtomicBool::new(false),
+            read_calls: AtomicUsize::new(0),
+            candidates: Mutex::new(Vec::new()),
+            discovery_error: AtomicBool::new(false),
+            discovery_calls: AtomicUsize::new(0),
+            discovery_targets: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl HerdrPlacementProvider for TestHerdr {
+    fn read_pane(
+        &self,
+        reference: &SurfaceReference,
+        max_lines: u32,
+    ) -> Result<OutputSnapshot, CoreError> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(reference.pane_id.as_deref(), Some("pane-test"));
+        assert!(max_lines <= 256);
+        if self.log_error.load(Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::SurfaceUnreachable,
+                message: "pane 不可讀 token=private".into(),
+            });
+        }
+        Ok(OutputSnapshot {
+            text: self.log_text.lock().unwrap().clone(),
+            truncated: false,
+        })
+    }
+
+    fn discover(
+        &self,
+        request: &EnsureRequest,
+        _: &ServiceKey,
+    ) -> Result<Vec<ProcessCandidate>, CoreError> {
+        self.discovery_calls.fetch_add(1, Ordering::SeqCst);
+        self.discovery_targets
+            .lock()
+            .unwrap()
+            .push(request.herdr_target.clone());
+        if self.discovery_error.load(Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::SurfaceUnreachable,
+                message: "Herdr 查詢逾時".into(),
+            });
+        }
+        Ok(self.candidates.lock().unwrap().clone())
+    }
+
     fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError> {
         self.targets.lock().unwrap().push(target.clone());
         self.probes.fetch_add(1, Ordering::SeqCst);
@@ -610,7 +674,7 @@ impl Fixture {
         let backend = Arc::new(FakeBackend::default());
         let enumerator = Arc::new(Enumerator::default());
         let ports = Arc::new(Ports::default());
-        let health = Arc::new(Health(AtomicBool::new(false)));
+        let health = Arc::new(Health(AtomicBool::new(false), Mutex::new(None)));
         let herdr = available.map(|available| Arc::new(TestHerdr::new(backend.clone(), available)));
         let coordinator = Coordinator::new(
             registry.clone(),
@@ -2005,7 +2069,9 @@ fn list_scope_logs_limits_and_name_ambiguity() {
         max_bytes: 100,
     }));
     match logs {
-        Response::Logs { text, truncated } => {
+        Response::Logs {
+            text, truncated, ..
+        } => {
             assert_eq!(text, "token=***\npassword=***\n");
             assert!(truncated);
         }
@@ -2025,7 +2091,9 @@ fn list_scope_logs_limits_and_name_ambiguity() {
         max_bytes: 15,
     }));
     match partial {
-        Response::Logs { text, truncated } => {
+        Response::Logs {
+            text, truncated, ..
+        } => {
             assert_eq!(text, "public\n");
             assert!(truncated);
         }
@@ -2261,4 +2329,287 @@ fn herdr_uncertain_registry_failure_blocks_retry_and_unknown_pane_is_not_claimed
     ));
     assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+}
+
+fn test_herdr_scope(fixture: &Fixture, name: &str) -> ScopeId {
+    let mut request = fixture.request(name);
+    request.surface = SurfacePreference::Auto;
+    result(fixture.ensure(request)).scope.scope_id
+}
+
+fn refresh_scope(fixture: &Fixture, id: &ScopeId) -> ScopeSummary {
+    let Response::Inspect(detail) = fixture.coordinator.handle(Request::Inspect(InspectRequest {
+        target: ScopeTarget::Id {
+            scope_id: id.clone(),
+        },
+        refresh: true,
+    })) else {
+        panic!("預期 inspect 回應");
+    };
+    detail.summary.clone()
+}
+
+#[test]
+fn herdr_shell_only_exit_pid_reuse_and_missing_evidence_are_distinct() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, "shell-only");
+    let root = fixture.root(&id);
+    assert_eq!(
+        refresh_scope(&fixture, &id).process_status,
+        ProcessStatus::Running
+    );
+    fixture
+        .backend
+        .unreadable_identity
+        .store(true, Ordering::SeqCst);
+    let unknown = refresh_scope(&fixture, &id);
+    assert_eq!(unknown.process_status, ProcessStatus::Unknown);
+    assert_eq!(unknown.readiness, Readiness::Unknown);
+    fixture
+        .backend
+        .unreadable_identity
+        .store(false, Ordering::SeqCst);
+    fixture.backend.processes.lock().unwrap().remove(&root.pid);
+    let stopped = refresh_scope(&fixture, &id);
+    assert_eq!(stopped.process_status, ProcessStatus::Stopped);
+    assert_eq!(stopped.readiness, Readiness::Unknown);
+    assert_eq!(stopped.actual_port, None);
+    assert!(!stopped.stoppable());
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .spawns
+            .load(Ordering::SeqCst),
+        1
+    );
+
+    let other = test_herdr_scope(&fixture, "pid-reused");
+    let root = fixture.root(&other);
+    let mut changed = root.clone();
+    changed.start_time += 1;
+    fixture
+        .backend
+        .processes
+        .lock()
+        .unwrap()
+        .insert(root.pid, changed);
+    assert_eq!(
+        refresh_scope(&fixture, &other).process_status,
+        ProcessStatus::Stopped
+    );
+}
+
+#[test]
+fn herdr_owner_must_be_verified_and_rechecked_after_health() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, "owner-check");
+    let root = fixture.root(&id);
+    let mut summary = fixture.registry.find(&id).unwrap().unwrap().summary;
+    summary.declared_port = Some(5173);
+    fixture.registry.save(&summary).unwrap();
+    fixture.ports.1.store(true, Ordering::SeqCst);
+    let pending = refresh_scope(&fixture, &id);
+    assert_eq!(pending.readiness, Readiness::Pending);
+    assert_eq!(pending.actual_port, None);
+    assert_eq!(
+        pending.readiness_reason.as_deref(),
+        Some("port_ownership_unverified")
+    );
+    assert!(
+        fixture
+            .registry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "port_ownership_unverified")
+    );
+    fixture.ports.1.store(false, Ordering::SeqCst);
+    fixture.ports.2.store(true, Ordering::SeqCst);
+    let unavailable = refresh_scope(&fixture, &id);
+    assert_eq!(
+        unavailable.readiness_reason.as_deref(),
+        Some("port_ownership_unverified")
+    );
+    fixture.ports.2.store(false, Ordering::SeqCst);
+    fixture.ports.0.lock().unwrap().insert(5173, root.pid + 99);
+    let conflict = refresh_scope(&fixture, &id);
+    assert_eq!(conflict.actual_port, None);
+    assert_eq!(conflict.readiness, Readiness::Pending);
+    fixture.ports.0.lock().unwrap().insert(5173, root.pid);
+    let owner = fixture.ports.clone();
+    *fixture.health.1.lock().unwrap() = Some(Box::new(move || {
+        owner.0.lock().unwrap().insert(5173, 9999);
+    }));
+    let taken = refresh_scope(&fixture, &id);
+    assert_ne!(taken.readiness, Readiness::Ready);
+    assert_eq!(taken.actual_port, None);
+    *fixture.health.1.lock().unwrap() = None;
+    fixture.ports.0.lock().unwrap().insert(5173, root.pid);
+    let ready = refresh_scope(&fixture, &id);
+    assert_eq!(ready.readiness, Readiness::Ready);
+    assert_eq!(ready.readiness_reason, None);
+    assert_eq!(ready.actual_port, Some(5173));
+    assert!(!ready.stoppable());
+    let mut reused = fixture.request("owner-check");
+    reused.surface = SurfacePreference::Auto;
+    reused.declared_port = Some(5173);
+    assert_eq!(
+        result(fixture.ensure(reused)).scope.readiness,
+        Readiness::Ready
+    );
+    let Response::List { scopes } = fixture.coordinator.handle(Request::List(ListRequest {
+        project: None,
+        refresh: true,
+    })) else {
+        panic!("預期 list");
+    };
+    assert_eq!(
+        scopes
+            .iter()
+            .find(|scope| scope.scope_id == id)
+            .unwrap()
+            .readiness,
+        Readiness::Ready
+    );
+}
+
+#[test]
+fn herdr_logs_require_live_dedicated_pane_and_bound_redacted_output() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, "pane-logs");
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.log_text.lock().unwrap() = "prefix\n--token=private\n最後一行\n".into();
+    let request = LogsRequest {
+        target: ScopeTarget::Id {
+            scope_id: id.clone(),
+        },
+        max_lines: 2,
+        max_bytes: 64,
+    };
+    let Response::Logs { text, source, .. } =
+        fixture.coordinator.handle(Request::Logs(request.clone()))
+    else {
+        panic!("預期 pane 日誌");
+    };
+    assert_eq!(source, Some(agent_proc_core::protocol::LogSource::Herdr));
+    assert!(!text.contains("private"));
+    assert!(!text.contains("prefix"));
+    provider.log_error.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(fixture.coordinator.handle(Request::Logs(request.clone())), Response::Error { code: ErrorCode::SurfaceUnreachable, message, .. } if !message.contains("private"))
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .find(&id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::Running
+    );
+    provider.log_error.store(false, Ordering::SeqCst);
+    let mut launch = fixture.registry.get_launch(&id).unwrap().unwrap();
+    launch.surface.created_pane = false;
+    fixture.registry.save_launch(&launch).unwrap();
+    let calls = provider.read_calls.load(Ordering::SeqCst);
+    assert!(matches!(
+        fixture.coordinator.handle(Request::Logs(request.clone())),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(provider.read_calls.load(Ordering::SeqCst), calls);
+    launch.surface.created_pane = true;
+    fixture.registry.save_launch(&launch).unwrap();
+    fixture
+        .backend
+        .processes
+        .lock()
+        .unwrap()
+        .remove(&fixture.root(&id).pid);
+    assert!(matches!(
+        fixture.coordinator.handle(Request::Logs(request)),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(provider.read_calls.load(Ordering::SeqCst), calls);
+}
+
+#[test]
+fn herdr_discovery_uses_client_target_and_timeout_does_not_hide_os_candidates() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    let seed = fixture.managed("seed-discovery");
+    let root = fixture.root(&seed);
+    let mut request = fixture.request("external-candidate");
+    request.project = ProjectId(fixture.directory.to_string_lossy().into_owned());
+    request.project_root = request.project.0.clone();
+    request.surface = SurfacePreference::Auto;
+    request.herdr_target = HerdrTarget::Session("selected".into());
+    fixture
+        .backend
+        .herdr_evidence
+        .lock()
+        .unwrap()
+        .insert(root.pid, (request.argv.clone(), request.cwd.clone()));
+    fixture.enumerator.0.lock().unwrap().push(ProcessCandidate {
+        domain: request.domain.clone(),
+        pid: root.pid,
+        source: CandidateSource::Process,
+        name: Some(request.service_name.clone()),
+        port: None,
+    });
+    provider.candidates.lock().unwrap().push(ProcessCandidate {
+        domain: request.domain.clone(),
+        pid: root.pid,
+        source: CandidateSource::Herdr,
+        name: Some(request.service_name.clone()),
+        port: None,
+    });
+    let response = result(fixture.ensure(request.clone()));
+    assert_eq!(
+        response.scope.ownership,
+        agent_proc_core::types::Ownership::Observed
+    );
+    assert!(!response.scope.stoppable());
+    assert_eq!(
+        provider.discovery_targets.lock().unwrap().as_slice(),
+        &[request.herdr_target]
+    );
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 0);
+
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    let seed = fixture.managed("seed-timeout");
+    let root = fixture.root(&seed);
+    let mut request = fixture.request("external-timeout");
+    request.project = ProjectId(fixture.directory.to_string_lossy().into_owned());
+    request.project_root = request.project.0.clone();
+    request.surface = SurfacePreference::Auto;
+    fixture
+        .backend
+        .herdr_evidence
+        .lock()
+        .unwrap()
+        .insert(root.pid, (request.argv.clone(), request.cwd.clone()));
+    fixture.enumerator.0.lock().unwrap().push(ProcessCandidate {
+        domain: request.domain.clone(),
+        pid: root.pid,
+        source: CandidateSource::Process,
+        name: Some(request.service_name.clone()),
+        port: None,
+    });
+    provider.discovery_error.store(true, Ordering::SeqCst);
+    assert_eq!(
+        result(fixture.ensure(request)).scope.ownership,
+        agent_proc_core::types::Ownership::Observed
+    );
+    assert_eq!(provider.discovery_calls.load(Ordering::SeqCst), 1);
 }

@@ -1067,6 +1067,7 @@ impl RequestHandler for EchoHandler {
         Response::Logs {
             text: "日".repeat(40_000),
             truncated: false,
+            source: None,
         }
     }
 }
@@ -1133,6 +1134,7 @@ impl RequestHandler for GateHandler {
         Response::Logs {
             text: "ok".into(),
             truncated: false,
+            source: None,
         }
     }
 }

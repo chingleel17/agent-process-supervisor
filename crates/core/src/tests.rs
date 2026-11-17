@@ -36,6 +36,7 @@ fn summary(ownership: Ownership) -> ScopeSummary {
         port_drifted: true,
         started_by_session_id: None,
         last_verified: Some("2026-11-12T00:00:00Z".into()),
+        readiness_reason: None,
     }
 }
 
@@ -160,6 +161,20 @@ fn received_stoppable_is_recomputed_from_ownership_and_boundary() {
     let scope: ScopeSummary = serde_json::from_value(value).unwrap();
     assert!(!scope.stoppable());
     assert_eq!(to_value(scope).unwrap()["stoppable"], false);
+}
+
+#[test]
+fn readiness_reason_defaults_for_old_scope_json_and_is_visible_when_present() {
+    let mut old = to_value(summary(Ownership::Managed)).unwrap();
+    old.as_object_mut().unwrap().remove("readiness_reason");
+    let parsed: ScopeSummary = serde_json::from_value(old).unwrap();
+    assert_eq!(parsed.readiness_reason, None);
+    let mut updated = parsed;
+    updated.readiness_reason = Some("port_ownership_unverified".into());
+    assert_eq!(
+        to_value(updated).unwrap()["readiness_reason"],
+        "port_ownership_unverified"
+    );
 }
 
 #[test]

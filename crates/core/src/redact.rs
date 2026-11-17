@@ -114,7 +114,13 @@ pub fn redact_text(text: &str) -> String {
             }
         }
 
-        if bytes[index].is_ascii_alphabetic() && (index == 0 || !is_name_byte(bytes[index - 1])) {
+        if bytes[index].is_ascii_alphabetic()
+            && (index == 0
+                || !is_name_byte(bytes[index - 1])
+                || index >= 2
+                    && &bytes[index - 2..index] == b"--"
+                    && (index == 2 || !is_name_byte(bytes[index - 3])))
+        {
             let mut name_end = index + 1;
             while name_end < bytes.len() && is_name_byte(bytes[name_end]) {
                 name_end += 1;
@@ -241,6 +247,10 @@ mod tests {
             (
                 "tokenizer=bert&monkey=banana",
                 "tokenizer=bert&monkey=banana",
+            ),
+            (
+                "執行 --token=private --api-key=private",
+                "執行 --token=*** --api-key=***",
             ),
             ("Authorization: Basic abc", "Authorization: Basic abc"),
             (
