@@ -122,6 +122,8 @@ pub struct ScopeSummary {
     pub owner_status: OwnerStatus,
     pub surface_status: SurfaceStatus,
     pub readiness: Readiness,
+    #[serde(default)]
+    pub readiness_reason: Option<String>,
     pub host_surface: String,
     pub ownership: Ownership,
     pub boundary_quality: BoundaryQuality,
@@ -149,7 +151,7 @@ impl ScopeSummary {
 
 impl Serialize for ScopeSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ScopeSummary", 18)?;
+        let mut state = serializer.serialize_struct("ScopeSummary", 20)?;
         state.serialize_field("scope_id", &self.scope_id)?;
         state.serialize_field("service_key", &self.service_key)?;
         state.serialize_field("execution_domain", &self.service_key.domain)?;
@@ -157,6 +159,7 @@ impl Serialize for ScopeSummary {
         state.serialize_field("owner_status", &self.owner_status)?;
         state.serialize_field("surface_status", &self.surface_status)?;
         state.serialize_field("readiness", &self.readiness)?;
+        state.serialize_field("readiness_reason", &self.readiness_reason)?;
         state.serialize_field("host_surface", &self.host_surface)?;
         state.serialize_field("ownership", &self.ownership)?;
         state.serialize_field("boundary_quality", &self.boundary_quality)?;

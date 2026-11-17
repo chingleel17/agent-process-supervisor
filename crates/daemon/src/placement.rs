@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
+use agent_proc_core::discovery::ProcessCandidate;
 use agent_proc_core::protocol::{EnsureRequest, HerdrTarget, SurfacePreference};
 use agent_proc_core::surface::{
     HostSurfaceProvider, OutputLimits, OutputSnapshot, SurfaceAvailability, SurfaceKind,
-    SurfaceSpawn,
+    SurfaceReference, SurfaceSpawn,
 };
 use agent_proc_core::traits::SpawnRequest;
+use agent_proc_core::types::ServiceKey;
 use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
 use agent_proc_core::{CoreError, ErrorCode, ProjectId};
 use agent_proc_surface_herdr::{HerdrProbe, LaunchError, LaunchOutcome, ProbeError};
@@ -21,6 +23,20 @@ pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
 
     fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
+    }
+
+    /// 只讀保存的專用 pane；正式 provider 開放前預設拒絕。
+    fn read_pane(&self, _: &SurfaceReference, _: u32) -> Result<OutputSnapshot, CoreError> {
+        Err(unavailable())
+    }
+
+    /// 候選由本次 client 的 target 決定，絕不以 daemon 環境補足。
+    fn discover(
+        &self,
+        _: &EnsureRequest,
+        _: &ServiceKey,
+    ) -> Result<Vec<ProcessCandidate>, CoreError> {
+        Ok(Vec::new())
     }
 }
 
@@ -104,6 +120,22 @@ impl PlacementEngine {
 
     pub fn launch_herdr(&self, context: &HerdrLaunchContext) -> LaunchOutcome {
         self.herdr.launch(context)
+    }
+
+    pub fn read_pane(
+        &self,
+        reference: &SurfaceReference,
+        max_lines: u32,
+    ) -> Result<OutputSnapshot, CoreError> {
+        self.herdr.read_pane(reference, max_lines)
+    }
+
+    pub fn discover(&self, request: &EnsureRequest, key: &ServiceKey) -> Vec<ProcessCandidate> {
+        if request.surface == SurfacePreference::Managed || request.ci {
+            return Vec::new();
+        }
+        // 正式 PendingAdapter 預設不列舉；查詢失敗不能遮蔽 OS 候選。
+        self.herdr.discover(request, key).unwrap_or_default()
     }
 
     pub fn terminate_herdr(

@@ -49,7 +49,7 @@ agent-proc inspect <scope-id> --refresh --json
 agent-proc logs <scope-id> --lines 100 --bytes 16384 --json
 ```
 
-有界讀取輸出，避免長時間 follow 阻塞 Agent。外部服務為 OBSERVED 時可能無歷史日誌且不可停止；看得見不代表已接管。
+有界讀取輸出，避免長時間 follow 阻塞 Agent。日誌回應的 `source` 標示 managed 檔案或 Herdr pane；Herdr `--since` 不支援，`--follow` 為可能漏行或重複的 best-effort 輪詢，managed 的 since／follow 尚未補齊。`readiness_reason: port_ownership_unverified` 表示 Herdr port 歸屬尚未核對，不能聲稱 READY。外部服務為 OBSERVED 時可能無歷史日誌且不可停止；看得見不代表已接管。
 
 ## 5. 保留服務與明確停止
 

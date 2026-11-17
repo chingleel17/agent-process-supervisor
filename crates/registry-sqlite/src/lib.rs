@@ -565,6 +565,7 @@ fn decode_record(raw: RawScope) -> Result<ScopeRecord, CoreError> {
     ) = raw;
     Ok(ScopeRecord {
         summary: ScopeSummary {
+            readiness_reason: None,
             scope_id: ScopeId(id),
             service_key: ServiceKey {
                 project: agent_proc_core::ProjectId(project),

@@ -54,6 +54,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 待完成獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。
 - `ensure`／`start` 可用 `--surface auto|managed|herdr` 與 `--herdr-session <name>` 指定落點；`--session` 僅標記 Agent 來源。auto 的降級原因見 `surface_fallback_reason`，CI 已設定時預設 managed。Herdr 探測完成不等於 Herdr 服務管理可用；在 adapter 啟動、查詢與安全停止能力完成並通過整合驗收前，正式 provider 維持不可用，明確 herdr 會回報 `SURFACE_UNAVAILABLE`。
 - 非 CI 的 auto 會以本次 client 指定的 Herdr 目標進行最多 500ms 的唯讀探測；連線成功但 adapter 未就緒時回 `provider_not_ready`，端點不存在、權限拒絕、逾時、不相容、CLI 缺失或 probe 繁忙時回對應的固定分類。原因不包含端點路徑或 Herdr 回應內容；明確 managed 與 auto+CI 不執行 Herdr 探測。
+- `logs` 回應新增可選 `source`（`managed`／`herdr`）；Herdr pane 日誌只在測試注入 provider 驗證，正式 Herdr provider 仍不可用。Herdr 的 `--since` 明確拒絕；`--follow` 以有界 pane 快照輪詢，可能漏行或重複，取消或 client 離線即停止後續輪詢。Managed 的 since／follow 尚待後續工作。Herdr port owner 不能驗證時回報 `readiness_reason: port_ownership_unverified`，不因 TCP 可連就判 READY。
 
 先預覽明確 scope，再依使用者需求停止；名稱必須在 project／domain 中唯一，否則回報候選 ID：
 
