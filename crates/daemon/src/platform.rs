@@ -407,11 +407,36 @@ pub fn build_handler(
             Arc::new(SystemClock),
             Arc::new(SystemScopeIds::default()),
         )
-        .with_placement(crate::placement::PlacementEngine::new(Arc::new(
-            crate::placement::ProbedHerdr::native(),
+        .with_placement(crate::placement::PlacementEngine::new(herdr_provider(
+            state_root,
         )))
         .with_reconcile_interval(crate::coordinator::reconcile_interval_from_env()?),
     ))
+}
+
+fn herdr_provider(
+    state_root: &Path,
+) -> std::sync::Arc<dyn crate::placement::HerdrPlacementProvider> {
+    use std::sync::Arc;
+    #[cfg(feature = "herdr-acceptance")]
+    {
+        let gate = crate::acceptance::AcceptanceConfig::from_env(state_root);
+        match &gate {
+            Ok(_) => eprintln!("Herdr 驗收閘門已啟用：僅限明確測試 session"),
+            Err(reason) => eprintln!("Herdr 驗收閘門未啟用：{reason}"),
+        }
+        crate::acceptance::gated_provider(
+            gate,
+            Arc::new(crate::acceptance::NativeSessionLookup),
+            Arc::new(crate::acceptance::EnvironmentShellEvidence::from_env()),
+            agent_proc_surface_herdr::HerdrProbe::native(),
+        )
+    }
+    #[cfg(not(feature = "herdr-acceptance"))]
+    {
+        let _ = state_root;
+        Arc::new(crate::placement::ProbedHerdr::native())
+    }
 }
 
 /// Windows Job handle 持有程序的隱藏子命令名稱。

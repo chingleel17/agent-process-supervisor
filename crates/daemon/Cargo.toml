@@ -3,6 +3,9 @@ name = "agent-proc-daemon"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+herdr-acceptance = []
+
 [dependencies]
 agent-proc-core = { path = "../core" }
 serde = { version = "1.0.229", features = ["derive"] }

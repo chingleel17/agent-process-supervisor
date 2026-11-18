@@ -162,62 +162,78 @@ impl EndpointResolver for CliResolver {
                 Ok(endpoint.clone())
             };
         }
+        parse_session_list(&session_list(deadline, clock)?, target)
+    }
+}
+
+impl CliResolver {
+    /// 僅供隔離驗收：必須是唯一、執行中且非 default 的命名 session。
+    pub fn isolated_session_endpoint(
+        &self,
+        name: &str,
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<String, ProbeError> {
+        parse_isolated_session_list(&session_list(deadline, clock)?, name)
+    }
+}
+
+fn session_list(deadline: Instant, clock: &dyn Clock) -> Result<Vec<u8>, ProbeError> {
+    if clock.now() >= deadline {
+        return Err(ProbeError::Timeout);
+    }
+    let mut command = Command::new("herdr");
+    command
+        .args(["session", "list", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
+        .spawn()
+        .map_err(|error| classify_cli_spawn(&error))?;
+    let mut stdout = child.stdout.take().ok_or(ProbeError::Discovery)?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .by_ref()
+            .take((MAX_DISCOVERY_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let status = loop {
         if clock.now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // 保留 reader 至 pipe 關閉，避免逾時後累積讀取執行緒。
+            let _ = reader.join();
             return Err(ProbeError::Timeout);
         }
-        let mut command = Command::new("herdr");
-        command
-            .args(["session", "list", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = command
-            .spawn()
-            .map_err(|error| classify_cli_spawn(&error))?;
-        let mut stdout = child.stdout.take().ok_or(ProbeError::Discovery)?;
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .by_ref()
-                .take((MAX_DISCOVERY_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
-        let status = loop {
-            if clock.now() >= deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(
+                Duration::from_millis(2).min(deadline.saturating_duration_since(clock.now())),
+            ),
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // 保留 reader 至 pipe 關閉，避免逾時後累積讀取執行緒。
                 let _ = reader.join();
-                return Err(ProbeError::Timeout);
+                return Err(ProbeError::Discovery);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(
-                    Duration::from_millis(2).min(deadline.saturating_duration_since(clock.now())),
-                ),
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return Err(ProbeError::Discovery);
-                }
-            }
-        };
-        let bytes = reader
-            .join()
-            .map_err(|_| ProbeError::Discovery)?
-            .map_err(|_| ProbeError::Discovery)?;
-        if clock.now() >= deadline {
-            return Err(ProbeError::Timeout);
         }
-        if !status.success() || bytes.len() > MAX_DISCOVERY_BYTES {
-            return Err(ProbeError::Discovery);
-        }
-        parse_session_list(&bytes, target)
+    };
+    let bytes = reader
+        .join()
+        .map_err(|_| ProbeError::Discovery)?
+        .map_err(|_| ProbeError::Discovery)?;
+    if clock.now() >= deadline {
+        return Err(ProbeError::Timeout);
     }
+    if !status.success() || bytes.len() > MAX_DISCOVERY_BYTES {
+        return Err(ProbeError::Discovery);
+    }
+    Ok(bytes)
 }
 
 fn parse_session_list(bytes: &[u8], target: &HerdrTarget) -> Result<String, ProbeError> {
@@ -232,6 +248,26 @@ fn parse_session_list(bytes: &[u8], target: &HerdrTarget) -> Result<String, Prob
         })
         .and_then(|entry| entry["socket_path"].as_str())
         .filter(|endpoint| !endpoint.is_empty())
+        .map(str::to_owned)
+        .ok_or(ProbeError::NotFound)
+}
+
+fn parse_isolated_session_list(bytes: &[u8], name: &str) -> Result<String, ProbeError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| ProbeError::Discovery)?;
+    let sessions = value["sessions"].as_array().ok_or(ProbeError::Discovery)?;
+    let mut matches = sessions
+        .iter()
+        .filter(|entry| entry["name"].as_str() == Some(name));
+    let only = matches.next().ok_or(ProbeError::NotFound)?;
+    if matches.next().is_some()
+        || only["default"].as_bool() != Some(false)
+        || only["running"].as_bool() != Some(true)
+    {
+        return Err(ProbeError::Incompatible);
+    }
+    only["socket_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
         .map(str::to_owned)
         .ok_or(ProbeError::NotFound)
 }

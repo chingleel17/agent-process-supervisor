@@ -1,4 +1,25 @@
 use super::*;
+
+#[test]
+fn isolated_session_metadata_requires_unique_running_non_default_entry() {
+    let name = "aps-accept-test";
+    let good = serde_json::json!({"sessions":[
+        {"name":"default","default":true,"running":true,"socket_path":"other"},
+        {"name":name,"default":false,"running":true,"socket_path":"isolated-endpoint"}
+    ]});
+    assert_eq!(
+        parse_isolated_session_list(good.to_string().as_bytes(), name).unwrap(),
+        "isolated-endpoint"
+    );
+    for bad in [
+        serde_json::json!({"sessions":[{"name":name,"default":true,"running":true,"socket_path":"isolated-endpoint"}]}),
+        serde_json::json!({"sessions":[{"name":name,"default":false,"running":false,"socket_path":"isolated-endpoint"}]}),
+        serde_json::json!({"sessions":[{"name":name,"default":false,"running":true,"socket_path":"isolated-endpoint"},
+            {"name":name,"default":false,"running":true,"socket_path":"other"}]}),
+    ] {
+        assert!(parse_isolated_session_list(bad.to_string().as_bytes(), name).is_err());
+    }
+}
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 struct FakeClock {
