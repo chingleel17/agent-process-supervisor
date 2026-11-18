@@ -28,8 +28,8 @@ use agent_proc_core::traits::{
 };
 use agent_proc_core::types::{
     BoundaryQuality, BoundaryReference, EnsureResult, ExecutionDomain, HerdrPending,
-    HerdrPendingPhase, ProcessIdentity, ProcessStatus, ProjectId, Readiness, ScopeEvent, ScopeId,
-    ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
+    HerdrPendingPhase, Ownership, ProcessIdentity, ProcessStatus, ProjectId, Readiness, ScopeEvent,
+    ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
 };
 use agent_proc_daemon::coordinator::{
     Clock, Coordinator, HealthProbe, PortProbe, ScopeIdGenerator,
@@ -39,7 +39,8 @@ use agent_proc_daemon::stub_backend::StubBackend;
 use agent_proc_registry_sqlite::SqliteRegistry;
 use agent_proc_surface_herdr::{
     ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, LaunchProgress, PendingResource,
-    ProbeError, ReadonlyError, ReconcileOutcome, ReconcileRequest, WorkspaceIssue,
+    ProbeError, ReadonlyError, ReconcileOutcome, ReconcileRequest, StopCheck, StopFault,
+    StopLiveness, StopObserver, StopOperation, StopSurfaceRequest, WorkspaceIssue,
 };
 
 #[derive(Default)]
@@ -591,6 +592,24 @@ struct TestHerdr {
     discovery_targets: Mutex<Vec<HerdrTarget>>,
     reconcile_outcome: Mutex<Option<ReconcileOutcome>>,
     reconcile_calls: AtomicUsize,
+    stop_identity: Mutex<Option<ProcessIdentity>>,
+    stop_scenario: Mutex<StopScenario>,
+    stop_writes: AtomicUsize,
+    stop_reads: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Default)]
+enum StopScenario {
+    #[default]
+    Graceful,
+    Close,
+    ChangedPane,
+    ReusedPid,
+    LostInput,
+    LostClose,
+    Remaining,
+    Unreachable,
+    Unreadable,
 }
 
 impl TestHerdr {
@@ -613,11 +632,103 @@ impl TestHerdr {
             discovery_targets: Mutex::new(Vec::new()),
             reconcile_outcome: Mutex::new(None),
             reconcile_calls: AtomicUsize::new(0),
+            stop_identity: Mutex::new(None),
+            stop_scenario: Mutex::new(StopScenario::default()),
+            stop_writes: AtomicUsize::new(0),
+            stop_reads: AtomicUsize::new(0),
         }
     }
 }
 
 impl HerdrPlacementProvider for TestHerdr {
+    fn stop_service(
+        &self,
+        request: StopSurfaceRequest,
+        observer: Arc<StopObserver>,
+        dry_run: bool,
+    ) -> StopOperation {
+        self.stop_reads.fetch_add(1, Ordering::SeqCst);
+        let mut result = StopOperation {
+            attempts: 0,
+            fault: None,
+            transport_uncertain: false,
+            pane_id: request.surface.pane_id.clone(),
+        };
+        let scenario = *self.stop_scenario.lock().unwrap();
+        if matches!(scenario, StopScenario::Unreachable) {
+            result.fault = Some(StopFault::SurfaceUnreachable);
+            return result;
+        }
+        let Some(identity) = self.stop_identity.lock().unwrap().clone() else {
+            result.fault = Some(StopFault::IdentityUnverified);
+            return result;
+        };
+        let (argv, cwd) = self
+            .backend
+            .herdr_evidence
+            .lock()
+            .unwrap()
+            .get(&identity.pid)
+            .cloned()
+            .unwrap();
+        let foreground = [ForegroundProcess {
+            pid: identity.pid,
+            name: "vite".into(),
+            argv: Some(argv),
+            argv0: None,
+            cmdline: None,
+            cwd: Some(cwd),
+        }];
+        if observer(StopCheck::BeforeInterrupt, &foreground) != StopLiveness::Alive {
+            result.fault = Some(StopFault::IdentityUnverified);
+            return result;
+        }
+        if dry_run {
+            return result;
+        }
+        self.stop_writes.fetch_add(1, Ordering::SeqCst);
+        result.attempts = 1;
+        if matches!(scenario, StopScenario::LostInput) {
+            result.transport_uncertain = true;
+        }
+        if matches!(scenario, StopScenario::Graceful) {
+            self.backend.processes.lock().unwrap().remove(&identity.pid);
+            if observer(StopCheck::AfterInterrupt, &[]) == StopLiveness::Exited {
+                return result;
+            }
+        }
+        if matches!(scenario, StopScenario::ChangedPane) {
+            result.fault = Some(StopFault::IdentityUnverified);
+            return result;
+        }
+        if matches!(scenario, StopScenario::ReusedPid) {
+            let mut changed = identity.clone();
+            changed.start_time += 1;
+            self.backend
+                .processes
+                .lock()
+                .unwrap()
+                .insert(identity.pid, changed);
+        }
+        if matches!(scenario, StopScenario::Unreadable) {
+            self.backend
+                .unreadable_identity
+                .store(true, Ordering::SeqCst);
+        }
+        if observer(StopCheck::BeforeClose, &foreground) != StopLiveness::Alive {
+            result.fault = Some(StopFault::IdentityUnverified);
+            return result;
+        }
+        self.stop_writes.fetch_add(1, Ordering::SeqCst);
+        result.attempts = 2;
+        if matches!(scenario, StopScenario::LostClose) {
+            result.transport_uncertain = true;
+        }
+        if !matches!(scenario, StopScenario::Remaining) {
+            self.backend.processes.lock().unwrap().remove(&identity.pid);
+        }
+        result
+    }
     fn reconcile(&self, input: ReconcileRequest) -> ReconcileOutcome {
         assert_eq!(input.target, input.surface.herdr_target.clone().unwrap());
         self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
@@ -2607,6 +2718,234 @@ fn test_herdr_scope(fixture: &Fixture, name: &str) -> ScopeId {
     let mut request = fixture.request(name);
     request.surface = SurfacePreference::Auto;
     result(fixture.ensure(request)).scope.scope_id
+}
+
+fn stoppable_herdr_fixture(name: &str) -> (Fixture, ScopeId) {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, name);
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.stop_identity.lock().unwrap() = Some(fixture.root(&id));
+    *provider.reconcile_outcome.lock().unwrap() = Some(matched_herdr(&fixture, &id));
+    (fixture, id)
+}
+
+#[test]
+fn herdr_stop_preview_is_readonly_and_stoppable_is_transient() {
+    let (fixture, id) = stoppable_herdr_fixture("herdr-preview");
+    let provider = fixture.herdr.as_ref().unwrap();
+    let events = fixture.registry.events.lock().unwrap().len();
+    let preview = fixture.stop(&id, true);
+    assert_eq!(preview.cleanup.attempts, 0);
+    assert_eq!(preview.error, None);
+    assert_eq!(preview.pane_candidate.as_deref(), Some("pane-test"));
+    assert!(preview.scope.stoppable());
+    assert_eq!(serde_json::to_value(&preview).unwrap()["stoppable"], true);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.registry.events.lock().unwrap().len(), events);
+    let named = stopped(fixture.coordinator.handle(Request::Stop(StopRequest {
+        target: ScopeTarget::Name {
+            project: ProjectId("/project".into()),
+            domain: ExecutionDomain("local".into()),
+            service_name: "herdr-preview".into(),
+        },
+        dry_run: true,
+        source: CallerSource::Cli,
+    })));
+    assert_eq!(named.scope.scope_id, id);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
+    assert!(
+        !fixture
+            .registry
+            .find(&id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .stoppable()
+    );
+    let detail = fixture.coordinator.handle(Request::Inspect(InspectRequest {
+        target: ScopeTarget::Id {
+            scope_id: id.clone(),
+        },
+        refresh: true,
+    }));
+    let Response::Inspect(detail) = detail else {
+        panic!("預期 inspect");
+    };
+    assert!(detail.summary.stoppable());
+    assert!(
+        !fixture
+            .registry
+            .find(&id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .stoppable()
+    );
+    assert_eq!(fixture.stop(&id, false).cleanup.attempts, 1);
+    let again = fixture.stop(&id, false);
+    assert_eq!(again.cleanup.attempts, 0);
+    assert!(again.cleanup.complete);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn herdr_stop_close_lost_responses_and_remaining_are_distinct() {
+    for (scenario, attempts, complete) in [
+        (StopScenario::Close, 2, true),
+        (StopScenario::LostInput, 2, true),
+        (StopScenario::LostClose, 2, true),
+        (StopScenario::Remaining, 2, false),
+    ] {
+        let (fixture, id) = stoppable_herdr_fixture("herdr-close");
+        let provider = fixture.herdr.as_ref().unwrap();
+        *provider.stop_scenario.lock().unwrap() = scenario;
+        let report = fixture.stop(&id, false);
+        assert_eq!(report.cleanup.attempts, attempts);
+        assert_eq!(report.cleanup.complete, complete);
+        assert_eq!(
+            provider.stop_writes.load(Ordering::SeqCst),
+            attempts as usize
+        );
+        assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+        if complete {
+            assert_eq!(report.scope.process_status, ProcessStatus::Stopped);
+            assert!(report.cleanup.remaining.is_empty());
+        } else {
+            assert_eq!(report.error.unwrap().code, ErrorCode::CleanupIncomplete);
+            assert!(!report.cleanup.remaining.is_empty());
+        }
+    }
+}
+
+#[test]
+fn herdr_stop_identity_races_and_policy_reject_without_close_or_backend_kill() {
+    for (scenario, expected) in [
+        (StopScenario::ChangedPane, ErrorCode::IdentityUnverified),
+        (StopScenario::ReusedPid, ErrorCode::IdentityUnverified),
+    ] {
+        let (fixture, id) = stoppable_herdr_fixture("herdr-race");
+        let provider = fixture.herdr.as_ref().unwrap();
+        *provider.stop_scenario.lock().unwrap() = scenario;
+        let report = fixture.stop(&id, false);
+        assert_eq!(report.error.unwrap().code, expected);
+        assert_eq!(report.cleanup.attempts, 1);
+        assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+    }
+    let (fixture, id) = stoppable_herdr_fixture("herdr-unreadable");
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.stop_scenario.lock().unwrap() = StopScenario::Unreadable;
+    let unreadable = fixture.stop(&id, false);
+    assert_eq!(unreadable.error.unwrap().code, ErrorCode::CleanupIncomplete);
+    assert_eq!(unreadable.cleanup.attempts, 1);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 1);
+    for mode in [
+        "observed",
+        "not-dedicated",
+        "lost-authority",
+        "missing-terminal",
+        "unreachable",
+        "provider-down",
+    ] {
+        let (fixture, id) = stoppable_herdr_fixture(mode);
+        let provider = fixture.herdr.as_ref().unwrap();
+        if mode == "observed" {
+            let mut record = fixture.registry.find(&id).unwrap().unwrap().summary;
+            record.ownership = Ownership::Observed;
+            fixture.registry.save(&record).unwrap();
+        } else if matches!(
+            mode,
+            "not-dedicated" | "lost-authority" | "missing-terminal"
+        ) {
+            let mut launch = fixture.registry.get_launch(&id).unwrap().unwrap();
+            match mode {
+                "not-dedicated" => launch.surface.created_pane = false,
+                "lost-authority" => launch.surface.stop_authority_lost = true,
+                _ => launch.surface.terminal_id = None,
+            }
+            fixture.registry.save_launch(&launch).unwrap();
+        } else if mode == "unreachable" {
+            let mut scope = fixture.registry.find(&id).unwrap().unwrap().summary;
+            scope.surface_status = agent_proc_core::types::SurfaceStatus::Unreachable;
+            fixture.registry.save(&scope).unwrap();
+        } else {
+            *provider.stop_scenario.lock().unwrap() = StopScenario::Unreachable;
+        }
+        let report = fixture.stop(&id, false);
+        assert_eq!(report.cleanup.attempts, 0);
+        assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            report.error.unwrap().code,
+            if matches!(mode, "unreachable" | "provider-down") {
+                ErrorCode::SurfaceUnreachable
+            } else {
+                ErrorCode::PolicyDenied
+            }
+        );
+    }
+}
+
+#[test]
+fn pending_herdr_scope_cannot_be_stopped_to_clear_gate() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::SubmittedUnconfirmed {
+        location: herdr_location(),
+        error: LaunchError::IdentityUnverified,
+    });
+    let mut request = fixture.request("herdr-pending-stop");
+    request.surface = SurfacePreference::Herdr;
+    assert!(matches!(
+        fixture.ensure(request.clone()),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    let key = ServiceKey {
+        project: request.project,
+        domain: request.domain,
+        service_name: request.service_name,
+    };
+    let id = fixture
+        .registry
+        .pending_for_key(&key)
+        .unwrap()
+        .unwrap()
+        .scope_id;
+    assert!(matches!(
+        fixture.coordinator.handle(Request::Stop(StopRequest {
+            target: ScopeTarget::Id { scope_id: id },
+            dry_run: false,
+            source: CallerSource::Cli,
+        })),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert!(fixture.registry.pending_for_key(&key).unwrap().is_some());
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn herdr_stop_prewrite_registry_failure_never_sends_keys() {
+    let (fixture, id) = stoppable_herdr_fixture("herdr-save-failed");
+    fixture.registry.fail_save.store(true, Ordering::SeqCst);
+    let report = fixture.stop(&id, false);
+    assert_eq!(report.cleanup.attempts, 0);
+    assert_eq!(report.error.unwrap().code, ErrorCode::IdentityUnverified);
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .stop_writes
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
 }
 
 fn refresh_scope(fixture: &Fixture, id: &ScopeId) -> ScopeSummary {

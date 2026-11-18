@@ -14,7 +14,7 @@ use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
 use agent_proc_core::{CoreError, ErrorCode, ProjectId};
 use agent_proc_surface_herdr::{
     HerdrProbe, LaunchError, LaunchOutcome, LaunchProgress, ProbeError, ReadonlyError,
-    ReconcileOutcome, ReconcileRequest,
+    ReconcileOutcome, ReconcileRequest, StopFault, StopObserver, StopOperation, StopSurfaceRequest,
 };
 use std::sync::Arc as Shared;
 
@@ -45,6 +45,20 @@ pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
 
     fn reconcile(&self, _: ReconcileRequest) -> ReconcileOutcome {
         ReconcileOutcome::Unreachable(ReadonlyError::Incompatible)
+    }
+
+    fn stop_service(
+        &self,
+        request: StopSurfaceRequest,
+        _: Arc<StopObserver>,
+        _: bool,
+    ) -> StopOperation {
+        StopOperation {
+            attempts: 0,
+            fault: Some(StopFault::SurfaceUnreachable),
+            transport_uncertain: false,
+            pane_id: request.surface.pane_id,
+        }
     }
 }
 
@@ -152,6 +166,15 @@ impl PlacementEngine {
 
     pub fn reconcile(&self, request: ReconcileRequest) -> ReconcileOutcome {
         self.herdr.reconcile(request)
+    }
+
+    pub fn stop_herdr(
+        &self,
+        request: StopSurfaceRequest,
+        observer: Arc<StopObserver>,
+        dry_run: bool,
+    ) -> StopOperation {
+        self.herdr.stop_service(request, observer, dry_run)
     }
 
     pub fn terminate_herdr(
@@ -372,6 +395,29 @@ mod tests {
             .unwrap();
         assert_eq!(managed.fallback_reason, None);
         assert!(ci.fallback_reason.unwrap().starts_with("ci_policy"));
+        assert_eq!(resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn production_stop_adapter_never_resolves_or_writes_a_pane() {
+        let (engine, resolves, exchanges) = fixture(Duration::ZERO);
+        let result = engine.stop_herdr(
+            StopSurfaceRequest {
+                target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+                surface: SurfaceReference {
+                    kind: SurfaceKind::Herdr,
+                    pane_id: Some("pane-test".into()),
+                    created_pane: true,
+                    ..SurfaceReference::default()
+                },
+                deadline: Instant::now() + agent_proc_surface_herdr::HERDR_STOP_TIMEOUT,
+            },
+            Arc::new(|_, _| panic!("正式 provider 不得執行停止核對")),
+            false,
+        );
+        assert_eq!(result.attempts, 0);
+        assert_eq!(result.fault, Some(StopFault::SurfaceUnreachable));
         assert_eq!(resolves.load(Ordering::SeqCst), 0);
         assert_eq!(exchanges.load(Ordering::SeqCst), 0);
     }

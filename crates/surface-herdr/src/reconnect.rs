@@ -193,17 +193,17 @@ impl HerdrProbe {
 }
 
 #[derive(Debug)]
-struct SnapshotPane {
-    pane_id: String,
-    workspace_id: String,
-    tab_id: String,
-    terminal_id: String,
+pub(super) struct SnapshotPane {
+    pub(super) pane_id: String,
+    pub(super) workspace_id: String,
+    pub(super) tab_id: String,
+    pub(super) terminal_id: String,
     cwd: Option<String>,
 }
 
-type Snapshot = (Vec<(String, String)>, Vec<SnapshotPane>);
+pub(super) type Snapshot = (Vec<(String, String)>, Vec<SnapshotPane>);
 
-fn parse_snapshot(body: &Value) -> Result<Snapshot, ReadonlyError> {
+pub(super) fn parse_snapshot(body: &Value) -> Result<Snapshot, ReadonlyError> {
     if field(body, "version").is_err()
         || body["protocol"].as_u64().is_none()
         || !body["layouts"].is_array()
@@ -279,7 +279,7 @@ fn equal_cwd(left: &str, right: &str, windows: bool) -> bool {
     }
 }
 
-fn read_processes(info: &Value) -> Result<Vec<ForegroundProcess>, ReadonlyError> {
+pub(super) fn read_processes(info: &Value) -> Result<Vec<ForegroundProcess>, ReadonlyError> {
     let shell = match info.get("shell_pid") {
         None | Some(Value::Null) => None,
         Some(value) => Some(

@@ -40,6 +40,7 @@ fn summary() -> ScopeSummary {
         boundary_quality: BoundaryQuality::Unverified,
         boundary_reference: None,
         boundary_verified: false,
+        herdr_stop_verified: false,
         declared_port: Some(5173),
         actual_port: Some(5173),
         port_drifted: false,
@@ -117,6 +118,8 @@ impl RequestHandler for FakeHandler {
                     scope.process_status = ProcessStatus::Stopped;
                 }
                 Response::Stop(Box::new(StopResponse {
+                    pane_candidate: None,
+                    unstoppable_reason: None,
                     scope,
                     dry_run: request.dry_run,
                     source: request.source,

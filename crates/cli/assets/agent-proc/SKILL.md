@@ -65,6 +65,8 @@ agent-proc stop <scope-id> --dry-run --json
 
 以預覽的即時停止權驗證為準，不只依賴 inspect 的快取 stoppable；保留能力降級不等同停止授權失效。OBSERVED 不得停止。預覽有 error 或目標不符時回報原因，不繼續執行。
 
+Herdr 預覽可能提供 `pane_candidate` 與 `unstoppable_reason`；只有當次即時核對的結果可作判斷，不能以舊的 `stoppable` 值授權。正式 Herdr provider 在隔離整合驗收前仍不可用，不能藉 managed backend 代停。
+
 確認為使用者要求的目標且預覽未拒絕後，才執行：
 
 ```text

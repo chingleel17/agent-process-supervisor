@@ -170,6 +170,10 @@ pub struct StopResponse {
     pub members: Vec<ProcessMember>,
     pub cleanup: CleanupReport,
     pub error: Option<StopFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstoppable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

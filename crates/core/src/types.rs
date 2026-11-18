@@ -158,6 +158,9 @@ pub struct ScopeSummary {
     pub boundary_quality: BoundaryQuality,
     pub boundary_reference: Option<BoundaryReference>,
     pub boundary_verified: bool,
+    /// 僅供當次即時核對後的回應，不從 wire 或 registry 恢復為停止授權。
+    #[serde(default, skip_deserializing)]
+    pub herdr_stop_verified: bool,
     pub declared_port: Option<u16>,
     pub actual_port: Option<u16>,
     pub port_drifted: bool,
@@ -168,12 +171,16 @@ pub struct ScopeSummary {
 impl ScopeSummary {
     pub fn stoppable(&self) -> bool {
         matches!(self.ownership, Ownership::Managed | Ownership::Descendant)
-            && self.boundary_verified
-            && self.boundary_reference.as_ref().is_some_and(|reference| {
-                !matches!(
-                    reference,
-                    BoundaryReference::HerdrPane { .. } | BoundaryReference::Stub { .. }
-                )
+            && (if self.host_surface == "herdr" {
+                self.herdr_stop_verified
+            } else {
+                self.boundary_verified
+                    && self.boundary_reference.as_ref().is_some_and(|reference| {
+                        !matches!(
+                            reference,
+                            BoundaryReference::HerdrPane { .. } | BoundaryReference::Stub { .. }
+                        )
+                    })
             })
     }
 }

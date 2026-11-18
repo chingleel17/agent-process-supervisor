@@ -164,6 +164,7 @@ fn managed_is_always_available_and_client_exit_does_not_stop_fixture() {
         boundary_quality: spawned.boundary_quality,
         boundary_reference: Some(spawned.boundary),
         boundary_verified: false,
+        herdr_stop_verified: false,
         declared_port: None,
         actual_port: None,
         port_drifted: false,

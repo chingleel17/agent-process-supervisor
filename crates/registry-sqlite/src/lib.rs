@@ -816,6 +816,7 @@ fn decode_record(raw: RawScope) -> Result<ScopeRecord, CoreError> {
                 .transpose()
                 .map_err(json_error)?,
             boundary_verified: verified,
+            herdr_stop_verified: false,
             declared_port,
             actual_port,
             port_drifted: drifted,

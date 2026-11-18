@@ -21,6 +21,7 @@ mod quoting;
 mod readonly;
 mod reconnect;
 mod selection;
+mod stop;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -40,6 +41,10 @@ pub use reconnect::{HERDR_RECONCILE_TIMEOUT, ReconcileOutcome, ReconcileRequest}
 pub use selection::{
     CwdResolver, OsCwdResolver, PaneInfo, WorkspaceDecision, WorkspaceInfo, WorkspaceIssue,
     WorkspaceSnapshot, select_workspace,
+};
+pub use stop::{
+    HERDR_INTERRUPT_KEY, HERDR_STOP_GRACE, HERDR_STOP_TIMEOUT, StopCheck, StopFault, StopLiveness,
+    StopObserver, StopOperation, StopSurfaceRequest,
 };
 
 pub const HERDR_PROBE_TIMEOUT: Duration = Duration::from_millis(500);

@@ -31,6 +31,7 @@ fn summary(ownership: Ownership) -> ScopeSummary {
             name: "job-1".into(),
         }),
         boundary_verified: true,
+        herdr_stop_verified: false,
         declared_port: Some(5173),
         actual_port: Some(5174),
         port_drifted: true,
@@ -71,6 +72,23 @@ fn only_verified_owned_boundaries_are_stoppable() {
     scope.boundary_reference = summary(Ownership::Managed).boundary_reference;
     scope.ownership = Ownership::Descendant;
     assert!(scope.stoppable());
+}
+
+#[test]
+fn herdr_stoppable_requires_ephemeral_verification_and_cannot_be_restored_from_json() {
+    let mut scope = summary(Ownership::Managed);
+    scope.host_surface = "herdr".into();
+    scope.boundary_reference = Some(BoundaryReference::HerdrPane {
+        scope_id: scope.scope_id.0.clone(),
+    });
+    assert!(!scope.stoppable());
+    scope.herdr_stop_verified = true;
+    assert!(scope.stoppable());
+    let wire = to_value(&scope).unwrap();
+    assert_eq!(wire["stoppable"], true);
+    let restored: ScopeSummary = serde_json::from_value(wire).unwrap();
+    assert!(!restored.herdr_stop_verified);
+    assert!(!restored.stoppable());
 }
 
 #[test]

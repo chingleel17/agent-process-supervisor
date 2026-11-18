@@ -888,6 +888,12 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
                         .map_or_else(|| "-".into(), |pid| pid.to_string()),
                     result.argv.join(" ")
                 );
+                if let Some(pane) = &result.pane_candidate {
+                    println!("    Herdr pane 候選 {pane}");
+                }
+                if let Some(reason) = &result.unstoppable_reason {
+                    println!("    不可停止原因 {reason}");
+                }
                 for member in &result.members {
                     println!(
                         "    程序 PID {}  {}",

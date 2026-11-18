@@ -1433,6 +1433,7 @@ impl Coordinator {
             boundary_quality: BoundaryQuality::Unverified,
             boundary_reference: None,
             boundary_verified: false,
+            herdr_stop_verified: false,
             declared_port: request.declared_port,
             actual_port: None,
             port_drifted: false,
@@ -1524,6 +1525,12 @@ impl Coordinator {
                     match self.verify(&mut record) {
                         Ok((true, _)) => {
                             self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
+                            if record.summary.host_surface == "herdr" {
+                                record.summary.herdr_stop_verified = self.herdr_stoppable_now(
+                                    &record,
+                                    Instant::now() + agent_proc_surface_herdr::HERDR_STOP_TIMEOUT,
+                                );
+                            }
                         }
                         Ok((false, _)) => {}
                         Err(_) => {
@@ -1577,6 +1584,12 @@ impl Coordinator {
                 self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
             }
             self.registry.save(&record.summary)?;
+            if alive && record.summary.host_surface == "herdr" {
+                record.summary.herdr_stop_verified = self.herdr_stoppable_now(
+                    &record,
+                    Instant::now() + agent_proc_surface_herdr::HERDR_STOP_TIMEOUT,
+                );
+            }
         }
         let launch = self.registry.get_launch(&record.summary.scope_id)?;
         let root_identity = launch

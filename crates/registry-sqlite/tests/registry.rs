@@ -57,6 +57,7 @@ fn scope(id: &str, project: &str, name: &str) -> ScopeSummary {
             name: "job".to_owned(),
         }),
         boundary_verified: true,
+        herdr_stop_verified: false,
         declared_port: Some(5173),
         actual_port: Some(5174),
         port_drifted: true,

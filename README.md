@@ -51,6 +51,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 已有 `init`：安裝通用 Skill；與 daemon、專案服務的生命週期分離。
 - 已有基本 `ensure`／`start`／`run`、`list`／`inspect`／有界 `logs`、`daemon start|stop|status`；以 `--help` 與實際版本為準。
 - 已有 `stop <scope> [--dry-run] [--json]`：重新驗證 managed 邊界與程序身分，優雅停止後按平台政策強制回收，再回報清理結果；不停止 OBSERVED 外部服務。
+- Herdr 停止序列僅於隔離注入 provider 下提供：dry-run 唯讀核對並以可選 `pane_candidate`／`unstoppable_reason` 說明候選與拒絕原因；正式 Herdr provider 維持不可用，不會對使用者 pane 送鍵或關閉。
 - 已有 `pending resolve <scope_id> --acknowledge-duplicate-risk [--json]`：僅以精確 ID 人工解除未驗證的 Herdr 啟動保護；**不停止原服務**，原服務可能仍在執行，下次 ensure 可能重複啟動。JSON 回傳 `resolution: released_unverified`、`process_status: RELEASED_UNVERIFIED` 與 `risk: may_duplicate_launch`。
 - 已登錄 Herdr scope 在注入式 provider 下的 `list/inspect --refresh` 會以保存的 target 取得有界完整 snapshot，並與原服務 OS 身分交叉核對；daemon 可按 `AGENT_PROC_HERDR_RECONCILE_INTERVAL_SECONDS` 定期校正（預設 15 秒、`0` 關閉，僅接受 `0..=3600`），`daemon status --json` 顯示實際週期。正式 Herdr provider 仍不可用，整合實測留待後續驗證。
 - 待完成獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。
