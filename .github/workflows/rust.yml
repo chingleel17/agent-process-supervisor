@@ -5,9 +5,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 同一分支有新的推送時取消舊的執行，避免重複消耗額度。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   workspace:
     runs-on: ${{ matrix.os }}
+    # 正常約 3～5 分鐘；設上限避免測試卡住時空轉（預設 360 分鐘，macOS 以 10 倍計費）。
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -28,4 +35,5 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        timeout-minutes: 15
         run: cargo test --workspace
