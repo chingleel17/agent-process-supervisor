@@ -28,7 +28,7 @@ mod windows;
 pub use label::workspace_label;
 pub use launch::{
     ForegroundProcess, HERDR_LAUNCH_TIMEOUT, LaunchError, LaunchLocation, LaunchOutcome,
-    LaunchRequest, PendingResource,
+    LaunchProgress, LaunchRequest, PendingResource,
 };
 pub use quoting::{QuoteError, encode_pwsh_argv};
 pub use readonly::{

@@ -8,13 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::error::ErrorCode;
 use agent_proc_core::protocol::{
-    CallerSource, CleanupReport, HerdrTarget, ProcessMember, Request, RequestHandler, Response,
-    ScopeDetail, ScopeTarget, StopFailure, StopResponse,
+    CallerSource, CleanupReport, HerdrTarget, ProcessMember, Request, RequestHandler,
+    ResolvePendingResponse, Response, ScopeDetail, ScopeTarget, StopFailure, StopResponse,
 };
 use agent_proc_core::readiness::ReadinessBasis;
 use agent_proc_core::types::{
-    BoundaryQuality, EnsureResponse, EnsureResult, ExecutionDomain, OwnerStatus, Ownership,
-    ProcessStatus, ProjectId, Readiness, ScopeId, ScopeSummary, ServiceKey, SurfaceStatus,
+    BoundaryQuality, EnsureResponse, EnsureResult, ExecutionDomain, HerdrPendingPhase, OwnerStatus,
+    Ownership, ProcessStatus, ProjectId, Readiness, ScopeId, ScopeSummary, ServiceKey,
+    SurfaceStatus,
 };
 use agent_proc_daemon::ipc::{self, Endpoint};
 use agent_proc_daemon::server::{BindResult, Listener};
@@ -135,6 +136,14 @@ impl RequestHandler for FakeHandler {
                     }),
                 }))
             }
+            Request::ResolvePending(request) => Response::ResolvePending(ResolvePendingResponse {
+                scope_id: request.scope_id,
+                resolution: "released_unverified".into(),
+                previous_phase: HerdrPendingPhase::InputMaybeSubmitted,
+                process_status: ProcessStatus::ReleasedUnverified,
+                stoppable: false,
+                risk: "may_duplicate_launch".into(),
+            }),
             _ => panic!("IPC 層應直接處理控制請求"),
         }
     }
@@ -631,37 +640,54 @@ fn stop_forwards_exact_target_preview_and_returns_failure_exit_code() {
 }
 
 #[test]
-fn daemon_control_reaches_legacy_daemon_without_business_requests() {
+fn pending_resolve_forwards_acknowledged_id_and_rejects_names_before_ipc() {
+    let area = Area::new();
+    let count = area.requests.lock().unwrap().len();
+    let invalid = area.invoke(
+        &area.root,
+        &[
+            "pending",
+            "resolve",
+            "web",
+            "--acknowledge-duplicate-risk",
+            "--json",
+        ],
+    );
+    assert!(!invalid.status.success());
+    assert_eq!(area.requests.lock().unwrap().len(), count);
+    let output = area.invoke(
+        &area.root,
+        &[
+            "pending",
+            "resolve",
+            "scope-fixture",
+            "--acknowledge-duplicate-risk",
+            "--json",
+        ],
+    );
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["process_status"], "RELEASED_UNVERIFIED");
+    assert_eq!(document["risk"], "may_duplicate_launch");
+    let Request::ResolvePending(request) = area.last() else {
+        panic!("預期 resolve_pending");
+    };
+    assert_eq!(request.scope_id.0, "scope-fixture");
+    assert!(request.acknowledge_duplicate_risk);
+}
+
+#[test]
+fn protocol_mismatch_rejects_all_requests_without_downgrade() {
     let area = Area::with_protocol(1);
-    let status = area.invoke(&area.root, &["daemon", "status", "--json"]);
-    assert!(
-        status.status.success(),
-        "{}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let document: Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(document["running"], true);
-    assert_eq!(document["version"], 1);
-    assert_eq!(document["client_version"], ipc::PROTOCOL_VERSION);
-    // 業務命令不可降級送往舊 daemon，只能回報不相容並提示停止監督。
-    let list = area.invoke(&area.root, &["list", "--json"]);
-    assert!(!list.status.success());
-    let value: Value = serde_json::from_slice(&list.stdout).unwrap();
-    assert_eq!(value["error"]["code"], "PROTOCOL_VERSION_MISMATCH");
-    assert!(
-        value["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("daemon stop")
-    );
-    assert!(area.requests.lock().unwrap().is_empty());
-    let stop = area.invoke(&area.root, &["daemon", "stop", "--json"]);
-    assert!(
-        stop.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
-    let document: Value = serde_json::from_slice(&stop.stdout).unwrap();
-    assert_eq!(document["running"], false);
+    for args in [
+        vec!["daemon", "status", "--json"],
+        vec!["list", "--json"],
+        vec!["daemon", "stop", "--json"],
+    ] {
+        let output = area.invoke(&area.root, &args);
+        assert!(!output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "PROTOCOL_VERSION_MISMATCH");
+    }
     assert!(area.requests.lock().unwrap().is_empty());
 }

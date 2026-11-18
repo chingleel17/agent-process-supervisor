@@ -15,7 +15,8 @@ use agent_proc_core::error::{CoreError, ErrorCode};
 use agent_proc_core::evidence::{Evidence, MissingReason, ProcessEvidence};
 use agent_proc_core::protocol::{
     CallerSource, EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest,
-    Request, RequestHandler, Response, ScopeTarget, StopRequest, StopResponse, SurfacePreference,
+    Request, RequestHandler, ResolvePendingRequest, Response, ScopeTarget, StopRequest,
+    StopResponse, SurfacePreference,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::surface::{
@@ -26,18 +27,19 @@ use agent_proc_core::traits::{
     ProcessBackend, ProcessObserver, Registry, SpawnRequest, SpawnedProcess,
 };
 use agent_proc_core::types::{
-    BoundaryQuality, BoundaryReference, EnsureResult, ExecutionDomain, ProcessIdentity,
-    ProcessStatus, ProjectId, Readiness, ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord,
-    ScopeSummary, ServiceKey,
+    BoundaryQuality, BoundaryReference, EnsureResult, ExecutionDomain, HerdrPending,
+    HerdrPendingPhase, ProcessIdentity, ProcessStatus, ProjectId, Readiness, ScopeEvent, ScopeId,
+    ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
 };
 use agent_proc_daemon::coordinator::{
     Clock, Coordinator, HealthProbe, PortProbe, ScopeIdGenerator,
 };
 use agent_proc_daemon::placement::{HerdrLaunchContext, HerdrPlacementProvider, PlacementEngine};
 use agent_proc_daemon::stub_backend::StubBackend;
+use agent_proc_registry_sqlite::SqliteRegistry;
 use agent_proc_surface_herdr::{
-    ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, PendingResource, ProbeError,
-    WorkspaceIssue,
+    ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, LaunchProgress, PendingResource,
+    ProbeError, WorkspaceIssue,
 };
 
 #[derive(Default)]
@@ -45,6 +47,7 @@ struct MemoryRegistry {
     records: Mutex<HashMap<ScopeId, ScopeRecord>>,
     launches: Mutex<HashMap<ScopeId, ScopeLaunch>>,
     events: Mutex<Vec<ScopeEvent>>,
+    pending: Mutex<HashMap<ScopeId, HerdrPending>>,
     fail_launch: AtomicBool,
     fail_event: AtomicBool,
     fail_save: AtomicBool,
@@ -149,6 +152,116 @@ impl Registry for MemoryRegistry {
                 message: "稽核寫入失敗".into(),
             });
         }
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+
+    fn reserve_herdr(
+        &self,
+        record: &ScopeRecord,
+        launch: &ScopeLaunch,
+        pending: &HerdrPending,
+    ) -> Result<(), CoreError> {
+        if self.fail_create.swap(false, Ordering::SeqCst)
+            || self.fail_launch.swap(false, Ordering::SeqCst)
+        {
+            return Err(CoreError {
+                code: ErrorCode::StartFailed,
+                message: "模擬寫前交易失敗".into(),
+            });
+        }
+        let mut rows = self.pending.lock().unwrap();
+        if rows
+            .values()
+            .any(|row| row.service_key == pending.service_key && row.scope_id != pending.scope_id)
+        {
+            return Err(CoreError {
+                code: ErrorCode::ServiceConflict,
+                message: "reservation 衝突".into(),
+            });
+        }
+        rows.insert(pending.scope_id.clone(), pending.clone());
+        self.records
+            .lock()
+            .unwrap()
+            .insert(record.summary.scope_id.clone(), record.clone());
+        self.launches
+            .lock()
+            .unwrap()
+            .insert(launch.scope_id.clone(), launch.clone());
+        Ok(())
+    }
+
+    fn pending_for_key(&self, key: &ServiceKey) -> Result<Option<HerdrPending>, CoreError> {
+        Ok(self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .find(|row| row.service_key == *key)
+            .cloned())
+    }
+
+    fn pending_for_scope(&self, id: &ScopeId) -> Result<Option<HerdrPending>, CoreError> {
+        Ok(self.pending.lock().unwrap().get(id).cloned())
+    }
+
+    fn complete_herdr(&self, record: &ScopeRecord, launch: &ScopeLaunch) -> Result<(), CoreError> {
+        if self.fail_launch.swap(false, Ordering::SeqCst)
+            || self.fail_create.swap(false, Ordering::SeqCst)
+        {
+            return Err(CoreError {
+                code: ErrorCode::StartFailed,
+                message: "模擬寫入失敗".into(),
+            });
+        }
+        self.pending
+            .lock()
+            .unwrap()
+            .remove(&record.summary.scope_id)
+            .ok_or_else(|| CoreError {
+                code: ErrorCode::InvalidRequest,
+                message: "沒有 reservation".into(),
+            })?;
+        self.records
+            .lock()
+            .unwrap()
+            .insert(record.summary.scope_id.clone(), record.clone());
+        self.launches
+            .lock()
+            .unwrap()
+            .insert(launch.scope_id.clone(), launch.clone());
+        Ok(())
+    }
+
+    fn resolve_herdr(
+        &self,
+        id: &ScopeId,
+        phase: HerdrPendingPhase,
+        status: ProcessStatus,
+        event: &ScopeEvent,
+    ) -> Result<(), CoreError> {
+        if self.fail_event.swap(false, Ordering::SeqCst) {
+            return Err(CoreError {
+                code: ErrorCode::StartFailed,
+                message: "稽核失敗".into(),
+            });
+        }
+        let mut rows = self.pending.lock().unwrap();
+        if rows.get(id).is_none_or(|row| row.phase != phase) {
+            return Err(CoreError {
+                code: ErrorCode::InvalidRequest,
+                message: "找不到 pending".into(),
+            });
+        }
+        rows.remove(id);
+        self.records
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .summary
+            .process_status = status;
         self.events.lock().unwrap().push(event.clone());
         Ok(())
     }
@@ -549,7 +662,7 @@ impl HerdrPlacementProvider for TestHerdr {
         }
     }
 
-    fn launch(&self, context: &HerdrLaunchContext) -> LaunchOutcome {
+    fn launch(&self, context: &HerdrLaunchContext, progress: Arc<LaunchProgress>) -> LaunchOutcome {
         self.contexts.lock().unwrap().push((
             context.target.clone(),
             context.project.clone(),
@@ -559,7 +672,38 @@ impl HerdrPlacementProvider for TestHerdr {
         ));
         self.spawns.fetch_add(1, Ordering::SeqCst);
         if let Some(outcome) = self.outcome.lock().unwrap().clone() {
+            let stage = match &outcome {
+                LaunchOutcome::SafeFallback(_) => None,
+                LaunchOutcome::CreatedUnsubmitted { resource, .. } => {
+                    Some((HerdrPendingPhase::CreateMaybeSubmitted, resource.clone()))
+                }
+                LaunchOutcome::SubmittedUnconfirmed { location, .. }
+                | LaunchOutcome::Candidate { location, .. } => Some((
+                    HerdrPendingPhase::InputMaybeSubmitted,
+                    PendingResource::from(location),
+                )),
+            };
+            if let Some((phase, resource)) = stage
+                && progress(phase, resource).is_err()
+            {
+                return LaunchOutcome::SafeFallback(LaunchError::Persistence);
+            }
             return outcome;
+        }
+        if progress(
+            HerdrPendingPhase::InputMaybeSubmitted,
+            PendingResource {
+                workspace_id: Some("workspace-test".into()),
+                tab_id: Some("tab-test".into()),
+                pane_id: Some("pane-test".into()),
+                terminal_id: Some("term-test".into()),
+                created_workspace: context.create_workspace,
+                pane_creation_attempted: true,
+            },
+        )
+        .is_err()
+        {
+            return LaunchOutcome::SafeFallback(LaunchError::Persistence);
         }
         let request = SpawnRequest {
             service_key: ServiceKey {
@@ -1080,8 +1224,129 @@ fn herdr_partial_and_submitted_outcomes_persist_opaque_reference_without_retry()
                 ..
             }
         ));
-        assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            provider.spawns.load(Ordering::SeqCst),
+            if submitted { 1 } else { 2 }
+        );
     }
+}
+
+#[test]
+fn sqlite_pending_survives_daemon_restart_and_resolve_is_single_winner() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    fs::create_dir_all("target").unwrap();
+    let path = PathBuf::from("target").join(format!(
+        "herdr-restart-{}-{}.sqlite",
+        std::process::id(),
+        TEST_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+    ));
+    let registry = Arc::new(SqliteRegistry::open(&path, "test-boot").unwrap());
+    let provider = fixture.herdr.as_ref().unwrap().clone();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::SubmittedUnconfirmed {
+        location: herdr_location(),
+        error: LaunchError::IdentityUnverified,
+    });
+    let make_coordinator = |registry: Arc<SqliteRegistry>| {
+        Coordinator::new(
+            registry,
+            fixture.backend.clone(),
+            Arc::new(Observer(fixture.backend.clone())),
+            fixture.enumerator.clone(),
+            Arc::new(Paths),
+            fixture.health.clone(),
+            fixture.ports.clone(),
+            fixture.directory.clone(),
+            Arc::new(TestClock),
+            Arc::new(Ids(AtomicUsize::new(0))),
+        )
+        .with_placement(PlacementEngine::new(provider.clone()))
+    };
+    let mut request = fixture.request("restart-gate");
+    request.surface = SurfacePreference::Herdr;
+    let first = make_coordinator(registry.clone());
+    assert!(matches!(
+        first.handle(Request::Ensure(Box::new(request.clone()))),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    let key = ServiceKey {
+        project: request.project.clone(),
+        domain: request.domain.clone(),
+        service_name: request.service_name.clone(),
+    };
+    let scope_id = registry.pending_for_key(&key).unwrap().unwrap().scope_id;
+    drop(first);
+    drop(registry);
+    let reopened = Arc::new(SqliteRegistry::open(&path, "test-boot").unwrap());
+    let coordinator = Arc::new(make_coordinator(reopened.clone()));
+    request.mode = LaunchMode::Start;
+    assert!(matches!(
+        coordinator.handle(Request::Ensure(Box::new(request))),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+    let resolve = |id: ScopeId, ack| {
+        Request::ResolvePending(ResolvePendingRequest {
+            scope_id: id,
+            acknowledge_duplicate_risk: ack,
+            source: CallerSource::Cli,
+        })
+    };
+    assert!(matches!(
+        coordinator.handle(resolve(scope_id.clone(), false)),
+        Response::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert!(matches!(
+        coordinator.handle(resolve(ScopeId("wrong".into()), true)),
+        Response::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    let c1 = coordinator.clone();
+    let second_connection = Arc::new(SqliteRegistry::open(&path, "test-boot").unwrap());
+    let c2 = Arc::new(make_coordinator(second_connection.clone()));
+    let id1 = scope_id.clone();
+    let id2 = scope_id.clone();
+    let a = thread::spawn(move || c1.handle(resolve(id1, true)));
+    let b = thread::spawn(move || c2.handle(resolve(id2, true)));
+    let outcomes = [a.join().unwrap(), b.join().unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|response| matches!(response, Response::ResolvePending(_)))
+            .count(),
+        1
+    );
+    assert!(outcomes.iter().any(|response| matches!(
+        response,
+        Response::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    )));
+    assert!(reopened.pending_for_key(&key).unwrap().is_none());
+    assert_eq!(
+        reopened
+            .find(&scope_id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::ReleasedUnverified
+    );
+    drop(coordinator);
+    drop(reopened);
+    drop(second_connection);
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1138,7 +1403,7 @@ fn herdr_candidate_requires_unique_os_identity_and_registry_failure_never_closes
     assert!(matches!(
         fixture.ensure(request),
         Response::Error {
-            code: ErrorCode::IdentityUnverified,
+            code: ErrorCode::StartFailed,
             ..
         }
     ));
@@ -2235,18 +2500,12 @@ fn herdr_duplicate_os_candidates_and_missing_launch_metadata_never_restart() {
     assert!(matches!(
         fixture.ensure(request.clone()),
         Response::Error {
-            code: ErrorCode::IdentityUnverified,
+            code: ErrorCode::StartFailed,
             ..
         }
     ));
     assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        fixture.ensure(request),
-        Response::Error {
-            code: ErrorCode::IdentityUnverified,
-            ..
-        }
-    ));
+    assert!(matches!(fixture.ensure(request), Response::Ensure(_)));
     assert_eq!(
         fixture
             .herdr
@@ -2254,7 +2513,7 @@ fn herdr_duplicate_os_candidates_and_missing_launch_metadata_never_restart() {
             .unwrap()
             .spawns
             .load(Ordering::SeqCst),
-        1
+        2
     );
 }
 
@@ -2302,7 +2561,7 @@ fn herdr_uncertain_registry_failure_blocks_retry_and_unknown_pane_is_not_claimed
             ..
         }
     ));
-    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 2);
 
     let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
     fixture.registry.fail_create.store(true, Ordering::SeqCst);
@@ -2316,7 +2575,7 @@ fn herdr_uncertain_registry_failure_blocks_retry_and_unknown_pane_is_not_claimed
     assert!(matches!(
         fixture.ensure(request.clone()),
         Response::Error {
-            code: ErrorCode::IdentityUnverified,
+            code: ErrorCode::StartFailed,
             ..
         }
     ));
@@ -2327,7 +2586,7 @@ fn herdr_uncertain_registry_failure_blocks_retry_and_unknown_pane_is_not_claimed
             ..
         }
     ));
-    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
 }
 

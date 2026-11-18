@@ -40,6 +40,8 @@ agent-proc ensure frontend --project "<project-root>" --cwd "<service-directory>
 - REUSED_UNHEALTHY：取得診斷與日誌，向使用者說明，不自行重啟。
 - PORT_CONFLICT、SERVICE_CONFLICT、IDENTITY_UNVERIFIED：回報衝突與證據，不能用 kill-port、模糊程序名稱或另開同名服務規避。
 
+Herdr 啟動可能已送出命令但身分未驗證時，同鍵重試仍被持久 gate 阻擋；daemon 重啟也不解除。若使用者明確願意承擔重複啟動風險，可對**精確 scope_id** 執行 `agent-proc pending resolve <scope_id> --acknowledge-duplicate-risk [--json]`。此操作僅記錄 `RELEASED_UNVERIFIED` 並解除 gate，**不停止服務**；原服務可能仍在執行，下次 ensure 可能重複啟動。不得以服務名稱、port 或未確認旗標代替，也不能把解除結果當作已停止證據。
+
 目前 JSON 的 ensure 回應在最外層提供 result、scope_id、actual_port、stoppable、started_new_process 與 readiness_pending，沒有額外的 scope 包裝層。以實際回應欄位為準，不假設一定取得日誌或完整程序控制權。
 
 ## 4. 按需查看詳情與日誌

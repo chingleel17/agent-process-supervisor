@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_proc_core::protocol::HerdrTarget;
 use agent_proc_core::surface::{SurfaceKind, SurfaceReference};
+use agent_proc_core::types::{HerdrPending, HerdrPendingPhase};
 use agent_proc_core::{
     BoundaryQuality, BoundaryReference, ErrorCode, ExecutionDomain, OwnerStatus, Ownership,
     ProcessStatus, ProjectId, Readiness, Registry, ScopeEvent, ScopeId, ScopeLaunch, ScopeSummary,
@@ -71,6 +72,180 @@ fn record(id: &str, project: &str, name: &str) -> ScopeRecord {
         argv_fingerprint: "fingerprint".to_owned(),
         pid_start_time: Some(123456),
     }
+}
+
+fn pending_fixture(id: &str) -> (ScopeRecord, ScopeLaunch, HerdrPending) {
+    let mut record = record(id, "project-a", "web");
+    record.summary.process_status = ProcessStatus::Unknown;
+    record.summary.host_surface = "herdr".into();
+    record.summary.boundary_verified = false;
+    record.summary.boundary_quality = BoundaryQuality::Degraded;
+    record.summary.boundary_reference = Some(BoundaryReference::HerdrPane {
+        scope_id: id.into(),
+    });
+    record.pid_start_time = None;
+    let surface = SurfaceReference {
+        kind: SurfaceKind::Herdr,
+        boundary_quality: BoundaryQuality::Degraded,
+        herdr_target: Some(HerdrTarget::Endpoint("isolated-endpoint".into())),
+        ..SurfaceReference::default()
+    };
+    let launch = ScopeLaunch {
+        scope_id: record.summary.scope_id.clone(),
+        argv_redacted: vec!["service".into()],
+        cwd: "project-a".into(),
+        log_path: None,
+        root_pid: None,
+        surface: surface.clone(),
+    };
+    let pending = HerdrPending {
+        service_key: record.summary.service_key.clone(),
+        scope_id: record.summary.scope_id.clone(),
+        phase: HerdrPendingPhase::CreateMaybeSubmitted,
+        surface,
+    };
+    (record, launch, pending)
+}
+
+#[test]
+fn pending_reservation_is_atomic_unique_and_survives_reopen() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let (record, launch, mut pending) = pending_fixture("scope-first");
+    registry.reserve_herdr(&record, &launch, &pending).unwrap();
+    let (second, second_launch, second_pending) = pending_fixture("scope-second");
+    assert_eq!(
+        registry
+            .reserve_herdr(&second, &second_launch, &second_pending)
+            .unwrap_err()
+            .code,
+        ErrorCode::ServiceConflict
+    );
+    assert!(registry.find(&second.summary.scope_id).unwrap().is_none());
+    pending.phase = HerdrPendingPhase::InputMaybeSubmitted;
+    pending.surface.pane_id = Some("pane-test".into());
+    let mut updated_launch = launch.clone();
+    updated_launch.surface = pending.surface.clone();
+    registry
+        .reserve_herdr(&record, &updated_launch, &pending)
+        .unwrap();
+    drop(registry);
+    let reopened = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    assert_eq!(
+        reopened.pending_for_key(&pending.service_key).unwrap(),
+        Some(pending.clone())
+    );
+    assert_eq!(
+        reopened.get_launch(&pending.scope_id).unwrap(),
+        Some(updated_launch)
+    );
+    let event = ScopeEvent {
+        scope_id: pending.scope_id.clone(),
+        kind: "herdr_pending_manually_released".into(),
+        source: "cli".into(),
+        details: "已承認重複風險".into(),
+    };
+    assert_eq!(
+        reopened
+            .resolve_herdr(
+                &pending.scope_id,
+                HerdrPendingPhase::CreatedNoInput,
+                ProcessStatus::ReleasedUnverified,
+                &event
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+    assert!(
+        reopened
+            .pending_for_key(&pending.service_key)
+            .unwrap()
+            .is_some()
+    );
+    reopened
+        .resolve_herdr(
+            &pending.scope_id,
+            pending.phase,
+            ProcessStatus::ReleasedUnverified,
+            &event,
+        )
+        .unwrap();
+    assert!(
+        reopened
+            .pending_for_key(&pending.service_key)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reopened
+            .find(&pending.scope_id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::ReleasedUnverified
+    );
+    assert_eq!(
+        reopened
+            .resolve_herdr(
+                &pending.scope_id,
+                pending.phase,
+                ProcessStatus::ReleasedUnverified,
+                &event
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
+    reopened
+        .reserve_herdr(&second, &second_launch, &second_pending)
+        .unwrap();
+}
+
+#[test]
+fn pending_release_audit_failure_rolls_back_gate_and_status() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let (record, launch, pending) = pending_fixture("scope-audit");
+    registry.reserve_herdr(&record, &launch, &pending).unwrap();
+    let connection = Connection::open(&database.path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_pending_event BEFORE INSERT ON event
+        WHEN NEW.event_kind = 'herdr_pending_manually_released'
+        BEGIN SELECT RAISE(ABORT, 'audit failed'); END;",
+        )
+        .unwrap();
+    let event = ScopeEvent {
+        scope_id: pending.scope_id.clone(),
+        kind: "herdr_pending_manually_released".into(),
+        source: "cli".into(),
+        details: "已承認風險".into(),
+    };
+    assert!(
+        registry
+            .resolve_herdr(
+                &pending.scope_id,
+                pending.phase,
+                ProcessStatus::ReleasedUnverified,
+                &event
+            )
+            .is_err()
+    );
+    assert_eq!(
+        registry.pending_for_scope(&pending.scope_id).unwrap(),
+        Some(pending)
+    );
+    assert_eq!(
+        registry
+            .find(&record.summary.scope_id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::Unknown
+    );
 }
 
 #[test]
@@ -461,7 +636,7 @@ fn version_three_launch_reference_reads_old_and_new_surface_json() {
             .query_row("SELECT version FROM schema_version", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
 }
 

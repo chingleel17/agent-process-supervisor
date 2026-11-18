@@ -44,6 +44,35 @@ pub enum ProcessStatus {
     Stopped,
     Failed,
     Unknown,
+    ReleasedUnverified,
+}
+
+/// 寫入 Herdr 前的持久階段；只有 InputMaybeSubmitted 與 LegacyUnverified 不能證明未送命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HerdrPendingPhase {
+    CreateMaybeSubmitted,
+    SplitMaybeSubmitted,
+    CreatedNoInput,
+    InputMaybeSubmitted,
+    LegacyUnverified,
+}
+
+impl HerdrPendingPhase {
+    pub fn no_input_proven(self) -> bool {
+        matches!(
+            self,
+            Self::CreateMaybeSubmitted | Self::SplitMaybeSubmitted | Self::CreatedNoInput
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrPending {
+    pub service_key: ServiceKey,
+    pub scope_id: ScopeId,
+    pub phase: HerdrPendingPhase,
+    pub surface: crate::surface::SurfaceReference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

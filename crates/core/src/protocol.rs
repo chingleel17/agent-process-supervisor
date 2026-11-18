@@ -9,7 +9,8 @@ use crate::discovery::MatchCriterion;
 use crate::error::ErrorCode;
 use crate::readiness::ReadinessBasis;
 use crate::types::{
-    EnsureResponse, ExecutionDomain, ProcessIdentity, ProjectId, ScopeId, ScopeSummary,
+    EnsureResponse, ExecutionDomain, HerdrPendingPhase, ProcessIdentity, ProcessStatus, ProjectId,
+    ScopeId, ScopeSummary,
 };
 
 /// readiness 等待上限的預設值（毫秒）。
@@ -126,6 +127,23 @@ pub struct StopRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvePendingRequest {
+    pub scope_id: ScopeId,
+    pub acknowledge_duplicate_risk: bool,
+    pub source: CallerSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvePendingResponse {
+    pub scope_id: ScopeId,
+    pub resolution: String,
+    pub previous_phase: HerdrPendingPhase,
+    pub process_status: ProcessStatus,
+    pub stoppable: bool,
+    pub risk: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopFailure {
     pub code: ErrorCode,
     pub message: String,
@@ -190,6 +208,7 @@ pub enum Request {
     Inspect(InspectRequest),
     Logs(LogsRequest),
     Stop(StopRequest),
+    ResolvePending(ResolvePendingRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +232,7 @@ pub enum Response {
         source: Option<LogSource>,
     },
     Stop(Box<StopResponse>),
+    ResolvePending(ResolvePendingResponse),
     /// 業務錯誤；`existing` 供 SERVICE_CONFLICT、PORT_CONFLICT 等附上既有 scope 摘要。
     Error {
         code: ErrorCode,
@@ -354,6 +374,31 @@ mod tests {
         assert_eq!(value["source"], "cli");
         assert_eq!(value["target"]["scope_id"], "scope-test");
         assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+    }
+
+    #[test]
+    fn pending_resolution_requires_explicit_flag_and_has_stable_wire_shape() {
+        let request = Request::ResolvePending(ResolvePendingRequest {
+            scope_id: ScopeId("scope-test".into()),
+            acknowledge_duplicate_risk: true,
+            source: CallerSource::Cli,
+        });
+        let value = to_value(&request).unwrap();
+        assert_eq!(value["operation"], "resolve_pending");
+        assert_eq!(value["acknowledge_duplicate_risk"], true);
+        assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        let response = Response::ResolvePending(ResolvePendingResponse {
+            scope_id: ScopeId("scope-test".into()),
+            resolution: "released_unverified".into(),
+            previous_phase: HerdrPendingPhase::InputMaybeSubmitted,
+            process_status: ProcessStatus::ReleasedUnverified,
+            stoppable: false,
+            risk: "may_duplicate_launch".into(),
+        });
+        let wire = to_value(&response).unwrap();
+        assert_eq!(wire["previous_phase"], "input_maybe_submitted");
+        assert_eq!(wire["process_status"], "RELEASED_UNVERIFIED");
+        assert_eq!(wire["risk"], "may_duplicate_launch");
     }
 
     #[test]

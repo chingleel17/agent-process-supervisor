@@ -3,8 +3,9 @@
 use crate::error::CoreError;
 use crate::evidence::ProcessEvidence;
 use crate::types::{
-    BoundaryQuality, BoundaryReference, ExecutionDomain, ProcessIdentity, ProcessStatus, ProjectId,
-    ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
+    BoundaryQuality, BoundaryReference, ExecutionDomain, HerdrPending, ProcessIdentity,
+    ProcessStatus, ProjectId, ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary,
+    ServiceKey,
 };
 
 /// 平台 backend 僅接受具備明確識別的停止目標，不以 PID 或 port 猜測。
@@ -101,6 +102,45 @@ pub trait Registry {
     fn append_event(&self, event: &ScopeEvent) -> Result<(), CoreError> {
         let _ = event;
         Err(unsupported("append_event"))
+    }
+
+    /// scope、launch 與同鍵 reservation 必須在同一交易內持久化。
+    fn reserve_herdr(
+        &self,
+        record: &ScopeRecord,
+        launch: &ScopeLaunch,
+        pending: &HerdrPending,
+    ) -> Result<(), CoreError> {
+        let _ = (record, launch, pending);
+        Err(unsupported("reserve_herdr"))
+    }
+
+    fn pending_for_key(&self, key: &ServiceKey) -> Result<Option<HerdrPending>, CoreError> {
+        let _ = key;
+        Err(unsupported("pending_for_key"))
+    }
+
+    fn pending_for_scope(&self, scope_id: &ScopeId) -> Result<Option<HerdrPending>, CoreError> {
+        let _ = scope_id;
+        Err(unsupported("pending_for_scope"))
+    }
+
+    /// 唯一已驗證原服務完成登錄後，才可原子撤除 gate。
+    fn complete_herdr(&self, record: &ScopeRecord, launch: &ScopeLaunch) -> Result<(), CoreError> {
+        let _ = (record, launch);
+        Err(unsupported("complete_herdr"))
+    }
+
+    /// 解除、狀態與事件共用一個交易；重複或錯 scope 不得成功。
+    fn resolve_herdr(
+        &self,
+        scope_id: &ScopeId,
+        phase: crate::types::HerdrPendingPhase,
+        status: ProcessStatus,
+        event: &ScopeEvent,
+    ) -> Result<(), CoreError> {
+        let _ = (scope_id, phase, status, event);
+        Err(unsupported("resolve_herdr"))
     }
 }
 

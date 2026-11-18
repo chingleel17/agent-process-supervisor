@@ -38,6 +38,16 @@ impl Coordinator {
             .registry
             .find(&record.summary.scope_id)?
             .ok_or_else(|| error(ErrorCode::InvalidRequest, "找不到指定 scope"))?;
+        if self
+            .registry
+            .pending_for_scope(&record.summary.scope_id)?
+            .is_some()
+        {
+            return Err(error(
+                ErrorCode::IdentityUnverified,
+                "Herdr pending 只能以精確 scope_id 人工解除",
+            ));
+        }
         if !request.dry_run {
             self.stop_event(&record, request, "stop_requested", "使用者明確要求停止")?;
         }

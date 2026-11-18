@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_proc_core::protocol::HerdrTarget;
+use agent_proc_core::types::HerdrPendingPhase;
 use serde_json::{Value, json};
 
 use crate::selection::{
@@ -37,7 +38,12 @@ pub enum LaunchError {
     UnsupportedCommand,
     ShellUnverified,
     IdentityUnverified,
+    Persistence,
 }
+
+/// 每個可能產生副作用的請求前，呼叫端先完成持久交易。
+pub type LaunchProgress =
+    dyn Fn(HerdrPendingPhase, PendingResource) -> Result<(), ()> + Send + Sync;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PendingResource {
@@ -138,6 +144,14 @@ fn failed(progress: &Mutex<Phase>, error: LaunchError) -> LaunchOutcome {
 impl HerdrProbe {
     /// 與 probe 共用單一未完成操作額度；佇列受理絕不作為程序身分證據。
     pub fn launch(&self, request: LaunchRequest) -> LaunchOutcome {
+        self.launch_with_progress(request, Arc::new(|_, _| Ok(())))
+    }
+
+    pub fn launch_with_progress(
+        &self,
+        request: LaunchRequest,
+        on_progress: Arc<LaunchProgress>,
+    ) -> LaunchOutcome {
         let mut pending = match self.pending.lock() {
             Ok(pending) => pending,
             Err(_) => return LaunchOutcome::SafeFallback(LaunchError::Probe(ProbeError::Busy)),
@@ -158,6 +172,9 @@ impl HerdrProbe {
         let cwd_resolver = Arc::clone(&self.cwd_resolver);
         let progress = Arc::new(Mutex::new(Phase::Preflight));
         let worker_progress = Arc::clone(&progress);
+        let worker_callback = Arc::clone(&on_progress);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let done = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::clone(&done);
         std::thread::spawn(move || {
@@ -171,6 +188,8 @@ impl HerdrProbe {
                     deadline,
                     probe_deadline,
                     &worker_progress,
+                    &worker_callback,
+                    &worker_cancelled,
                 )
             }))
             .unwrap_or(Err(LaunchError::Probe(ProbeError::Io)));
@@ -183,6 +202,7 @@ impl HerdrProbe {
         loop {
             let remaining = deadline.saturating_duration_since(self.clock.now());
             if remaining.is_zero() {
+                cancelled.store(true, Ordering::Release);
                 return receiver.try_recv().unwrap_or_else(|_| {
                     failed(&progress, LaunchError::Probe(ProbeError::Timeout))
                 });
@@ -208,6 +228,8 @@ fn launch_inner(
     deadline: Instant,
     probe_deadline: Instant,
     progress: &Mutex<Phase>,
+    on_progress: &Arc<LaunchProgress>,
+    cancelled: &AtomicBool,
 ) -> Result<LaunchOutcome, LaunchError> {
     if !input.windows {
         return Err(LaunchError::UnsupportedCommand);
@@ -289,17 +311,23 @@ fn launch_inner(
         cwd_resolver,
         input.windows,
     );
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LaunchError::Probe(ProbeError::Timeout));
+    }
     let location = match decision {
         WorkspaceDecision::Unavailable(reason) => return Err(LaunchError::Workspace(reason)),
         WorkspaceDecision::Create => {
-            set_phase(
-                progress,
-                Phase::Creating(PendingResource {
-                    created_workspace: true,
-                    pane_creation_attempted: true,
-                    ..Default::default()
-                }),
-            );
+            let resource = PendingResource {
+                created_workspace: true,
+                pane_creation_attempted: true,
+                ..Default::default()
+            };
+            set_phase(progress, Phase::Creating(resource.clone()));
+            on_progress(HerdrPendingPhase::CreateMaybeSubmitted, resource)
+                .map_err(|_| LaunchError::Persistence)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchError::Probe(ProbeError::Timeout));
+            }
             let result = exchange(
                 transport,
                 clock,
@@ -359,14 +387,17 @@ fn launch_inner(
             workspace_id,
             target_pane_id,
         } => {
-            set_phase(
-                progress,
-                Phase::Creating(PendingResource {
-                    workspace_id: Some(workspace_id.clone()),
-                    pane_creation_attempted: true,
-                    ..Default::default()
-                }),
-            );
+            let resource = PendingResource {
+                workspace_id: Some(workspace_id.clone()),
+                pane_creation_attempted: true,
+                ..Default::default()
+            };
+            set_phase(progress, Phase::Creating(resource.clone()));
+            on_progress(HerdrPendingPhase::SplitMaybeSubmitted, resource)
+                .map_err(|_| LaunchError::Persistence)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LaunchError::Probe(ProbeError::Timeout));
+            }
             let result = exchange(
                 transport,
                 clock,
@@ -415,6 +446,8 @@ fn launch_inner(
         }
     };
     set_phase(progress, Phase::Created(location.clone()));
+    on_progress(HerdrPendingPhase::CreatedNoInput, (&location).into())
+        .map_err(|_| LaunchError::Persistence)?;
     let before = process_info(
         transport,
         clock,
@@ -433,7 +466,12 @@ fn launch_inner(
     }) {
         return Err(LaunchError::ShellUnverified);
     }
+    on_progress(HerdrPendingPhase::InputMaybeSubmitted, (&location).into())
+        .map_err(|_| LaunchError::Persistence)?;
     set_phase(progress, Phase::Submitting(location.clone()));
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LaunchError::Probe(ProbeError::Timeout));
+    }
     let submitted = exchange(
         transport,
         clock,
@@ -891,6 +929,97 @@ mod tests {
             argv: vec!["node".into(), "app.js".into()],
             windows: true,
         }
+    }
+
+    #[test]
+    fn persistence_callback_precedes_create_split_and_input_without_fallback() {
+        for (workspace, blocked_phase, method) in [
+            (
+                false,
+                HerdrPendingPhase::CreateMaybeSubmitted,
+                "workspace.create",
+            ),
+            (true, HerdrPendingPhase::SplitMaybeSubmitted, "pane.split"),
+            (
+                false,
+                HerdrPendingPhase::InputMaybeSubmitted,
+                "pane.send_input",
+            ),
+        ] {
+            let scene = if workspace {
+                Scene {
+                    workspaces: vec![
+                        json!({"workspace_id":"old", "label": workspace_label("c:/work/app")}),
+                    ],
+                    panes: vec![
+                        json!({"pane_id":"old:p1", "workspace_id":"old", "tab_id":"old:t1", "terminal_id":"old-term", "cwd":"c:/work/app", "focused":false}),
+                    ],
+                    ..Default::default()
+                }
+            } else {
+                Scene::default()
+            };
+            let harness = make_harness(scene);
+            let phases = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&phases);
+            let callback: Arc<LaunchProgress> = Arc::new(move |phase, resource| {
+                captured.lock().unwrap().push((phase, resource));
+                if phase == blocked_phase {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            });
+            let outcome = harness.probe.launch_with_progress(input(true), callback);
+            assert!(matches!(
+                outcome,
+                LaunchOutcome::SafeFallback(LaunchError::Persistence)
+                    | LaunchOutcome::CreatedUnsubmitted {
+                        error: LaunchError::Persistence,
+                        ..
+                    }
+            ));
+            assert!(
+                !harness
+                    .transport
+                    .methods()
+                    .iter()
+                    .any(|sent| sent == method)
+            );
+            assert!(
+                phases
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(phase, _)| *phase == blocked_phase)
+            );
+        }
+        let harness = make_harness(Scene {
+            fail: Some(("pane.send_input", Failure::Transport(ProbeError::Timeout))),
+            ..Default::default()
+        });
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&phases);
+        let outcome = harness.probe.launch_with_progress(
+            input(true),
+            Arc::new(move |phase, _| {
+                captured.lock().unwrap().push(phase);
+                Ok(())
+            }),
+        );
+        assert!(matches!(
+            outcome,
+            LaunchOutcome::SubmittedUnconfirmed { .. }
+        ));
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![
+                HerdrPendingPhase::CreateMaybeSubmitted,
+                HerdrPendingPhase::CreatedNoInput,
+                HerdrPendingPhase::InputMaybeSubmitted
+            ]
+        );
+        assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
     }
     fn pane(id: &str, workspace: &str, cwd: &str, focused: bool) -> Value {
         json!({"pane_id":id,"workspace_id":workspace,"tab_id":format!("{workspace}:t1"),"terminal_id":format!("term-{id}"),"cwd":cwd,"focused":focused})

@@ -14,9 +14,7 @@ use std::time::Instant;
 use agent_proc_core::protocol::{Request, RequestHandler, Response};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
-/// 仍可接受 Status／Shutdown 的舊版 daemon 協定；只用於查詢與停止監督，不送業務請求。
-pub const LEGACY_CONTROL_VERSIONS: &[u32] = &[1];
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// 停止監督後等待進行中請求的上限；涵蓋同鍵等待、readiness 等待與停止序列。

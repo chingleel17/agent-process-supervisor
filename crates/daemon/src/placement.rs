@@ -12,7 +12,10 @@ use agent_proc_core::traits::SpawnRequest;
 use agent_proc_core::types::ServiceKey;
 use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
 use agent_proc_core::{CoreError, ErrorCode, ProjectId};
-use agent_proc_surface_herdr::{HerdrProbe, LaunchError, LaunchOutcome, ProbeError};
+use agent_proc_surface_herdr::{
+    HerdrProbe, LaunchError, LaunchOutcome, LaunchProgress, ProbeError,
+};
+use std::sync::Arc as Shared;
 
 const CI_FALLBACK: &str = "ci_policy：CI 環境預設使用 managed surface";
 const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具備完整服務管理能力";
@@ -21,7 +24,7 @@ const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具�
 pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
     fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError>;
 
-    fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
+    fn launch(&self, _: &HerdrLaunchContext, _: Shared<LaunchProgress>) -> LaunchOutcome {
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     }
 
@@ -118,8 +121,12 @@ impl PlacementEngine {
         Ok(spawned)
     }
 
-    pub fn launch_herdr(&self, context: &HerdrLaunchContext) -> LaunchOutcome {
-        self.herdr.launch(context)
+    pub fn launch_herdr(
+        &self,
+        context: &HerdrLaunchContext,
+        progress: Shared<LaunchProgress>,
+    ) -> LaunchOutcome {
+        self.herdr.launch(context, progress)
     }
 
     pub fn read_pane(
@@ -169,7 +176,7 @@ impl HerdrPlacementProvider for ProbedHerdr {
     }
 
     // pane.process_info 不含可信 pwsh 版本；正式 adapter 在 6.7 前不可寫入。
-    fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
+    fn launch(&self, _: &HerdrLaunchContext, _: Shared<LaunchProgress>) -> LaunchOutcome {
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     }
 }
@@ -427,7 +434,7 @@ fn native_provider_refuses_launch_without_trusted_shell_version() {
         cwd: "project".into(),
     };
     assert!(matches!(
-        ProbedHerdr::native().launch(&context),
+        ProbedHerdr::native().launch(&context, Arc::new(|_, _| Ok(()))),
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     ));
 }
