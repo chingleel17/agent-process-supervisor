@@ -218,6 +218,8 @@ pub enum Response {
     Status {
         pid: u32,
         protocol_version: u32,
+        #[serde(default)]
+        herdr_reconcile_interval_seconds: u64,
     },
     Shutdown,
     Ensure(Box<EnsureResponse>),
@@ -254,6 +256,11 @@ impl Response {
 /// daemon 端的請求處理介面；IPC 層只負責傳輸與版本握手。
 pub trait RequestHandler: Send + Sync {
     fn handle(&self, request: Request) -> Response;
+    fn start_background(self: std::sync::Arc<Self>) {}
+    fn stop_background(&self) {}
+    fn herdr_reconcile_interval_seconds(&self) -> u64 {
+        0
+    }
 }
 
 #[cfg(test)]

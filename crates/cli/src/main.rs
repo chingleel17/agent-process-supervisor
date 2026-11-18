@@ -980,6 +980,7 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
     let endpoint = Endpoint::for_user()?;
     match command {
         "run" => {
+            agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
             let state_dir = endpoint.state_dir.clone();
             match Listener::bind(endpoint)? {
                 BindResult::Acquired(listener) => listener.run(daemon_handler(&state_dir))?,
@@ -987,16 +988,17 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
             }
         }
         "status" => output(
-            status_document(
-                &endpoint,
-                query(&endpoint)?.map(|pid| (pid, ipc::PROTOCOL_VERSION)),
-            ),
+            status_document(&endpoint, query_status(&endpoint)?),
             json_output,
         ),
-        "start" => output(
-            status_document(&endpoint, Some((start(&endpoint)?, ipc::PROTOCOL_VERSION))),
-            json_output,
-        ),
+        "start" => {
+            agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
+            start(&endpoint)?;
+            output(
+                status_document(&endpoint, query_status(&endpoint)?),
+                json_output,
+            );
+        }
         "stop" => {
             if query(&endpoint)?.is_some() {
                 ipc::call(&endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown)?;
@@ -1035,8 +1037,20 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
 }
 
 fn query(endpoint: &Endpoint) -> io::Result<Option<u32>> {
+    query_status(endpoint).map(|result| result.map(|(pid, _, _)| pid))
+}
+
+fn query_status(endpoint: &Endpoint) -> io::Result<Option<(u32, u32, u64)>> {
     match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Request::Status) {
-        Ok(Response::Status { pid, .. }) => Ok(Some(pid)),
+        Ok(Response::Status {
+            pid,
+            protocol_version,
+            herdr_reconcile_interval_seconds,
+        }) => Ok(Some((
+            pid,
+            protocol_version,
+            herdr_reconcile_interval_seconds,
+        ))),
         // NotFound：端點不存在。ConnectionRefused：daemon 被強制終止後殘留的 Unix socket，
         // 沒有程序在監聽。兩者都視為 daemon 未運行；是否能安全接手殘留 socket 由 daemon
         // 啟動時以 lock 檔記錄的 socket 身分判斷，client 不自行刪除。
@@ -1232,10 +1246,11 @@ fn wait_for_ready(endpoint: &Endpoint, child: &mut std::process::Child) -> io::R
 }
 
 /// `daemon` 為執行中 daemon 的 PID 與其協定版本；未執行時版本欄位為 client 版本。
-fn status_document(endpoint: &Endpoint, daemon: Option<(u32, u32)>) -> Value {
-    json!({ "running": daemon.is_some(), "pid": daemon.map(|(pid, _)| pid),
+fn status_document(endpoint: &Endpoint, daemon: Option<(u32, u32, u64)>) -> Value {
+    json!({ "running": daemon.is_some(), "pid": daemon.map(|(pid, _, _)| pid),
         "endpoint": endpoint.address,
-        "version": daemon.map_or(ipc::PROTOCOL_VERSION, |(_, version)| version),
+        "version": daemon.map_or(ipc::PROTOCOL_VERSION, |(_, version, _)| version),
+        "herdr_reconcile_interval_seconds": daemon.map(|(_, _, seconds)| seconds),
         "client_version": ipc::PROTOCOL_VERSION, "state_directory": endpoint.state_dir })
 }
 

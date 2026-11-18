@@ -249,6 +249,32 @@ fn pending_release_audit_failure_rolls_back_gate_and_status() {
 }
 
 #[test]
+fn reconcile_persists_irreversible_terminal_loss_across_reopen() {
+    let database = TestDatabase::new();
+    let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    let (record, mut launch, pending) = pending_fixture("scope-terminal");
+    registry.reserve_herdr(&record, &launch, &pending).unwrap();
+    launch.surface.stop_authority_lost = true;
+    registry.save_reconciled(&record, &launch, None).unwrap();
+    drop(registry);
+    let reopened = SqliteRegistry::open(&database.path, "boot-a").unwrap();
+    assert!(
+        reopened
+            .get_launch(&pending.scope_id)
+            .unwrap()
+            .unwrap()
+            .surface
+            .stop_authority_lost
+    );
+    assert!(
+        reopened
+            .pending_for_scope(&pending.scope_id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn finds_by_service_key_and_preserves_detail_across_reopen() {
     let database = TestDatabase::new();
     let registry = SqliteRegistry::open(&database.path, "boot-a").unwrap();
@@ -565,6 +591,7 @@ fn launch_round_trips_updates_and_returns_none_when_missing() {
             herdr_target: Some(HerdrTarget::Endpoint("private-endpoint".into())),
             created_workspace: true,
             created_pane: true,
+            stop_authority_lost: false,
         },
     };
     registry.save_launch(&launch).unwrap();

@@ -346,6 +346,7 @@ pub(crate) fn serve_connection_while(
             Response::Status {
                 pid: std::process::id(),
                 protocol_version: protocol,
+                herdr_reconcile_interval_seconds: handler.herdr_reconcile_interval_seconds(),
             },
             false,
         ),

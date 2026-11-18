@@ -425,6 +425,43 @@ impl Registry for SqliteRegistry {
         self.load_pending("scope_id = ?1", [&scope_id.0])
     }
 
+    fn pending_keys(&self) -> Result<Vec<HerdrPending>, CoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT project_id, execution_domain, service_name, scope_id, phase, surface_json
+            FROM herdr_pending WHERE resolved_at IS NULL",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(database_error)?;
+        rows.map(|row| {
+            let (project, domain, service_name, scope_id, phase, surface) =
+                row.map_err(database_error)?;
+            Ok(HerdrPending {
+                service_key: ServiceKey {
+                    project: ProjectId(project),
+                    domain: agent_proc_core::ExecutionDomain(domain),
+                    service_name,
+                },
+                scope_id: ScopeId(scope_id),
+                phase: decode(phase)?,
+                surface: serde_json::from_str(&surface).map_err(json_error)?,
+            })
+        })
+        .collect()
+    }
+
     fn complete_herdr(&self, record: &ScopeRecord, launch: &ScopeLaunch) -> Result<(), CoreError> {
         self.with_transaction(|tx| {
             if tx.execute("UPDATE herdr_pending SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), resolution = 'verified'
@@ -460,6 +497,34 @@ impl Registry for SqliteRegistry {
             tx.execute("INSERT INTO event(scope_id, occurred_at, event_kind, details_json)
                  VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2, ?3)",
                 params![scope_id.0, event.kind, details]).map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    fn save_reconciled(
+        &self,
+        record: &ScopeRecord,
+        launch: &ScopeLaunch,
+        event: Option<&ScopeEvent>,
+    ) -> Result<(), CoreError> {
+        self.with_transaction(|tx| {
+            save_record(tx, record, &self.boot_id)?;
+            save_launch(tx, launch)?;
+            if let Some(event) = event {
+                tx.execute(
+                    "INSERT INTO event(scope_id, occurred_at, event_kind, details_json)
+                    VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2, ?3)",
+                    params![
+                        event.scope_id.0,
+                        event.kind,
+                        serde_json::to_string(
+                            &serde_json::json!({"source":event.source,"details":event.details})
+                        )
+                        .map_err(json_error)?
+                    ],
+                )
+                .map_err(database_error)?;
+            }
             Ok(())
         })
     }

@@ -13,7 +13,8 @@ use agent_proc_core::types::ServiceKey;
 use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
 use agent_proc_core::{CoreError, ErrorCode, ProjectId};
 use agent_proc_surface_herdr::{
-    HerdrProbe, LaunchError, LaunchOutcome, LaunchProgress, ProbeError,
+    HerdrProbe, LaunchError, LaunchOutcome, LaunchProgress, ProbeError, ReadonlyError,
+    ReconcileOutcome, ReconcileRequest,
 };
 use std::sync::Arc as Shared;
 
@@ -40,6 +41,10 @@ pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
         _: &ServiceKey,
     ) -> Result<Vec<ProcessCandidate>, CoreError> {
         Ok(Vec::new())
+    }
+
+    fn reconcile(&self, _: ReconcileRequest) -> ReconcileOutcome {
+        ReconcileOutcome::Unreachable(ReadonlyError::Incompatible)
     }
 }
 
@@ -143,6 +148,10 @@ impl PlacementEngine {
         }
         // 正式 PendingAdapter 預設不列舉；查詢失敗不能遮蔽 OS 候選。
         self.herdr.discover(request, key).unwrap_or_default()
+    }
+
+    pub fn reconcile(&self, request: ReconcileRequest) -> ReconcileOutcome {
+        self.herdr.reconcile(request)
     }
 
     pub fn terminate_herdr(

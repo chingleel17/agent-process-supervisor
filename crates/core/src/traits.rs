@@ -125,6 +125,10 @@ pub trait Registry {
         Err(unsupported("pending_for_scope"))
     }
 
+    fn pending_keys(&self) -> Result<Vec<HerdrPending>, CoreError> {
+        Err(unsupported("pending_keys"))
+    }
+
     /// 唯一已驗證原服務完成登錄後，才可原子撤除 gate。
     fn complete_herdr(&self, record: &ScopeRecord, launch: &ScopeLaunch) -> Result<(), CoreError> {
         let _ = (record, launch);
@@ -141,6 +145,21 @@ pub trait Registry {
     ) -> Result<(), CoreError> {
         let _ = (scope_id, phase, status, event);
         Err(unsupported("resolve_herdr"))
+    }
+
+    /// Herdr snapshot、OS 狀態與外部退出事件在同一交易更新。
+    fn save_reconciled(
+        &self,
+        record: &ScopeRecord,
+        launch: &ScopeLaunch,
+        event: Option<&ScopeEvent>,
+    ) -> Result<(), CoreError> {
+        self.save(&record.summary)?;
+        self.save_launch(launch)?;
+        if let Some(event) = event {
+            self.append_event(event)?;
+        }
+        Ok(())
     }
 }
 

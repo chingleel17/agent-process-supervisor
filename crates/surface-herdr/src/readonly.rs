@@ -195,7 +195,27 @@ impl HerdrProbe {
         })
     }
 
-    fn run_readonly<T, F>(&self, operation: F) -> Result<T, ReadonlyError>
+    pub(super) fn run_readonly<T, F>(&self, operation: F) -> Result<T, ReadonlyError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &dyn EndpointResolver,
+                &dyn Transport,
+                &dyn Clock,
+                &dyn CwdResolver,
+                Instant,
+            ) -> Result<T, ReadonlyError>
+            + Send
+            + 'static,
+    {
+        self.run_readonly_with_timeout(HERDR_READ_TIMEOUT, operation)
+    }
+
+    pub(super) fn run_readonly_with_timeout<T, F>(
+        &self,
+        timeout: Duration,
+        operation: F,
+    ) -> Result<T, ReadonlyError>
     where
         T: Send + 'static,
         F: FnOnce(
@@ -215,7 +235,7 @@ impl HerdrProbe {
         {
             return Err(ReadonlyError::Busy);
         }
-        let deadline = self.clock.now() + HERDR_READ_TIMEOUT;
+        let deadline = self.clock.now() + timeout;
         let (sender, receiver) = mpsc::channel();
         let resolver = Arc::clone(&self.resolver);
         let transport = Arc::clone(&self.transport);
@@ -248,7 +268,7 @@ impl HerdrProbe {
     }
 }
 
-fn map_probe_error(error: ProbeError) -> ReadonlyError {
+pub(super) fn map_probe_error(error: ProbeError) -> ReadonlyError {
     match error {
         ProbeError::Busy => ReadonlyError::Busy,
         ProbeError::Timeout => ReadonlyError::Timeout,
@@ -259,7 +279,7 @@ fn map_probe_error(error: ProbeError) -> ReadonlyError {
     }
 }
 
-fn exchange(
+pub(super) fn exchange(
     transport: &dyn Transport,
     clock: &dyn Clock,
     endpoint: &str,
@@ -285,7 +305,7 @@ fn exchange(
         .ok_or(ReadonlyError::Incompatible)
 }
 
-fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ReadonlyError> {
+pub(super) fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, ReadonlyError> {
     value[name]
         .as_str()
         .filter(|field| !field.is_empty())

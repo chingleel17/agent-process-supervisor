@@ -19,6 +19,7 @@ mod label;
 mod launch;
 mod quoting;
 mod readonly;
+mod reconnect;
 mod selection;
 #[cfg(unix)]
 mod unix;
@@ -35,6 +36,7 @@ pub use readonly::{
     DiscoveryCandidate, DiscoveryRequest, HERDR_READ_TIMEOUT, MAX_PANE_READ_LINES, PaneReadRequest,
     PaneReadSnapshot, ReadonlyError,
 };
+pub use reconnect::{HERDR_RECONCILE_TIMEOUT, ReconcileOutcome, ReconcileRequest};
 pub use selection::{
     CwdResolver, OsCwdResolver, PaneInfo, WorkspaceDecision, WorkspaceInfo, WorkspaceIssue,
     WorkspaceSnapshot, select_workspace,

@@ -39,7 +39,7 @@ use agent_proc_daemon::stub_backend::StubBackend;
 use agent_proc_registry_sqlite::SqliteRegistry;
 use agent_proc_surface_herdr::{
     ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, LaunchProgress, PendingResource,
-    ProbeError, WorkspaceIssue,
+    ProbeError, ReadonlyError, ReconcileOutcome, ReconcileRequest, WorkspaceIssue,
 };
 
 #[derive(Default)]
@@ -589,6 +589,8 @@ struct TestHerdr {
     discovery_error: AtomicBool,
     discovery_calls: AtomicUsize,
     discovery_targets: Mutex<Vec<HerdrTarget>>,
+    reconcile_outcome: Mutex<Option<ReconcileOutcome>>,
+    reconcile_calls: AtomicUsize,
 }
 
 impl TestHerdr {
@@ -609,11 +611,22 @@ impl TestHerdr {
             discovery_error: AtomicBool::new(false),
             discovery_calls: AtomicUsize::new(0),
             discovery_targets: Mutex::new(Vec::new()),
+            reconcile_outcome: Mutex::new(None),
+            reconcile_calls: AtomicUsize::new(0),
         }
     }
 }
 
 impl HerdrPlacementProvider for TestHerdr {
+    fn reconcile(&self, input: ReconcileRequest) -> ReconcileOutcome {
+        assert_eq!(input.target, input.surface.herdr_target.clone().unwrap());
+        self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+        self.reconcile_outcome
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(ReconcileOutcome::Unreachable(ReadonlyError::Incompatible))
+    }
     fn read_pane(
         &self,
         reference: &SurfaceReference,
@@ -2608,6 +2621,262 @@ fn refresh_scope(fixture: &Fixture, id: &ScopeId) -> ScopeSummary {
     detail.summary.clone()
 }
 
+fn matched_herdr(fixture: &Fixture, id: &ScopeId) -> ReconcileOutcome {
+    let identity = fixture.root(id);
+    ReconcileOutcome::Matched {
+        location: herdr_location(),
+        foreground: vec![ForegroundProcess {
+            pid: identity.pid,
+            name: "vite".into(),
+            argv: Some(vec!["vite".into(), "--token=private".into()]),
+            argv0: None,
+            cmdline: None,
+            cwd: Some(fixture.directory.to_string_lossy().into_owned()),
+        }],
+    }
+}
+
+#[test]
+fn herdr_disconnect_reconnect_terminal_change_and_external_exit_keep_independent_evidence() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, "reconnect");
+    let provider = fixture.herdr.as_ref().unwrap();
+    let disconnected = refresh_scope(&fixture, &id);
+    assert_eq!(disconnected.process_status, ProcessStatus::Running);
+    assert_eq!(
+        disconnected.surface_status,
+        agent_proc_core::types::SurfaceStatus::Unreachable
+    );
+    assert_eq!(disconnected.readiness, Readiness::Unknown);
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::Gone);
+    let gone = refresh_scope(&fixture, &id);
+    assert_eq!(gone.process_status, ProcessStatus::Running);
+    assert_eq!(
+        gone.surface_status,
+        agent_proc_core::types::SurfaceStatus::Gone
+    );
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::Ambiguous);
+    let unverified = refresh_scope(&fixture, &id);
+    assert_eq!(unverified.process_status, ProcessStatus::Running);
+    assert_eq!(
+        unverified.surface_status,
+        agent_proc_core::types::SurfaceStatus::Unreachable
+    );
+    assert!(!unverified.stoppable());
+    *provider.reconcile_outcome.lock().unwrap() = Some(matched_herdr(&fixture, &id));
+    let restored = refresh_scope(&fixture, &id);
+    assert_eq!(
+        restored.surface_status,
+        agent_proc_core::types::SurfaceStatus::Active
+    );
+    assert_eq!(restored.process_status, ProcessStatus::Running);
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::TerminalChanged);
+    fixture
+        .backend
+        .unreadable_identity
+        .store(true, Ordering::SeqCst);
+    let unknown = refresh_scope(&fixture, &id);
+    assert_eq!(unknown.process_status, ProcessStatus::Unknown);
+    assert_eq!(
+        unknown.surface_status,
+        agent_proc_core::types::SurfaceStatus::Gone
+    );
+    assert!(
+        fixture
+            .registry
+            .get_launch(&id)
+            .unwrap()
+            .unwrap()
+            .surface
+            .stop_authority_lost
+    );
+    fixture
+        .backend
+        .unreadable_identity
+        .store(false, Ordering::SeqCst);
+    *provider.reconcile_outcome.lock().unwrap() = Some(matched_herdr(&fixture, &id));
+    assert_eq!(
+        refresh_scope(&fixture, &id).surface_status,
+        agent_proc_core::types::SurfaceStatus::Active
+    );
+    assert!(
+        fixture
+            .registry
+            .get_launch(&id)
+            .unwrap()
+            .unwrap()
+            .surface
+            .stop_authority_lost
+    );
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::TerminalChanged);
+    fixture
+        .backend
+        .processes
+        .lock()
+        .unwrap()
+        .remove(&fixture.root(&id).pid);
+    let stopped = refresh_scope(&fixture, &id);
+    assert_eq!(stopped.process_status, ProcessStatus::Stopped);
+    assert_eq!(stopped.readiness, Readiness::Unknown);
+    assert!(stopped.actual_port.is_none());
+    assert_eq!(
+        fixture
+            .registry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == "exited_external")
+            .count(),
+        1
+    );
+    *provider.reconcile_outcome.lock().unwrap() = Some(matched_herdr(&fixture, &id));
+    assert!(
+        fixture
+            .registry
+            .get_launch(&id)
+            .unwrap()
+            .unwrap()
+            .surface
+            .stop_authority_lost
+    );
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pending_unique_verified_original_is_recovered_without_resubmission() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.outcome.lock().unwrap() = Some(LaunchOutcome::SubmittedUnconfirmed {
+        location: herdr_location(),
+        error: LaunchError::IdentityUnverified,
+    });
+    let mut request = fixture.request("pending-verified");
+    request.surface = SurfacePreference::Herdr;
+    assert!(matches!(
+        fixture.ensure(request.clone()),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    let key = ServiceKey {
+        project: request.project.clone(),
+        domain: request.domain.clone(),
+        service_name: request.service_name.clone(),
+    };
+    let pending = fixture.registry.pending_for_key(&key).unwrap().unwrap();
+    let process = fixture
+        .backend
+        .spawn(&SpawnRequest {
+            service_key: key.clone(),
+            argv: request.argv.clone(),
+            cwd: request.cwd.clone(),
+            log_path: "fake".into(),
+        })
+        .unwrap();
+    fixture.backend.herdr_evidence.lock().unwrap().insert(
+        process.identity.pid,
+        (request.argv.clone(), request.cwd.clone()),
+    );
+    let candidate = ForegroundProcess {
+        pid: process.identity.pid,
+        name: "vite".into(),
+        argv: Some(request.argv.clone()),
+        cwd: Some(request.cwd.clone()),
+        argv0: None,
+        cmdline: None,
+    };
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::Matched {
+        location: herdr_location(),
+        foreground: vec![candidate.clone(), candidate],
+    });
+    assert!(matches!(
+        fixture.ensure(request.clone()),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert!(fixture.registry.pending_for_key(&key).unwrap().is_some());
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::Matched {
+        location: herdr_location(),
+        foreground: vec![ForegroundProcess {
+            pid: process.identity.pid,
+            name: "vite".into(),
+            argv: Some(request.argv.clone()),
+            cwd: Some(request.cwd.clone()),
+            argv0: None,
+            cmdline: None,
+        }],
+    });
+    assert!(matches!(fixture.ensure(request), Response::Ensure(_)));
+    assert!(fixture.registry.pending_for_key(&key).unwrap().is_none());
+    assert_eq!(
+        fixture
+            .registry
+            .get_launch(&pending.scope_id)
+            .unwrap()
+            .unwrap()
+            .root_pid,
+        Some(process.identity.pid)
+    );
+    assert_eq!(provider.spawns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn periodic_reconcile_can_be_disabled_and_shutdown_wakes_worker() {
+    use agent_proc_daemon::coordinator::reconcile_interval;
+    assert_eq!(reconcile_interval(None).unwrap(), 15);
+    assert_eq!(reconcile_interval(Some("0")).unwrap(), 0);
+    assert_eq!(reconcile_interval(Some("3600")).unwrap(), 3600);
+    for invalid in ["", "-1", "+1", "1.5", "3601", " 15", "１２"] {
+        assert!(reconcile_interval(Some(invalid)).is_err());
+    }
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, "periodic");
+    let provider = fixture.herdr.as_ref().unwrap().clone();
+    let build = |interval| {
+        Arc::new(
+            Coordinator::new(
+                fixture.registry.clone(),
+                fixture.backend.clone(),
+                Arc::new(Observer(fixture.backend.clone())),
+                fixture.enumerator.clone(),
+                Arc::new(Paths),
+                fixture.health.clone(),
+                fixture.ports.clone(),
+                fixture.directory.clone(),
+                Arc::new(TestClock),
+                Arc::new(Ids(AtomicUsize::new(100))),
+            )
+            .with_placement(PlacementEngine::new(provider.clone()))
+            .with_reconcile_interval(interval),
+        )
+    };
+    let disabled = build(0);
+    disabled.clone().start_background();
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(provider.reconcile_calls.load(Ordering::SeqCst), 0);
+    let Response::Inspect(_) = disabled.handle(Request::Inspect(InspectRequest {
+        target: ScopeTarget::Id { scope_id: id },
+        refresh: true,
+    })) else {
+        panic!("預期 inspect");
+    };
+    assert!(provider.reconcile_calls.load(Ordering::SeqCst) > 0);
+    disabled.stop_background();
+    let active = build(1);
+    let previous = provider.reconcile_calls.load(Ordering::SeqCst);
+    active.clone().start_background();
+    thread::sleep(Duration::from_millis(1050));
+    assert!(provider.reconcile_calls.load(Ordering::SeqCst) > previous);
+    let start = Instant::now();
+    active.stop_background();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn herdr_shell_only_exit_pid_reuse_and_missing_evidence_are_distinct() {
     let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
@@ -2664,6 +2933,13 @@ fn herdr_shell_only_exit_pid_reuse_and_missing_evidence_are_distinct() {
 fn herdr_owner_must_be_verified_and_rechecked_after_health() {
     let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
     let id = test_herdr_scope(&fixture, "owner-check");
+    *fixture
+        .herdr
+        .as_ref()
+        .unwrap()
+        .reconcile_outcome
+        .lock()
+        .unwrap() = Some(matched_herdr(&fixture, &id));
     let root = fixture.root(&id);
     let mut summary = fixture.registry.find(&id).unwrap().unwrap().summary;
     summary.declared_port = Some(5173);

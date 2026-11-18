@@ -201,6 +201,281 @@ fn standard(call: usize, request: &Value) -> Vec<u8> {
     }
 }
 
+fn reconnect_input() -> crate::ReconcileRequest {
+    crate::ReconcileRequest {
+        target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+        project_id: "c:/project".into(),
+        cwd: "c:/project".into(),
+        windows: true,
+        surface: agent_proc_core::surface::SurfaceReference {
+            kind: agent_proc_core::surface::SurfaceKind::Herdr,
+            boundary_quality: agent_proc_core::types::BoundaryQuality::Degraded,
+            workspace_id: Some("w".into()),
+            tab_id: Some("w:t".into()),
+            pane_id: Some("w:p".into()),
+            terminal_id: Some("term-w".into()),
+            herdr_target: Some(HerdrTarget::Endpoint("isolated-endpoint".into())),
+            created_pane: true,
+            ..Default::default()
+        },
+    }
+}
+
+fn reconnect_snapshot(panes: Vec<Value>, workspaces: Vec<Value>) -> Value {
+    let tabs: Vec<_> = workspaces
+        .iter()
+        .map(|row| {
+            let id = row["workspace_id"].as_str().unwrap();
+            json!({"tab_id":format!("{id}:t"),"workspace_id":id})
+        })
+        .collect();
+    json!({"type":"session_snapshot","snapshot":{"version":"fixture","protocol":22,
+        "workspaces":workspaces,"tabs":tabs,"panes":panes,"layouts":[],"agents":[]}})
+}
+
+#[test]
+fn reconnect_snapshot_proves_membership_and_never_writes() {
+    let scene = reconnect_snapshot(
+        vec![pane("w:p", "w", "term-w", "c:/project")],
+        vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})],
+    );
+    let fixture = harness(0, 0, move |_, request| {
+        Ok(if request["method"] == "session.snapshot" {
+            result(request, scene.clone())
+        } else {
+            standard(0, request)
+        })
+    });
+    let outcome = fixture.probe.reconcile(reconnect_input());
+    assert!(
+        matches!(outcome, crate::ReconcileOutcome::Matched { location, foreground }
+        if location.pane_id == "w:p" && foreground.len() == 1 && foreground[0].pid == 20)
+    );
+    assert_eq!(
+        fixture.transport.methods(),
+        ["session.snapshot", "pane.get", "pane.process_info"]
+    );
+}
+
+#[test]
+fn reconnect_distinguishes_gone_replacement_ambiguous_and_invalid_snapshot() {
+    let workspace = vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})];
+    for (scene, expected) in [
+        (reconnect_snapshot(vec![], workspace.clone()), "gone"),
+        (
+            reconnect_snapshot(
+                vec![pane("w:p", "w", "new-term", "c:/project")],
+                workspace.clone(),
+            ),
+            "changed",
+        ),
+        (
+            reconnect_snapshot(
+                vec![pane("other:p", "w", "term-w", "c:/project")],
+                workspace.clone(),
+            ),
+            "matched",
+        ),
+        (
+            reconnect_snapshot(
+                vec![pane("other:p", "w", "term-w", "c:/project")],
+                vec![json!({"workspace_id":"w","label":"not-labeled"})],
+            ),
+            "matched",
+        ),
+        (
+            reconnect_snapshot(
+                vec![
+                    pane("other:p", "w", "term-w", "c:/project"),
+                    pane("w2:p", "w2", "term-else", "c:/project"),
+                ],
+                vec![
+                    json!({"workspace_id":"w","label":"one"}),
+                    json!({"workspace_id":"w2","label":"two"}),
+                ],
+            ),
+            "ambiguous",
+        ),
+        (
+            reconnect_snapshot(
+                vec![
+                    pane("other:p", "w", "term-w", "c:/project"),
+                    pane("w2:p", "w2", "term-else", "c:/else"),
+                ],
+                vec![
+                    workspace[0].clone(),
+                    json!({"workspace_id":"w2","label":workspace_label("c:/project")}),
+                ],
+            ),
+            "ambiguous",
+        ),
+        (
+            reconnect_snapshot(
+                vec![pane("w:p", "w", "term-w", "c:/project")],
+                vec![
+                    workspace[0].clone(),
+                    json!({"workspace_id":"w","label":"duplicate"}),
+                ],
+            ),
+            "unreachable",
+        ),
+        (
+            reconnect_snapshot(
+                vec![
+                    pane("a:p", "w", "term-w", "c:/project"),
+                    pane("b:p", "w", "term-w", "c:/project"),
+                ],
+                workspace.clone(),
+            ),
+            "ambiguous",
+        ),
+    ] {
+        let fixture = harness(0, 0, move |_, request| {
+            Ok(if request["method"] == "session.snapshot" {
+                result(request, scene.clone())
+            } else if request["method"] == "pane.get" {
+                let id = request["params"]["pane_id"].as_str().unwrap();
+                result(
+                    request,
+                    json!({"type":"pane_info","pane":pane(id,"w","term-w","c:/project")}),
+                )
+            } else if request["method"] == "pane.process_info" {
+                result(
+                    request,
+                    json!({"type":"pane_process_info","process_info":{"pane_id":request["params"]["pane_id"],"shell_pid":10,
+                    "foreground_processes":[{"pid":10,"name":"pwsh.exe"},{"pid":20,"name":"node","argv":["node","app.js"],"cwd":"c:/project"}]}}),
+                )
+            } else {
+                standard(0, request)
+            })
+        });
+        let actual = fixture.probe.reconcile(reconnect_input());
+        assert_eq!(
+            match actual {
+                crate::ReconcileOutcome::Gone => "gone",
+                crate::ReconcileOutcome::TerminalChanged => "changed",
+                crate::ReconcileOutcome::Ambiguous => "ambiguous",
+                crate::ReconcileOutcome::Matched { .. } => "matched",
+                crate::ReconcileOutcome::Unreachable(_) => "unreachable",
+            },
+            expected
+        );
+    }
+}
+
+#[test]
+fn reconnect_existing_pane_without_saved_terminal_is_unverified_not_gone() {
+    let scene = reconnect_snapshot(
+        vec![pane("w:p", "w", "term-w", "c:/project")],
+        vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})],
+    );
+    let fixture = harness(0, 0, move |_, request| {
+        Ok(if request["method"] == "session.snapshot" {
+            result(request, scene.clone())
+        } else {
+            standard(0, request)
+        })
+    });
+    let mut request = reconnect_input();
+    request.surface.terminal_id = None;
+    assert_eq!(
+        fixture.probe.reconcile(request),
+        crate::ReconcileOutcome::Ambiguous
+    );
+    assert_eq!(fixture.transport.methods(), ["session.snapshot"]);
+}
+
+#[test]
+fn reconnect_accepts_protocol_23_when_snapshot_envelope_is_compatible() {
+    let mut scene = reconnect_snapshot(
+        vec![pane("w:p", "w", "term-w", "c:/project")],
+        vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})],
+    );
+    scene["snapshot"]["protocol"] = json!(23);
+    let fixture = harness(0, 0, move |_, request| {
+        Ok(if request["method"] == "session.snapshot" {
+            result(request, scene.clone())
+        } else {
+            standard(0, request)
+        })
+    });
+    assert!(matches!(fixture.probe.reconcile(reconnect_input()),
+        crate::ReconcileOutcome::Matched { location, .. } if location.pane_id == "w:p"));
+    assert_eq!(
+        fixture.transport.methods(),
+        ["session.snapshot", "pane.get", "pane.process_info"]
+    );
+}
+
+#[test]
+fn reconnect_errors_and_cumulative_deadline_do_not_claim_pane() {
+    for failure in [
+        "socket",
+        "permission",
+        "wrong_id",
+        "incomplete",
+        "pane_not_found",
+    ] {
+        let fixture = harness(0, 0, move |_, request| {
+            if failure == "socket" {
+                return Err(ProbeError::Io);
+            }
+            if failure == "permission" {
+                return Err(ProbeError::PermissionDenied);
+            }
+            let snapshot = reconnect_snapshot(
+                vec![pane("w:p", "w", "term-w", "c:/project")],
+                vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})],
+            );
+            let mut value = if request["method"] == "session.snapshot" {
+                snapshot
+            } else {
+                let bytes = standard(0, request);
+                return if failure == "pane_not_found" && request["method"] == "pane.get" {
+                    Ok({
+                        let mut bytes = serde_json::to_vec(&json!({"id":request["id"],"error":{"code":"pane_not_found","message":"gone"}})).unwrap();
+                        bytes.push(b'\n');
+                        bytes
+                    })
+                } else {
+                    Ok(bytes)
+                };
+            };
+            if failure == "incomplete" {
+                value["snapshot"].as_object_mut().unwrap().remove("tabs");
+            }
+            let mut bytes = result(request, value.clone());
+            if failure == "wrong_id" {
+                bytes = serde_json::to_vec(&json!({"id":"wrong","result":value})).unwrap();
+                bytes.push(b'\n');
+            }
+            Ok(bytes)
+        });
+        let outcome = fixture.probe.reconcile(reconnect_input());
+        match failure {
+            "pane_not_found" => assert_eq!(outcome, crate::ReconcileOutcome::Gone),
+            "permission" => assert_eq!(
+                outcome,
+                crate::ReconcileOutcome::Unreachable(ReadonlyError::PermissionDenied)
+            ),
+            "socket" => assert_eq!(
+                outcome,
+                crate::ReconcileOutcome::Unreachable(ReadonlyError::Transport(ProbeError::Io))
+            ),
+            _ => assert_eq!(
+                outcome,
+                crate::ReconcileOutcome::Unreachable(ReadonlyError::Incompatible)
+            ),
+        }
+    }
+    let fixture = harness(200, 160, |_, request| Ok(standard(0, request)));
+    assert!(matches!(
+        fixture.probe.reconcile(reconnect_input()),
+        crate::ReconcileOutcome::Unreachable(_)
+    ));
+    assert!(fixture.transport.methods().len() <= 2);
+}
+
 #[test]
 fn pane_read_uses_only_explicit_target_and_readonly_methods() {
     let fixture = harness(0, 0, |call, request| Ok(standard(call, request)));

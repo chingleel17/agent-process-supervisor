@@ -677,6 +677,15 @@ fn pending_resolve_forwards_acknowledged_id_and_rejects_names_before_ipc() {
 }
 
 #[test]
+fn daemon_status_reports_effective_reconcile_interval() {
+    let area = Area::new();
+    let output = area.invoke(&area.root, &["daemon", "status", "--json"]);
+    assert!(output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["herdr_reconcile_interval_seconds"], 0);
+}
+
+#[test]
 fn protocol_mismatch_rejects_all_requests_without_downgrade() {
     let area = Area::with_protocol(1);
     for args in [
