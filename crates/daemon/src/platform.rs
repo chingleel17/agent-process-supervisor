@@ -377,9 +377,12 @@ pub fn build_handler(
     state_root: &Path,
     executable: PathBuf,
 ) -> Result<std::sync::Arc<dyn agent_proc_core::protocol::RequestHandler>, CoreError> {
+    use agent_proc_core::Registry;
     use std::sync::Arc;
     let paths = StatePaths::new(state_root);
     let registry = Arc::new(open_registry(&paths)?);
+    // 接受 IPC 前先驗證所有未結案 gate 可從 SQLite 重建；每次同鍵請求仍重新查詢。
+    registry.pending_keys()?;
     let logs = state_root.join("logs");
     private_directory(&logs).map_err(platform_error)?;
     let backend = default_backend(BackendConfig {
@@ -406,7 +409,8 @@ pub fn build_handler(
         )
         .with_placement(crate::placement::PlacementEngine::new(Arc::new(
             crate::placement::ProbedHerdr::native(),
-        ))),
+        )))
+        .with_reconcile_interval(crate::coordinator::reconcile_interval_from_env()?),
     ))
 }
 

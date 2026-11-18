@@ -12,7 +12,11 @@ use agent_proc_core::traits::SpawnRequest;
 use agent_proc_core::types::ServiceKey;
 use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus};
 use agent_proc_core::{CoreError, ErrorCode, ProjectId};
-use agent_proc_surface_herdr::{HerdrProbe, LaunchError, LaunchOutcome, ProbeError};
+use agent_proc_surface_herdr::{
+    HerdrProbe, LaunchError, LaunchOutcome, LaunchProgress, ProbeError, ReadonlyError,
+    ReconcileOutcome, ReconcileRequest, StopFault, StopObserver, StopOperation, StopSurfaceRequest,
+};
+use std::sync::Arc as Shared;
 
 const CI_FALLBACK: &str = "ci_policy：CI 環境預設使用 managed surface";
 const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具備完整服務管理能力";
@@ -21,7 +25,7 @@ const PROVIDER_NOT_READY: &str = "provider_not_ready：Herdr adapter 尚未具�
 pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
     fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError>;
 
-    fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
+    fn launch(&self, _: &HerdrLaunchContext, _: Shared<LaunchProgress>) -> LaunchOutcome {
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     }
 
@@ -37,6 +41,24 @@ pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
         _: &ServiceKey,
     ) -> Result<Vec<ProcessCandidate>, CoreError> {
         Ok(Vec::new())
+    }
+
+    fn reconcile(&self, _: ReconcileRequest) -> ReconcileOutcome {
+        ReconcileOutcome::Unreachable(ReadonlyError::Incompatible)
+    }
+
+    fn stop_service(
+        &self,
+        request: StopSurfaceRequest,
+        _: Arc<StopObserver>,
+        _: bool,
+    ) -> StopOperation {
+        StopOperation {
+            attempts: 0,
+            fault: Some(StopFault::SurfaceUnreachable),
+            transport_uncertain: false,
+            pane_id: request.surface.pane_id,
+        }
     }
 }
 
@@ -118,8 +140,12 @@ impl PlacementEngine {
         Ok(spawned)
     }
 
-    pub fn launch_herdr(&self, context: &HerdrLaunchContext) -> LaunchOutcome {
-        self.herdr.launch(context)
+    pub fn launch_herdr(
+        &self,
+        context: &HerdrLaunchContext,
+        progress: Shared<LaunchProgress>,
+    ) -> LaunchOutcome {
+        self.herdr.launch(context, progress)
     }
 
     pub fn read_pane(
@@ -136,6 +162,19 @@ impl PlacementEngine {
         }
         // 正式 PendingAdapter 預設不列舉；查詢失敗不能遮蔽 OS 候選。
         self.herdr.discover(request, key).unwrap_or_default()
+    }
+
+    pub fn reconcile(&self, request: ReconcileRequest) -> ReconcileOutcome {
+        self.herdr.reconcile(request)
+    }
+
+    pub fn stop_herdr(
+        &self,
+        request: StopSurfaceRequest,
+        observer: Arc<StopObserver>,
+        dry_run: bool,
+    ) -> StopOperation {
+        self.herdr.stop_service(request, observer, dry_run)
     }
 
     pub fn terminate_herdr(
@@ -169,7 +208,7 @@ impl HerdrPlacementProvider for ProbedHerdr {
     }
 
     // pane.process_info 不含可信 pwsh 版本；正式 adapter 在 6.7 前不可寫入。
-    fn launch(&self, _: &HerdrLaunchContext) -> LaunchOutcome {
+    fn launch(&self, _: &HerdrLaunchContext, _: Shared<LaunchProgress>) -> LaunchOutcome {
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     }
 }
@@ -361,6 +400,29 @@ mod tests {
     }
 
     #[test]
+    fn production_stop_adapter_never_resolves_or_writes_a_pane() {
+        let (engine, resolves, exchanges) = fixture(Duration::ZERO);
+        let result = engine.stop_herdr(
+            StopSurfaceRequest {
+                target: HerdrTarget::Endpoint("isolated-endpoint".into()),
+                surface: SurfaceReference {
+                    kind: SurfaceKind::Herdr,
+                    pane_id: Some("pane-test".into()),
+                    created_pane: true,
+                    ..SurfaceReference::default()
+                },
+                deadline: Instant::now() + agent_proc_surface_herdr::HERDR_STOP_TIMEOUT,
+            },
+            Arc::new(|_, _| panic!("正式 provider 不得執行停止核對")),
+            false,
+        );
+        assert_eq!(result.attempts, 0);
+        assert_eq!(result.fault, Some(StopFault::SurfaceUnreachable));
+        assert_eq!(resolves.load(Ordering::SeqCst), 0);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn successful_read_only_probe_still_falls_back_to_managed() {
         let (engine, resolves, exchanges) = fixture(Duration::ZERO);
         let placement = engine
@@ -427,7 +489,7 @@ fn native_provider_refuses_launch_without_trusted_shell_version() {
         cwd: "project".into(),
     };
     assert!(matches!(
-        ProbedHerdr::native().launch(&context),
+        ProbedHerdr::native().launch(&context, Arc::new(|_, _| Ok(()))),
         LaunchOutcome::SafeFallback(LaunchError::UnsupportedCommand)
     ));
 }

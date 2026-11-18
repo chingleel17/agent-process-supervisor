@@ -743,6 +743,7 @@ mod tests {
             boundary_quality: BoundaryQuality::Unverified,
             boundary_reference: None,
             boundary_verified: false,
+            herdr_stop_verified: false,
             declared_port: None,
             actual_port: None,
             port_drifted: false,

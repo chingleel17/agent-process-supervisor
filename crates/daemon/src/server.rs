@@ -70,6 +70,14 @@ impl Listener {
         handler: Arc<dyn RequestHandler>,
         protocol: u32,
     ) -> io::Result<()> {
+        handler.clone().start_background();
+        struct BackgroundGuard(Arc<dyn RequestHandler>);
+        impl Drop for BackgroundGuard {
+            fn drop(&mut self) {
+                self.0.stop_background();
+            }
+        }
+        let _background = BackgroundGuard(handler.clone());
         let shared = Arc::new(Shared {
             endpoint: self.endpoint.clone(),
             stopping: AtomicBool::new(false),

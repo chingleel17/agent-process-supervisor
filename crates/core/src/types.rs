@@ -44,6 +44,35 @@ pub enum ProcessStatus {
     Stopped,
     Failed,
     Unknown,
+    ReleasedUnverified,
+}
+
+/// 寫入 Herdr 前的持久階段；只有 InputMaybeSubmitted 與 LegacyUnverified 不能證明未送命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HerdrPendingPhase {
+    CreateMaybeSubmitted,
+    SplitMaybeSubmitted,
+    CreatedNoInput,
+    InputMaybeSubmitted,
+    LegacyUnverified,
+}
+
+impl HerdrPendingPhase {
+    pub fn no_input_proven(self) -> bool {
+        matches!(
+            self,
+            Self::CreateMaybeSubmitted | Self::SplitMaybeSubmitted | Self::CreatedNoInput
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HerdrPending {
+    pub service_key: ServiceKey,
+    pub scope_id: ScopeId,
+    pub phase: HerdrPendingPhase,
+    pub surface: crate::surface::SurfaceReference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +158,9 @@ pub struct ScopeSummary {
     pub boundary_quality: BoundaryQuality,
     pub boundary_reference: Option<BoundaryReference>,
     pub boundary_verified: bool,
+    /// 僅供當次即時核對後的回應，不從 wire 或 registry 恢復為停止授權。
+    #[serde(default, skip_deserializing)]
+    pub herdr_stop_verified: bool,
     pub declared_port: Option<u16>,
     pub actual_port: Option<u16>,
     pub port_drifted: bool,
@@ -139,12 +171,16 @@ pub struct ScopeSummary {
 impl ScopeSummary {
     pub fn stoppable(&self) -> bool {
         matches!(self.ownership, Ownership::Managed | Ownership::Descendant)
-            && self.boundary_verified
-            && self.boundary_reference.as_ref().is_some_and(|reference| {
-                !matches!(
-                    reference,
-                    BoundaryReference::HerdrPane { .. } | BoundaryReference::Stub { .. }
-                )
+            && (if self.host_surface == "herdr" {
+                self.herdr_stop_verified
+            } else {
+                self.boundary_verified
+                    && self.boundary_reference.as_ref().is_some_and(|reference| {
+                        !matches!(
+                            reference,
+                            BoundaryReference::HerdrPane { .. } | BoundaryReference::Stub { .. }
+                        )
+                    })
             })
     }
 }

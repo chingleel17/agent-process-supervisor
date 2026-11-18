@@ -31,6 +31,9 @@ pub struct SurfaceReference {
     pub created_workspace: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub created_pane: bool,
+    /// terminal 一旦變更即不可逆；舊資料缺 terminal_id 也不能取得停止權。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_authority_lost: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -49,6 +52,7 @@ impl Default for SurfaceReference {
             herdr_target: None,
             created_workspace: false,
             created_pane: false,
+            stop_authority_lost: false,
         }
     }
 }
@@ -134,12 +138,14 @@ mod tests {
         assert_eq!(reference.tab_id, None);
         assert_eq!(reference.terminal_id, None);
         assert_eq!(reference.herdr_target, None);
+        assert!(!reference.stop_authority_lost);
         assert!(!reference.created_workspace && !reference.created_pane);
         let mut updated = reference;
         updated.tab_id = Some("w1:t1".into());
         updated.terminal_id = Some("term-test".into());
         updated.herdr_target = Some(HerdrTarget::Endpoint("private-endpoint".into()));
         updated.created_pane = true;
+        updated.stop_authority_lost = true;
         let wire = serde_json::to_value(&updated).unwrap();
         assert_eq!(
             wire["herdr_target"],
@@ -150,6 +156,7 @@ mod tests {
         assert_eq!(legacy.workspace_id.as_deref(), Some("w1"));
         assert_eq!(legacy.pane_id.as_deref(), Some("w1:p1"));
         assert_eq!(legacy.boundary_quality, BoundaryQuality::Degraded);
+        assert_eq!(wire["stop_authority_lost"], true);
         assert_eq!(
             serde_json::from_value::<SurfaceReference>(wire).unwrap(),
             updated

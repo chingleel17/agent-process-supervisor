@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use agent_proc_core::types::{HerdrPending, HerdrPendingPhase, ProcessStatus};
 use agent_proc_core::{
     CoreError, ErrorCode, ProjectId, Registry, ScopeEvent, ScopeId, ScopeLaunch, ScopeSummary,
     ServiceKey,
@@ -12,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
     CREATE TABLE project (
@@ -82,6 +83,30 @@ const SCHEMA_V3: &str = "
         surface_json TEXT NOT NULL CHECK(json_valid(surface_json))
     );
 ";
+
+const SCHEMA_V4: &str = r#"
+    CREATE TABLE herdr_pending (
+        reservation_id INTEGER PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        execution_domain TEXT NOT NULL,
+        service_name TEXT NOT NULL,
+        scope_id TEXT NOT NULL REFERENCES scope(scope_id),
+        phase TEXT NOT NULL,
+        surface_json TEXT NOT NULL CHECK(json_valid(surface_json)),
+        resolved_at TEXT,
+        resolution TEXT
+    );
+    CREATE UNIQUE INDEX herdr_pending_active_key
+        ON herdr_pending(project_id, execution_domain, service_name)
+        WHERE resolved_at IS NULL;
+    CREATE UNIQUE INDEX herdr_pending_active_scope
+        ON herdr_pending(scope_id) WHERE resolved_at IS NULL;
+    INSERT INTO herdr_pending(project_id, execution_domain, service_name, scope_id, phase, surface_json)
+        SELECT s.project_id, s.execution_domain, s.service_name, s.scope_id, 'legacy_unverified',
+            COALESCE(l.surface_json, '{"kind":"HERDR","workspace_id":null,"pane_id":null,"boundary_quality":"DEGRADED"}')
+        FROM scope s LEFT JOIN scope_launch l ON l.scope_id = s.scope_id
+        WHERE s.host_surface = 'herdr' AND s.process_status = 'UNKNOWN';
+"#;
 
 const SERVICE_KEY_PREDICATE: &str =
     "project_id = ?1 AND execution_domain = ?2 AND service_name = ?3
@@ -295,20 +320,7 @@ impl Registry for SqliteRegistry {
     }
 
     fn save_launch(&self, launch: &ScopeLaunch) -> Result<(), CoreError> {
-        let argv = serde_json::to_string(&launch.argv_redacted).map_err(json_error)?;
-        let surface = serde_json::to_string(&launch.surface).map_err(json_error)?;
-        self.with_transaction(|tx| {
-            tx.execute(
-                "INSERT INTO scope_launch(scope_id, argv_redacted_json, cwd, log_path, root_pid, surface_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(scope_id) DO UPDATE SET argv_redacted_json = excluded.argv_redacted_json,
-                     cwd = excluded.cwd, log_path = excluded.log_path, root_pid = excluded.root_pid,
-                     surface_json = excluded.surface_json",
-                params![launch.scope_id.0, argv, launch.cwd, launch.log_path, launch.root_pid, surface],
-            )
-            .map_err(database_error)?;
-            Ok(())
-        })
+        self.with_transaction(|tx| save_launch(tx, launch))
     }
 
     fn get_launch(&self, scope_id: &ScopeId) -> Result<Option<ScopeLaunch>, CoreError> {
@@ -356,6 +368,208 @@ impl Registry for SqliteRegistry {
             Ok(())
         })
     }
+
+    fn reserve_herdr(
+        &self,
+        record: &ScopeRecord,
+        launch: &ScopeLaunch,
+        pending: &HerdrPending,
+    ) -> Result<(), CoreError> {
+        if record.summary.scope_id != pending.scope_id
+            || launch.scope_id != pending.scope_id
+            || record.summary.service_key != pending.service_key
+        {
+            return Err(error(
+                ErrorCode::InvalidRequest,
+                "Herdr reservation 身分不一致",
+            ));
+        }
+        self.with_transaction(|tx| {
+            let phase = serde_json::to_value(pending.phase).map_err(json_error)?;
+            let phase = phase.as_str().ok_or_else(|| error(ErrorCode::InvalidRequest, "無效的階段"))?;
+            let surface = serde_json::to_string(&pending.surface).map_err(json_error)?;
+            let count = tx.execute(
+                "UPDATE herdr_pending SET phase = ?2, surface_json = ?3
+                 WHERE scope_id = ?1 AND resolved_at IS NULL AND project_id = ?4
+                   AND execution_domain = ?5 AND service_name = ?6",
+                params![pending.scope_id.0, phase, surface, pending.service_key.project.0,
+                    pending.service_key.domain.0, pending.service_key.service_name],
+            ).map_err(database_error)?;
+            if count == 0 {
+                if load_record(tx, "scope_id = ?1", [&pending.scope_id.0])?.is_some() {
+                    return Err(error(ErrorCode::InvalidRequest, "Herdr reservation 已解除"));
+                }
+                save_record(tx, record, &self.boot_id)?;
+                tx.execute(
+                    "INSERT INTO herdr_pending(project_id, execution_domain, service_name, scope_id, phase, surface_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![pending.service_key.project.0, pending.service_key.domain.0,
+                        pending.service_key.service_name, pending.scope_id.0, phase, surface],
+                ).map_err(database_error)?;
+            } else {
+                save_record(tx, record, &self.boot_id)?;
+            }
+            save_launch(tx, launch)?;
+            Ok(())
+        })
+    }
+
+    fn pending_for_key(&self, key: &ServiceKey) -> Result<Option<HerdrPending>, CoreError> {
+        self.load_pending(
+            "project_id = ?1 AND execution_domain = ?2 AND service_name = ?3",
+            [&key.project.0, &key.domain.0, &key.service_name],
+        )
+    }
+
+    fn pending_for_scope(&self, scope_id: &ScopeId) -> Result<Option<HerdrPending>, CoreError> {
+        self.load_pending("scope_id = ?1", [&scope_id.0])
+    }
+
+    fn pending_keys(&self) -> Result<Vec<HerdrPending>, CoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT project_id, execution_domain, service_name, scope_id, phase, surface_json
+            FROM herdr_pending WHERE resolved_at IS NULL",
+            )
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(database_error)?;
+        rows.map(|row| {
+            let (project, domain, service_name, scope_id, phase, surface) =
+                row.map_err(database_error)?;
+            Ok(HerdrPending {
+                service_key: ServiceKey {
+                    project: ProjectId(project),
+                    domain: agent_proc_core::ExecutionDomain(domain),
+                    service_name,
+                },
+                scope_id: ScopeId(scope_id),
+                phase: decode(phase)?,
+                surface: serde_json::from_str(&surface).map_err(json_error)?,
+            })
+        })
+        .collect()
+    }
+
+    fn complete_herdr(&self, record: &ScopeRecord, launch: &ScopeLaunch) -> Result<(), CoreError> {
+        self.with_transaction(|tx| {
+            if tx.execute("UPDATE herdr_pending SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), resolution = 'verified'
+                WHERE scope_id = ?1 AND resolved_at IS NULL", [&record.summary.scope_id.0]).map_err(database_error)? != 1 {
+                return Err(error(ErrorCode::InvalidRequest, "找不到未解除的 Herdr reservation"));
+            }
+            save_record(tx, record, &self.boot_id)?;
+            save_launch(tx, launch)
+        })
+    }
+
+    fn resolve_herdr(
+        &self,
+        scope_id: &ScopeId,
+        phase: HerdrPendingPhase,
+        status: ProcessStatus,
+        event: &ScopeEvent,
+    ) -> Result<(), CoreError> {
+        let phase = encode(&phase)?;
+        let details = serde_json::to_string(
+            &serde_json::json!({"source": event.source, "details": event.details,
+            "previous_phase": phase, "risk": "may_duplicate_launch"}),
+        )
+        .map_err(json_error)?;
+        self.with_transaction(|tx| {
+            if tx.execute("UPDATE herdr_pending SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), resolution = ?3
+                 WHERE scope_id = ?1 AND phase = ?2 AND resolved_at IS NULL",
+                params![scope_id.0, phase, encode(&status)?]).map_err(database_error)? != 1 {
+                return Err(error(ErrorCode::InvalidRequest, "找不到該 scope 的未解除 pending"));
+            }
+            tx.execute("UPDATE scope SET process_status = ?2, boundary_verified = 0 WHERE scope_id = ?1",
+                params![scope_id.0, encode(&status)?]).map_err(database_error)?;
+            tx.execute("INSERT INTO event(scope_id, occurred_at, event_kind, details_json)
+                 VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2, ?3)",
+                params![scope_id.0, event.kind, details]).map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    fn save_reconciled(
+        &self,
+        record: &ScopeRecord,
+        launch: &ScopeLaunch,
+        event: Option<&ScopeEvent>,
+    ) -> Result<(), CoreError> {
+        self.with_transaction(|tx| {
+            save_record(tx, record, &self.boot_id)?;
+            save_launch(tx, launch)?;
+            if let Some(event) = event {
+                tx.execute(
+                    "INSERT INTO event(scope_id, occurred_at, event_kind, details_json)
+                    VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2, ?3)",
+                    params![
+                        event.scope_id.0,
+                        event.kind,
+                        serde_json::to_string(
+                            &serde_json::json!({"source":event.source,"details":event.details})
+                        )
+                        .map_err(json_error)?
+                    ],
+                )
+                .map_err(database_error)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl SqliteRegistry {
+    fn load_pending<const N: usize>(
+        &self,
+        predicate: &str,
+        values: [&String; N],
+    ) -> Result<Option<HerdrPending>, CoreError> {
+        let connection = self.connection()?;
+        let sql = format!(
+            "SELECT project_id, execution_domain, service_name, scope_id, phase, surface_json
+            FROM herdr_pending WHERE {predicate} AND resolved_at IS NULL"
+        );
+        let row: Option<(String, String, String, String, String, String)> = connection
+            .query_row(&sql, rusqlite::params_from_iter(values), |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .optional()
+            .map_err(database_error)?;
+        row.map(
+            |(project, domain, service_name, scope_id, phase, surface)| {
+                Ok(HerdrPending {
+                    service_key: ServiceKey {
+                        project: ProjectId(project),
+                        domain: agent_proc_core::ExecutionDomain(domain),
+                        service_name,
+                    },
+                    scope_id: ScopeId(scope_id),
+                    phase: decode(phase)?,
+                    surface: serde_json::from_str(&surface).map_err(json_error)?,
+                })
+            },
+        )
+        .transpose()
+    }
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), CoreError> {
@@ -388,6 +602,9 @@ fn migrate(connection: &mut Connection) -> Result<(), CoreError> {
     if version < 3 {
         tx.execute_batch(SCHEMA_V3).map_err(database_error)?;
     }
+    if version < 4 {
+        tx.execute_batch(SCHEMA_V4).map_err(database_error)?;
+    }
     tx.execute(
         "UPDATE schema_version SET version = ?1 WHERE singleton = 1",
         [SCHEMA_VERSION],
@@ -403,6 +620,7 @@ fn invalidate_unverified(connection: &mut Connection, boot_id: &str) -> Result<(
     tx.execute(
         "UPDATE scope SET process_status = 'STOPPED', boundary_verified = 0, last_verified = NULL
          WHERE process_status IN ('CREATED', 'STARTING', 'RUNNING', 'STOPPING', 'UNKNOWN')
+           AND scope_id NOT IN (SELECT scope_id FROM herdr_pending WHERE resolved_at IS NULL)
            AND (boot_id IS NULL OR boot_id <> ?1)",
         [boot_id],
     )
@@ -474,6 +692,20 @@ fn save_record(tx: &Transaction<'_>, record: &ScopeRecord, boot_id: &str) -> Res
         ],
     )
     .map_err(database_error)?;
+    Ok(())
+}
+
+fn save_launch(tx: &Transaction<'_>, launch: &ScopeLaunch) -> Result<(), CoreError> {
+    let argv = serde_json::to_string(&launch.argv_redacted).map_err(json_error)?;
+    let surface = serde_json::to_string(&launch.surface).map_err(json_error)?;
+    tx.execute(
+        "INSERT INTO scope_launch(scope_id, argv_redacted_json, cwd, log_path, root_pid, surface_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(scope_id) DO UPDATE SET argv_redacted_json = excluded.argv_redacted_json,
+             cwd = excluded.cwd, log_path = excluded.log_path, root_pid = excluded.root_pid,
+             surface_json = excluded.surface_json",
+        params![launch.scope_id.0, argv, launch.cwd, launch.log_path, launch.root_pid, surface],
+    ).map_err(database_error)?;
     Ok(())
 }
 
@@ -584,6 +816,7 @@ fn decode_record(raw: RawScope) -> Result<ScopeRecord, CoreError> {
                 .transpose()
                 .map_err(json_error)?,
             boundary_verified: verified,
+            herdr_stop_verified: false,
             declared_port,
             actual_port,
             port_drifted: drifted,
@@ -644,6 +877,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v3_unknown_herdr_migrates_to_legacy_gate_and_rolls_back_on_failure() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        connection.execute_batch(SCHEMA_V1).unwrap();
+        connection.execute_batch(SCHEMA_V2).unwrap();
+        connection.execute_batch(SCHEMA_V3).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE schema_version(singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+             INSERT INTO schema_version VALUES (1, 3);
+             INSERT INTO project VALUES ('project');
+             INSERT INTO scope(scope_id, project_id, execution_domain, service_name, argv_fingerprint,
+                process_status, owner_status, surface_status, readiness, ownership, host_surface, boundary_quality)
+                VALUES ('legacy', 'project', 'local', 'web', 'hash', 'UNKNOWN', 'UNKNOWN', 'UNREACHABLE',
+                    'UNKNOWN', 'MANAGED', 'herdr', 'DEGRADED');",
+        ).unwrap();
+        migrate(&mut connection).unwrap();
+        let (version, phase, surface): (i64, String, String) = connection.query_row(
+            "SELECT (SELECT version FROM schema_version), phase, surface_json FROM herdr_pending", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(version, 4);
+        assert_eq!(phase, "legacy_unverified");
+        assert_eq!(
+            serde_json::from_str::<agent_proc_core::surface::SurfaceReference>(&surface)
+                .unwrap()
+                .kind,
+            agent_proc_core::surface::SurfaceKind::Herdr
+        );
+        migrate(&mut connection).unwrap();
+
+        let mut broken = Connection::open_in_memory().unwrap();
+        broken.execute_batch(SCHEMA_V1).unwrap();
+        broken.execute_batch(SCHEMA_V2).unwrap();
+        broken.execute_batch(SCHEMA_V3).unwrap();
+        broken.execute_batch("CREATE TABLE schema_version(singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+            INSERT INTO schema_version VALUES (1, 3); CREATE TABLE herdr_pending(conflicting TEXT);").unwrap();
+        assert!(migrate(&mut broken).is_err());
+        let version: i64 = broken
+            .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+    }
+
+    #[test]
     fn upgrades_version_one_without_losing_records() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
@@ -668,7 +947,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(fingerprint, "hash");
         assert!(boot_id.is_none());
         migrate(&mut connection).unwrap();
@@ -758,7 +1037,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         );
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(record.argv_fingerprint, "hash");
         assert_eq!(
             record.summary.readiness,

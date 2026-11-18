@@ -12,7 +12,7 @@ use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
     CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
     EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
-    RequestHandler, Response, ScopeTarget, StopRequest, SurfacePreference,
+    RequestHandler, ResolvePendingRequest, Response, ScopeTarget, StopRequest, SurfacePreference,
 };
 use agent_proc_core::types::{ExecutionDomain, Ownership, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint};
@@ -124,6 +124,9 @@ enum Action {
         domain: String,
         dry_run: bool,
     },
+    PendingResolve {
+        scope_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -140,6 +143,40 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         return Ok(Parsed {
             action: Action::Help,
             json_output: false,
+        });
+    }
+    if command == "pending" {
+        if args.get(1).map(String::as_str) != Some("resolve") {
+            return Err(CliError::invalid(
+                "預期 pending resolve <scope_id> --acknowledge-duplicate-risk [--json]",
+            ));
+        }
+        let scope_id = args
+            .get(2)
+            .filter(|id| !id.is_empty() && !id.starts_with('-'))
+            .ok_or_else(|| CliError::invalid("缺少精確 scope_id"))?;
+        if !is_scope_id(scope_id) {
+            return Err(CliError::invalid("pending resolve 僅接受精確 scope_id"));
+        }
+        if args[3..]
+            .iter()
+            .any(|arg| arg != "--acknowledge-duplicate-risk" && arg != "--json")
+            || args[3..]
+                .iter()
+                .filter(|arg| *arg == "--acknowledge-duplicate-risk")
+                .count()
+                != 1
+            || args[3..].iter().filter(|arg| *arg == "--json").count() > 1
+        {
+            return Err(CliError::invalid(
+                "必須明確指定 --acknowledge-duplicate-risk，且只接受 --json",
+            ));
+        }
+        return Ok(Parsed {
+            action: Action::PendingResolve {
+                scope_id: scope_id.clone(),
+            },
+            json_output: args[3..].iter().any(|arg| arg == "--json"),
         });
     }
     let (options, argv) = if let Some(index) = args.iter().position(|arg| arg == "--") {
@@ -464,7 +501,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
-                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
+                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
         }
@@ -623,6 +660,13 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     dry_run,
                     source: CallerSource::Cli,
                 }),
+                Action::PendingResolve { scope_id } => {
+                    Request::ResolvePending(ResolvePendingRequest {
+                        scope_id: ScopeId(scope_id),
+                        acknowledge_duplicate_risk: true,
+                        source: CallerSource::Cli,
+                    })
+                }
                 _ => unreachable!(),
             };
             let endpoint = Endpoint::for_user()?;
@@ -695,15 +739,7 @@ fn target(
     domain: &str,
 ) -> Result<ScopeTarget, CliError> {
     // 具識別前綴或 UUID 外形的 scope 視為 ID；其他字串是服務名稱。
-    let uuid = scope.len() == 36
-        && [8, 13, 18, 23]
-            .iter()
-            .all(|&at| scope.as_bytes()[at] == b'-')
-        && scope
-            .bytes()
-            .enumerate()
-            .all(|(at, byte)| [8, 13, 18, 23].contains(&at) || byte.is_ascii_hexdigit());
-    if scope.starts_with("scope-") || uuid {
+    if is_scope_id(scope) {
         Ok(ScopeTarget::Id {
             scope_id: ScopeId(scope.into()),
         })
@@ -715,6 +751,18 @@ fn target(
             service_name: scope.into(),
         })
     }
+}
+
+fn is_scope_id(scope: &str) -> bool {
+    let uuid = scope.len() == 36
+        && [8, 13, 18, 23]
+            .iter()
+            .all(|&at| scope.as_bytes()[at] == b'-')
+        && scope
+            .bytes()
+            .enumerate()
+            .all(|(at, byte)| [8, 13, 18, 23].contains(&at) || byte.is_ascii_hexdigit());
+    scope.starts_with("scope-") || uuid
 }
 
 fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
@@ -745,6 +793,17 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
                 if let Some(reason) = &result.surface_fallback_reason {
                     println!("落點降級：{reason}");
                 }
+            }
+            Ok(0)
+        }
+        Response::ResolvePending(result) => {
+            if json_output {
+                println!("{}", serde_json::to_string(&result).expect("回應可序列化"));
+            } else {
+                println!(
+                    "{}：pending 已人工解除；原服務可能仍在執行；下次 ensure 可能重複啟動",
+                    result.scope_id.0
+                );
             }
             Ok(0)
         }
@@ -829,6 +888,12 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
                         .map_or_else(|| "-".into(), |pid| pid.to_string()),
                     result.argv.join(" ")
                 );
+                if let Some(pane) = &result.pane_candidate {
+                    println!("    Herdr pane 候選 {pane}");
+                }
+                if let Some(reason) = &result.unstoppable_reason {
+                    println!("    不可停止原因 {reason}");
+                }
                 for member in &result.members {
                     println!(
                         "    程序 PID {}  {}",
@@ -921,6 +986,7 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
     let endpoint = Endpoint::for_user()?;
     match command {
         "run" => {
+            agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
             let state_dir = endpoint.state_dir.clone();
             match Listener::bind(endpoint)? {
                 BindResult::Acquired(listener) => listener.run(daemon_handler(&state_dir))?,
@@ -928,21 +994,24 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
             }
         }
         "status" => output(
-            status_document(&endpoint, query_control(&endpoint)?),
+            status_document(&endpoint, query_status(&endpoint)?),
             json_output,
         ),
-        "start" => output(
-            status_document(&endpoint, Some((start(&endpoint)?, ipc::PROTOCOL_VERSION))),
-            json_output,
-        ),
+        "start" => {
+            agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
+            start(&endpoint)?;
+            output(
+                status_document(&endpoint, query_status(&endpoint)?),
+                json_output,
+            );
+        }
         "stop" => {
-            // 舊版 daemon 也必須能以其協定版本停止監督，否則升級後只能手動終止程序。
-            if let Some((_, version)) = query_control(&endpoint)? {
-                ipc::call(&endpoint, version, Request::Shutdown)?;
+            if query(&endpoint)?.is_some() {
+                ipc::call(&endpoint, ipc::PROTOCOL_VERSION, Request::Shutdown)?;
                 // daemon 會先收尾進行中的 ensure／stop，等待上限須涵蓋其收尾時間。
                 let deadline = Instant::now() + START_TIMEOUT + ipc::SHUTDOWN_DRAIN;
                 // daemon 關閉期間新連線可能被重設或中斷，這正表示 daemon 正在離開。
-                let still_running = |endpoint: &Endpoint| match query_control(endpoint) {
+                let still_running = |endpoint: &Endpoint| match query(endpoint) {
                     Ok(pid) => Ok(pid.is_some()),
                     Err(error)
                         if matches!(
@@ -974,8 +1043,20 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
 }
 
 fn query(endpoint: &Endpoint) -> io::Result<Option<u32>> {
+    query_status(endpoint).map(|result| result.map(|(pid, _, _)| pid))
+}
+
+fn query_status(endpoint: &Endpoint) -> io::Result<Option<(u32, u32, u64)>> {
     match ipc::call(endpoint, ipc::PROTOCOL_VERSION, Request::Status) {
-        Ok(Response::Status { pid, .. }) => Ok(Some(pid)),
+        Ok(Response::Status {
+            pid,
+            protocol_version,
+            herdr_reconcile_interval_seconds,
+        }) => Ok(Some((
+            pid,
+            protocol_version,
+            herdr_reconcile_interval_seconds,
+        ))),
         // NotFound：端點不存在。ConnectionRefused：daemon 被強制終止後殘留的 Unix socket，
         // 沒有程序在監聽。兩者都視為 daemon 未運行；是否能安全接手殘留 socket 由 daemon
         // 啟動時以 lock 檔記錄的 socket 身分判斷，client 不自行刪除。
@@ -997,26 +1078,6 @@ fn query(endpoint: &Endpoint) -> io::Result<Option<u32>> {
 
 fn is_version_mismatch(error: &io::Error) -> bool {
     error.to_string().contains("PROTOCOL_VERSION_MISMATCH")
-}
-
-/// 查詢 daemon 的 PID 與協定版本；版本不符時只以 Status 嘗試已知舊版，不送出業務請求。
-fn query_control(endpoint: &Endpoint) -> io::Result<Option<(u32, u32)>> {
-    match query(endpoint) {
-        Ok(pid) => Ok(pid.map(|pid| (pid, ipc::PROTOCOL_VERSION))),
-        Err(error) if is_version_mismatch(&error) => {
-            for &version in ipc::LEGACY_CONTROL_VERSIONS {
-                if let Ok(Response::Status {
-                    pid,
-                    protocol_version,
-                }) = ipc::call(endpoint, version, Request::Status)
-                {
-                    return Ok(Some((pid, protocol_version)));
-                }
-            }
-            Err(error)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn start(endpoint: &Endpoint) -> io::Result<u32> {
@@ -1191,10 +1252,11 @@ fn wait_for_ready(endpoint: &Endpoint, child: &mut std::process::Child) -> io::R
 }
 
 /// `daemon` 為執行中 daemon 的 PID 與其協定版本；未執行時版本欄位為 client 版本。
-fn status_document(endpoint: &Endpoint, daemon: Option<(u32, u32)>) -> Value {
-    json!({ "running": daemon.is_some(), "pid": daemon.map(|(pid, _)| pid),
+fn status_document(endpoint: &Endpoint, daemon: Option<(u32, u32, u64)>) -> Value {
+    json!({ "running": daemon.is_some(), "pid": daemon.map(|(pid, _, _)| pid),
         "endpoint": endpoint.address,
-        "version": daemon.map_or(ipc::PROTOCOL_VERSION, |(_, version)| version),
+        "version": daemon.map_or(ipc::PROTOCOL_VERSION, |(_, version, _)| version),
+        "herdr_reconcile_interval_seconds": daemon.map(|(_, _, seconds)| seconds),
         "client_version": ipc::PROTOCOL_VERSION, "state_directory": endpoint.state_dir })
 }
 
@@ -1225,6 +1287,47 @@ mod tests {
                 .map(|word| (*word).to_owned())
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn pending_resolve_requires_exact_arguments_and_acknowledgement() {
+        let parsed = parse_words(&[
+            "pending",
+            "resolve",
+            "scope-abc",
+            "--acknowledge-duplicate-risk",
+            "--json",
+        ])
+        .unwrap();
+        assert!(parsed.json_output);
+        assert_eq!(
+            parsed.action,
+            Action::PendingResolve {
+                scope_id: "scope-abc".into()
+            }
+        );
+        for args in [
+            vec!["pending", "resolve", "scope-abc"],
+            vec!["pending", "resolve", "scope-abc", "--json"],
+            vec![
+                "pending",
+                "resolve",
+                "scope-abc",
+                "--acknowledge-duplicate-risk",
+                "other",
+            ],
+            vec!["pending", "resolve", "--acknowledge-duplicate-risk"],
+            vec![
+                "pending",
+                "resolve",
+                "scope-abc",
+                "--acknowledge-duplicate-risk",
+                "--project",
+                "x",
+            ],
+        ] {
+            assert_eq!(parse_words(&args).unwrap_err().code, "INVALID_REQUEST");
+        }
     }
 
     #[test]
