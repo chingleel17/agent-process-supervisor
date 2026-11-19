@@ -40,6 +40,35 @@ pub trait ProjectPaths {
     fn canonicalize(&self, path: &Path) -> Result<PathBuf, MissingReason>;
     /// 回傳該目錄是否為其他專案／worktree 的根；不可讀時保守降級。
     fn project_marker(&self, directory: &Path) -> Evidence<bool>;
+    /// 只供 Windows 比對已解析的可執行檔；不能以相同 basename 冒充相同檔案。
+    fn resolve_executable(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// fingerprint 仍使用原始命令；僅當兩個 argv[0] 經檔案系統證實是同一映像，
+/// 才以原 token 計算 OS 觀測 fingerprint，其他 token 與 port 規則保持原狀。
+pub fn observed_argv_fingerprint<P: ProjectPaths + ?Sized>(
+    paths: &P,
+    original_program: &str,
+    observed: &[String],
+    windows: bool,
+) -> String {
+    let same_executable = windows
+        && observed.first().is_some_and(|actual| {
+            let Some(expected) = paths.resolve_executable(original_program) else {
+                return false;
+            };
+            matches!((paths.canonicalize(&expected), paths.canonicalize(Path::new(actual))),
+            (Ok(expected), Ok(actual)) if expected == actual)
+        });
+    if same_executable {
+        let mut normalized = observed.to_vec();
+        normalized[0] = original_program.into();
+        fingerprint_argv(&normalized, windows)
+    } else {
+        fingerprint_argv(observed, windows)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +214,10 @@ impl<
             }
             let argv_fingerprint = match &process.argv {
                 Evidence::Present(args) if !args.is_empty() => {
-                    Evidence::Present(fingerprint_argv(args, windows))
+                    Evidence::Present(argv.first().map_or_else(
+                        || fingerprint_argv(args, windows),
+                        |program| observed_argv_fingerprint(self.paths, program, args, windows),
+                    ))
                 }
                 Evidence::Present(_) => {
                     Evidence::Missing(MissingReason::Unavailable("argv 為空".into()))
@@ -332,6 +364,75 @@ mod tests {
     };
     use std::cell::Cell;
     use std::collections::HashMap;
+
+    #[test]
+    fn observed_full_executable_matches_only_the_resolved_original_program() {
+        struct ResolvedPaths;
+        impl ProjectPaths for ResolvedPaths {
+            fn canonicalize(&self, path: &Path) -> Result<PathBuf, MissingReason> {
+                Ok(path.to_path_buf())
+            }
+            fn project_marker(&self, _: &Path) -> Evidence<bool> {
+                Evidence::Present(false)
+            }
+            fn resolve_executable(&self, program: &str) -> Option<PathBuf> {
+                (program == "node").then(|| PathBuf::from("C:/test-bin/node.exe"))
+            }
+        }
+        let expected = ["node".into(), "server.js".into()];
+        let original = fingerprint_argv(&expected, true);
+        assert_eq!(
+            observed_argv_fingerprint(
+                &ResolvedPaths,
+                "node",
+                &["C:/test-bin/node.exe".into(), "server.js".into()],
+                true
+            ),
+            original
+        );
+        assert_ne!(
+            observed_argv_fingerprint(
+                &ResolvedPaths,
+                "node",
+                &["C:/other/node.exe".into(), "server.js".into()],
+                true
+            ),
+            original
+        );
+        assert_ne!(
+            observed_argv_fingerprint(
+                &ResolvedPaths,
+                "node",
+                &["C:/test-bin/node.exe".into(), "other.js".into()],
+                true
+            ),
+            original
+        );
+        assert_ne!(
+            observed_argv_fingerprint(
+                &ResolvedPaths,
+                "node",
+                &["C:/test-bin/node.exe".into(), "server.js".into()],
+                false
+            ),
+            original
+        );
+        let (observer, enumerator) = setup(vec![(
+            candidate(10, "local", 5173),
+            evidence(
+                10,
+                Evidence::Present("C:/work/service".into()),
+                Evidence::Present(vec!["C:/test-bin/node.exe".into(), "server.js".into()]),
+            ),
+        )]);
+        let registry = FakeRegistry { scope: None };
+        let discovered = discovered(
+            Discovery::new(&registry, &observer, &enumerator, &ResolvedPaths)
+                .discover(&key(Path::new("C:/work"), "local"), &expected, true)
+                .unwrap(),
+        );
+        assert_eq!(discovered[0].ownership, Ownership::Observed);
+    }
 
     struct FakeRegistry {
         scope: Option<ScopeSummary>,

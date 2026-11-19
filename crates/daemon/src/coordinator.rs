@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use agent_proc_core::discovery::{
     CandidateEnumerator, ClassifiedCandidate, Discovery, DiscoveryResult, MatchCriterion,
-    ProjectPaths,
+    ProjectPaths, observed_argv_fingerprint,
 };
 use agent_proc_core::error::{CoreError, ErrorCode};
 use agent_proc_core::evidence::{Evidence, MissingReason};
@@ -1021,7 +1021,15 @@ impl Coordinator {
                     .inspect(&scope.service_key.domain, identity.pid)?
                     .as_ref()
                     == Some(identity)
-                    && self.verify_observed(&scope.service_key, &record.argv_fingerprint, identity);
+                    && self.verify_observed(
+                        &scope.service_key,
+                        &record.argv_fingerprint,
+                        identity,
+                        launch
+                            .as_ref()
+                            .and_then(|launch| launch.argv_redacted.first())
+                            .map(String::as_str),
+                    );
             } else if herdr_launch_missing {
                 unknown = true;
             } else if matches!(
@@ -1101,6 +1109,7 @@ impl Coordinator {
         key: &ServiceKey,
         fingerprint: &str,
         identity: &ProcessIdentity,
+        original_program: Option<&str>,
     ) -> bool {
         let evidence = self.observer.observe(&identity.domain, identity.pid);
         let (Evidence::Present(argv), Evidence::Present(cwd), Evidence::Present(start_time)) =
@@ -1109,7 +1118,17 @@ impl Coordinator {
             return false;
         };
         if start_time != identity.start_time
-            || fingerprint_argv(&argv, windows_domain(key)) != fingerprint
+            || original_program.map_or_else(
+                || fingerprint_argv(&argv, windows_domain(key)),
+                |program| {
+                    observed_argv_fingerprint(
+                        self.paths.as_ref(),
+                        program,
+                        &argv,
+                        windows_domain(key),
+                    )
+                },
+            ) != fingerprint
         {
             return false;
         }
