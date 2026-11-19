@@ -5,13 +5,21 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 同一分支有新的推送時取消舊的執行，避免重複消耗額度。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   workspace:
     runs-on: ${{ matrix.os }}
+    # 正常約 3～5 分鐘；設上限避免測試卡住時空轉（預設 360 分鐘，macOS 以 10 倍計費）。
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # macOS 以 10 倍計費，只在手動執行 workflow 時才納入；push 與 PR 只跑 Windows／Linux。
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["windows-latest","ubuntu-latest","macos-latest"]') || fromJSON('["windows-latest","ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       # 依 rust-toolchain.toml 安裝固定版本，並在記錄中印出實際使用的版本。
@@ -28,4 +36,5 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        timeout-minutes: 15
         run: cargo test --workspace

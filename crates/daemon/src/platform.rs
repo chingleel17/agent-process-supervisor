@@ -216,6 +216,11 @@ impl ProjectPaths for SystemProjectPaths {
             Err(error) => Evidence::Missing(missing(error)),
         }
     }
+
+    #[cfg(windows)]
+    fn resolve_executable(&self, program: &str) -> Option<PathBuf> {
+        agent_proc_platform_windows::command_resolution::executable_path(program)
+    }
 }
 
 fn valid_worktree_marker(directory: &Path, marker: &Path, text: &str) -> bool {

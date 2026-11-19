@@ -45,6 +45,7 @@ use windows_sys::Win32::System::Threading::{
     ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
+use crate::command_resolution;
 use crate::observer::WindowsObserver;
 
 const JOB_ACCESS: u32 = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
@@ -76,7 +77,7 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
 }
 
-fn quote(arg: &str) -> String {
+pub(crate) fn quote(arg: &str) -> String {
     let mut result = String::from("\"");
     let mut slashes = 0;
     for ch in arg.chars() {
@@ -237,13 +238,19 @@ fn start_process(
     input: HANDLE,
     output: HANDLE,
     flags: u32,
+    command_line: Option<&[u16]>,
 ) -> io::Result<(Handle, Handle, u32)> {
-    let mut command = wide(OsStr::new(
-        &std::iter::once(quote(&exe.to_string_lossy()))
-            .chain(args.iter().map(|arg| quote(arg)))
-            .collect::<Vec<_>>()
-            .join(" "),
-    ));
+    let mut command = command_line.map_or_else(
+        || {
+            wide(OsStr::new(
+                &std::iter::once(quote(&exe.to_string_lossy()))
+                    .chain(args.iter().map(|arg| quote(arg)))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ))
+        },
+        |line| line.to_vec(),
+    );
     let mut startup: STARTUPINFOW = unsafe { zeroed() };
     startup.cb = size_of::<STARTUPINFOW>() as u32;
     startup.dwFlags = STARTF_USESTDHANDLES;
@@ -516,6 +523,18 @@ impl WindowsJobBackend {
         if request.argv.is_empty() || request.argv.iter().any(|arg| arg.contains('\0')) {
             return Err(failure(ErrorCode::InvalidRequest, "argv 為空或含 NUL", ""));
         }
+        let prepared =
+            command_resolution::prepare(&request.argv[0], &request.argv[1..]).map_err(|cause| {
+                failure(
+                    if cause.kind() == io::ErrorKind::InvalidInput {
+                        ErrorCode::InvalidRequest
+                    } else {
+                        ErrorCode::StartFailed
+                    },
+                    "解析 Windows 啟動命令失敗",
+                    cause,
+                )
+            })?;
         let name = format!("Local\\agent-proc-{sid}-{scope_id}");
         // 鎖在所有可繼承 handle 之前取得、於其關閉後才釋放（宣告順序決定 drop 順序）。
         let _spawning = SPAWN_LOCK
@@ -541,6 +560,7 @@ impl WindowsJobBackend {
             input.0,
             input.0,
             CREATE_BREAKAWAY_FROM_JOB,
+            None,
         );
         let (holder, holder_thread, _) = match holder_start {
             Ok(process) => process,
@@ -553,6 +573,7 @@ impl WindowsJobBackend {
                     input.0,
                     input.0,
                     0,
+                    None,
                 )
                 .map_err(|e| failure(ErrorCode::StartFailed, "降級啟動 Job 持有程序失敗", e))?
             }
@@ -590,7 +611,7 @@ impl WindowsJobBackend {
             unsafe { TerminateJobObject(job.0, 1) };
             failure(ErrorCode::StartFailed, "建立受限日誌失敗", e)
         })?;
-        let exe = Path::new(&request.argv[0]);
+        let exe = &prepared.application;
         let args = &request.argv[1..];
         let root = start_process(
             exe,
@@ -599,12 +620,21 @@ impl WindowsJobBackend {
             input.0,
             log.0,
             CREATE_BREAKAWAY_FROM_JOB,
+            Some(&prepared.command_line),
         );
         let (root, root_thread, pid) = match root {
             Ok(process) => process,
             Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 degraded = true;
-                match start_process(exe, args, Some(Path::new(&request.cwd)), input.0, log.0, 0) {
+                match start_process(
+                    exe,
+                    args,
+                    Some(Path::new(&request.cwd)),
+                    input.0,
+                    log.0,
+                    0,
+                    Some(&prepared.command_line),
+                ) {
                     Ok(process) => process,
                     Err(cause) => {
                         unsafe { TerminateJobObject(job.0, 1) };
