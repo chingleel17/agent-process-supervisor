@@ -54,6 +54,27 @@ impl TestArea {
         }
     }
 
+    #[cfg(windows)]
+    fn in_worktree() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = PathBuf::from("target").join(format!(
+            "aps-command-{}-{stamp}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let endpoint = Endpoint::new(root.join("state"), Some(root.join("runtime"))).unwrap();
+        Self {
+            root,
+            endpoint,
+            started: false,
+        }
+    }
+
     fn command(&self, action: &str, cwd: &Path) -> Command {
         let mut command = Command::new(binary());
         command
@@ -274,6 +295,108 @@ fn fixture_binary() -> PathBuf {
         "agent-proc-fixture{}",
         std::env::consts::EXE_SUFFIX
     ))
+}
+
+#[cfg(windows)]
+fn windows_bare_command_roundtrip(batch: bool) {
+    let fixture = fixture_binary();
+    let mut area = TestArea::in_worktree();
+    let bin = area.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::copy(&fixture, bin.join("agent-proc-fixture.exe")).unwrap();
+    let command_name = if batch {
+        fs::write(
+            bin.join("aps-wrapper.cmd"),
+            b"@echo off\r\n\"%~dp0agent-proc-fixture.exe\" %*\r\n",
+        )
+        .unwrap();
+        "aps-wrapper"
+    } else {
+        fs::copy(&fixture, bin.join("aps-bare-fixture.exe")).unwrap();
+        "aps-bare-fixture"
+    };
+    let mut path = bin.as_os_str().to_os_string();
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    area.started = true;
+    let started = area
+        .command("start", &area.root)
+        .env("PATH", &path)
+        .env("PATHEXT", if batch { ".CMD;.EXE" } else { ".EXE;.CMD" })
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "daemon：{started:?}");
+    let output = Command::new(binary())
+        .args([
+            "ensure",
+            "web",
+            "--surface",
+            "managed",
+            "--json",
+            "--",
+            command_name,
+            "--port",
+            "0",
+            "--continuous-output",
+        ])
+        .env("AGENT_PROC_STATE_DIR", &area.endpoint.state_dir)
+        .env("AGENT_PROC_RUNTIME_DIR", area.root.join("runtime"))
+        .env("HERDR_SOCKET_PATH", missing_herdr_endpoint(&area))
+        .env_remove("CI")
+        .current_dir(&area.root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ensure：{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(started["result"], "STARTED");
+    assert_eq!(started["host_surface"], "managed");
+    let id = started["scope_id"].as_str().unwrap();
+    let (ok, detail) = cli(&area, &area.root, &["inspect", id, "--json"]);
+    assert!(ok, "{detail}");
+    let pid = detail["root_pid"].as_u64().unwrap();
+    let _cleanup = OwnedPids(vec![tracked_member(&detail, pid)]);
+    let (ok, repeated) = cli(
+        &area,
+        &area.root,
+        &[
+            "ensure",
+            "web",
+            "--surface",
+            "managed",
+            "--json",
+            "--",
+            command_name,
+            "--port",
+            "0",
+            "--continuous-output",
+        ],
+    );
+    assert!(ok, "{repeated}");
+    assert_eq!(
+        repeated["scope_id"], id,
+        "inspect={detail}; ensure={repeated}"
+    );
+    assert_eq!(repeated["result"], "REUSED_EXISTING");
+    let (ok, stopped) = cli(&area, &area.root, &["stop", id, "--json"]);
+    assert!(ok, "{stopped}");
+    assert_eq!(stopped["cleanup"]["complete"], true);
+    assert_eq!(stopped["process_status"], "STOPPED");
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_bare_executable_from_path_starts_reuses_and_stops() {
+    windows_bare_command_roundtrip(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_batch_wrapper_from_pathext_starts_reuses_and_stops() {
+    windows_bare_command_roundtrip(true);
 }
 
 /// 測試只回收自己透過 ensure 建立、且仍為 fixture 的程序。
