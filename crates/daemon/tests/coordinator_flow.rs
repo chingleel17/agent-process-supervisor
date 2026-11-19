@@ -508,10 +508,18 @@ impl CandidateEnumerator for Enumerator {
 struct Paths;
 impl ProjectPaths for Paths {
     fn canonicalize(&self, path: &Path) -> Result<PathBuf, MissingReason> {
+        #[cfg(windows)]
+        if let Some(rest) = path.to_string_lossy().strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(rest.trim_end_matches(['\\', '/'])));
+        }
         Ok(path.to_path_buf())
     }
     fn project_marker(&self, _: &Path) -> Evidence<bool> {
         Evidence::Present(false)
+    }
+    #[cfg(windows)]
+    fn resolve_executable(&self, program: &str) -> Option<PathBuf> {
+        (program == "node").then(|| PathBuf::from(r"C:\nvm4w\nodejs\node.exe"))
     }
 }
 
@@ -1532,6 +1540,116 @@ fn herdr_candidate_requires_unique_os_identity_and_registry_failure_never_closes
         }
     ));
     assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn herdr_direct_child_identity_requires_same_resolved_executable_cwd_and_unique_pid() {
+    for (program, argument, duplicate, expected) in [
+        (r"C:\nvm4w\nodejs\node.exe", "service.cjs", false, true),
+        (r"C:\other\node.exe", "service.cjs", false, false),
+        (r"C:\nvm4w\nodejs\node.exe", "other.cjs", false, false),
+        (r"C:\nvm4w\nodejs\node.exe", "service.cjs", true, false),
+    ] {
+        let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+        let mut request = fixture.request("os-child");
+        request.argv = vec!["node".into(), "service.cjs".into()];
+        request.surface = SurfacePreference::Herdr;
+        let observed_cwd = format!("\\\\?\\{}\\", request.cwd);
+        let spawn_request = SpawnRequest {
+            service_key: ServiceKey {
+                project: request.project.clone(),
+                domain: request.domain.clone(),
+                service_name: request.service_name.clone(),
+            },
+            argv: request.argv.clone(),
+            cwd: request.cwd.clone(),
+            log_path: String::new(),
+        };
+        let first = fixture.backend.spawn(&spawn_request).unwrap().identity;
+        let mut candidates = vec![first.pid];
+        if duplicate {
+            candidates.push(fixture.backend.spawn(&spawn_request).unwrap().identity.pid);
+        }
+        let full_argv = vec![program.into(), argument.into()];
+        let foreground = candidates
+            .into_iter()
+            .map(|pid| {
+                fixture
+                    .backend
+                    .herdr_evidence
+                    .lock()
+                    .unwrap()
+                    .insert(pid, (full_argv.clone(), observed_cwd.clone()));
+                ForegroundProcess {
+                    pid,
+                    name: "node.exe".into(),
+                    argv: Some(full_argv.clone()),
+                    argv0: Some(program.into()),
+                    cmdline: None,
+                    cwd: Some(observed_cwd.clone()),
+                }
+            })
+            .collect();
+        *fixture.herdr.as_ref().unwrap().outcome.lock().unwrap() = Some(LaunchOutcome::Candidate {
+            location: herdr_location(),
+            shell_pid: Some(10),
+            foreground,
+        });
+        let response = fixture.ensure(request);
+        if expected {
+            assert_eq!(result(response).scope.host_surface, "herdr");
+        } else {
+            assert!(matches!(
+                response,
+                Response::Error {
+                    code: ErrorCode::IdentityUnverified,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn herdr_reconcile_and_stop_accept_os_full_executable_without_losing_original_fingerprint() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let mut request = fixture.request("os-reconcile");
+    request.argv = vec!["node".into(), "service.cjs".into()];
+    request.surface = SurfacePreference::Herdr;
+    let id = result(fixture.ensure(request.clone())).scope.scope_id;
+    let root = fixture.root(&id);
+    let full = vec![r"C:\nvm4w\nodejs\node.exe".into(), "service.cjs".into()];
+    let cwd = format!("\\\\?\\{}\\", request.cwd);
+    fixture
+        .backend
+        .herdr_evidence
+        .lock()
+        .unwrap()
+        .insert(root.pid, (full.clone(), cwd.clone()));
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.stop_identity.lock().unwrap() = Some(root.clone());
+    *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::Matched {
+        location: herdr_location(),
+        foreground: vec![ForegroundProcess {
+            pid: root.pid,
+            name: "node.exe".into(),
+            argv: Some(full),
+            argv0: None,
+            cmdline: None,
+            cwd: Some(cwd),
+        }],
+    });
+    let refreshed = refresh_scope(&fixture, &id);
+    assert_eq!(
+        refreshed.surface_status,
+        agent_proc_core::types::SurfaceStatus::Active
+    );
+    assert_eq!(refreshed.process_status, ProcessStatus::Running);
+    assert!(fixture.stop(&id, true).scope.stoppable());
+    assert!(fixture.stop(&id, false).cleanup.complete);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 1);
 }
 
 #[test]

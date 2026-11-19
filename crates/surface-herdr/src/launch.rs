@@ -13,8 +13,9 @@ use crate::selection::{
     CwdResolver, PaneInfo, WorkspaceDecision, WorkspaceInfo, WorkspaceIssue, WorkspaceSnapshot,
 };
 use crate::{
-    Clock, EndpointResolver, HERDR_PROBE_TIMEOUT, HerdrProbe, ProbeError, Transport,
-    encode_pwsh_argv, probe_at_endpoint, request_params, select_workspace, workspace_label,
+    Clock, EndpointResolver, HERDR_PROBE_TIMEOUT, HerdrProbe, ProbeError, ShellChildSource,
+    Transport, encode_pwsh_argv, probe_at_endpoint, request_params, select_workspace,
+    workspace_label,
 };
 
 pub const HERDR_LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -170,6 +171,7 @@ impl HerdrProbe {
         let transport = Arc::clone(&self.transport);
         let clock = Arc::clone(&self.clock);
         let cwd_resolver = Arc::clone(&self.cwd_resolver);
+        let children = Arc::clone(&self.children);
         let progress = Arc::new(Mutex::new(Phase::Preflight));
         let worker_progress = Arc::clone(&progress);
         let worker_callback = Arc::clone(&on_progress);
@@ -185,6 +187,7 @@ impl HerdrProbe {
                     transport.as_ref(),
                     clock.as_ref(),
                     cwd_resolver.as_ref(),
+                    children.as_ref(),
                     deadline,
                     probe_deadline,
                     &worker_progress,
@@ -225,6 +228,7 @@ fn launch_inner(
     transport: &dyn Transport,
     clock: &dyn Clock,
     cwd_resolver: &dyn CwdResolver,
+    children: &dyn ShellChildSource,
     deadline: Instant,
     probe_deadline: Instant,
     progress: &Mutex<Phase>,
@@ -498,11 +502,16 @@ fn launch_inner(
         if after.shell_pid != Some(shell_pid) {
             return Err(LaunchError::IdentityUnverified);
         }
-        let foreground: Vec<_> = after
+        let mut foreground: Vec<_> = after
             .foreground
             .into_iter()
             .filter(|process| process.pid != shell_pid)
             .collect();
+        if foreground.is_empty() {
+            foreground = children
+                .direct_children(shell_pid)
+                .map_err(LaunchError::Probe)?;
+        }
         if !foreground.is_empty() {
             return Ok(LaunchOutcome::Candidate {
                 location,
@@ -929,6 +938,42 @@ mod tests {
             argv: vec!["node".into(), "app.js".into()],
             windows: true,
         }
+    }
+
+    #[test]
+    fn shell_only_process_info_polls_direct_os_children_without_resending_input() {
+        struct Children(AtomicUsize);
+        impl ShellChildSource for Children {
+            fn direct_children(
+                &self,
+                shell_pid: u32,
+            ) -> Result<Vec<ForegroundProcess>, ProbeError> {
+                assert_eq!(shell_pid, 10);
+                Ok((self.0.fetch_add(1, Ordering::SeqCst) > 0)
+                    .then(|| ForegroundProcess {
+                        pid: 20,
+                        name: "node.exe".into(),
+                        argv: Some(vec![r"C:\nvm4w\nodejs\node.exe".into(), "app.js".into()]),
+                        argv0: None,
+                        cmdline: None,
+                        cwd: Some(r"\\?\C:\work\app\".into()),
+                    })
+                    .into_iter()
+                    .collect())
+            }
+        }
+        let harness = make_harness(Scene {
+            candidate: false,
+            ..Default::default()
+        });
+        let children = Arc::new(Children(AtomicUsize::new(0)));
+        let probe = harness.probe.with_shell_children(children.clone());
+        assert!(
+            matches!(probe.launch(input(true)), LaunchOutcome::Candidate { foreground, .. }
+            if foreground.len() == 1 && foreground[0].pid == 20)
+        );
+        assert_eq!(children.0.load(Ordering::SeqCst), 2);
+        assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
     }
 
     #[test]

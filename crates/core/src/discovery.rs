@@ -33,6 +33,13 @@ pub struct ProcessCandidate {
 
 pub trait CandidateEnumerator {
     fn enumerate(&self, key: &ServiceKey) -> Result<Vec<ProcessCandidate>, CoreError>;
+    /// 依已驗證的 shell 身分列舉直接子程序；不支援時不能將空清單當成權威證據。
+    fn direct_children(&self, _: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, CoreError> {
+        Err(CoreError {
+            code: ErrorCode::IdentityUnverified,
+            message: "此列舉器尚未支援直接子程序查詢".into(),
+        })
+    }
 }
 
 /// 由外部注入 canonical 路徑與巢狀專案標記，discovery 不直接存取檔案系統。
@@ -69,6 +76,26 @@ pub fn observed_argv_fingerprint<P: ProjectPaths + ?Sized>(
     } else {
         fingerprint_argv(observed, windows)
     }
+}
+
+/// Herdr 啟動候選的其他 token 必須逐項相等；只有 argv[0] 可由 canonical
+/// 映像身分證明等價，不套用 fingerprint 的 port 正規化放寬啟動驗證。
+pub fn exact_argv_with_resolved_executable<P: ProjectPaths + ?Sized>(
+    paths: &P,
+    expected: &[String],
+    observed: &[String],
+    windows: bool,
+) -> bool {
+    if expected.len() != observed.len() || expected.is_empty() || expected[1..] != observed[1..] {
+        return false;
+    }
+    if expected[0] == observed[0] {
+        return true;
+    }
+    windows && paths.resolve_executable(&expected[0]).is_some_and(|resolved| {
+        matches!((paths.canonicalize(&resolved), paths.canonicalize(Path::new(&observed[0]))),
+            (Ok(resolved), Ok(actual)) if resolved == actual)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

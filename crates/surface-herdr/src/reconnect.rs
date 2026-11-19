@@ -37,6 +37,7 @@ pub enum ReconcileOutcome {
 impl HerdrProbe {
     /// 單一 500ms 期限涵蓋 endpoint、snapshot、pane.get 與 process_info。
     pub fn reconcile(&self, input: ReconcileRequest) -> ReconcileOutcome {
+        let children = std::sync::Arc::clone(&self.children);
         self.run_readonly_with_timeout(
             HERDR_RECONCILE_TIMEOUT,
             move |resolver, transport, clock, cwd_resolver, deadline| {
@@ -174,7 +175,16 @@ impl HerdrProbe {
                 {
                     return Err(ReadonlyError::Incompatible);
                 }
-                let foreground = read_processes(&process["process_info"])?;
+                let mut foreground = read_processes(&process["process_info"])?;
+                if foreground.is_empty()
+                    && let Some(shell) = process["process_info"]["shell_pid"]
+                        .as_u64()
+                        .and_then(|pid| u32::try_from(pid).ok())
+                {
+                    foreground = children
+                        .direct_children(shell)
+                        .map_err(ReadonlyError::Transport)?;
+                }
                 Ok(ReconcileOutcome::Matched {
                     location: LaunchLocation {
                         workspace_id: pane.workspace_id.clone(),

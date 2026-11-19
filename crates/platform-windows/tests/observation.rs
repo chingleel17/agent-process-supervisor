@@ -11,6 +11,7 @@ use std::time::Duration;
 use agent_proc_core::evidence::{Evidence, MissingReason};
 use agent_proc_core::port_probe::PortProbe;
 use agent_proc_platform_windows::observer::WindowsObserver;
+use agent_proc_platform_windows::system::direct_child_ids;
 
 struct Fixture(Child);
 
@@ -66,6 +67,14 @@ impl Drop for Fixture {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn toolhelp_direct_child_and_live_parent_pid_agree_for_owned_fixture() {
+    let (_fixture, startup) = Fixture::start(&["--exit-after-secs", "10"]);
+    let pid = startup["pid"].as_u64().unwrap() as u32;
+    assert!(direct_child_ids(std::process::id()).unwrap().contains(&pid));
+    assert_eq!(WindowsObserver.parent_pid(pid).unwrap(), std::process::id());
 }
 
 #[test]

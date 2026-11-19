@@ -4,20 +4,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agent_proc_core::discovery::{CandidateSource, ProcessCandidate};
+use agent_proc_core::discovery::{CandidateEnumerator, CandidateSource, ProcessCandidate};
+use agent_proc_core::evidence::Evidence;
 use agent_proc_core::protocol::{EnsureRequest, HerdrTarget};
 use agent_proc_core::surface::{
     HostSurfaceProvider, OutputLimits, OutputSnapshot, SurfaceAvailability, SurfaceReference,
     SurfaceSpawn,
 };
-use agent_proc_core::traits::SpawnRequest;
-use agent_proc_core::types::{BoundaryReference, ProcessIdentity, ProcessStatus, ServiceKey};
+use agent_proc_core::traits::{ProcessObserver, SpawnRequest};
+use agent_proc_core::types::{
+    BoundaryReference, ExecutionDomain, ProcessIdentity, ProcessStatus, ServiceKey,
+};
 use agent_proc_core::{CoreError, ErrorCode};
 use agent_proc_surface_herdr::{
-    CliResolver, DiscoveryRequest, HERDR_PROBE_TIMEOUT, HerdrProbe, LaunchError, LaunchLocation,
-    LaunchOutcome, LaunchProgress, LaunchRequest, PaneReadRequest, ProbeError, ReadonlyError,
-    ReconcileOutcome, ReconcileRequest, StopFault, StopObserver, StopOperation, StopSurfaceRequest,
-    SystemClock,
+    CliResolver, DiscoveryRequest, ForegroundProcess, HERDR_PROBE_TIMEOUT, HerdrProbe, LaunchError,
+    LaunchLocation, LaunchOutcome, LaunchProgress, LaunchRequest, PaneReadRequest, ProbeError,
+    ReadonlyError, ReconcileOutcome, ReconcileRequest, ShellChildSource, StopFault, StopObserver,
+    StopOperation, StopSurfaceRequest, SystemClock,
 };
 
 use crate::placement::{HerdrLaunchContext, HerdrPlacementProvider, UnavailableHerdr};
@@ -86,6 +89,92 @@ impl AcceptanceSessionLookup for NativeSessionLookup {
             Instant::now() + HERDR_PROBE_TIMEOUT,
             &SystemClock,
         )
+    }
+}
+
+/// Toolhelp parent PID 僅供候選來源；親子與建立時間、argv/cwd 均以 OS 即時複核。
+pub struct ObservedShellChildren {
+    observer: Arc<dyn ProcessObserver + Send + Sync>,
+    enumerator: Arc<dyn CandidateEnumerator + Send + Sync>,
+}
+
+impl ObservedShellChildren {
+    pub fn new(
+        observer: Arc<dyn ProcessObserver + Send + Sync>,
+        enumerator: Arc<dyn CandidateEnumerator + Send + Sync>,
+    ) -> Self {
+        Self {
+            observer,
+            enumerator,
+        }
+    }
+}
+
+impl ShellChildSource for ObservedShellChildren {
+    fn direct_children(&self, shell_pid: u32) -> Result<Vec<ForegroundProcess>, ProbeError> {
+        let domain = ExecutionDomain("local".into());
+        let parent = self
+            .observer
+            .inspect(&domain, shell_pid)
+            .map_err(|_| ProbeError::Io)?
+            .ok_or(ProbeError::Io)?;
+        let children = self
+            .enumerator
+            .direct_children(&parent)
+            .map_err(|_| ProbeError::Io)?;
+        let mut result = Vec::new();
+        for child in children {
+            if child.domain != domain || child.start_time < parent.start_time {
+                return Err(ProbeError::Io);
+            }
+            let evidence = self.observer.observe(&domain, child.pid);
+            let (
+                Evidence::Present(pid),
+                Evidence::Present(start),
+                Evidence::Present(argv),
+                Evidence::Present(cwd),
+            ) = (
+                evidence.pid,
+                evidence.start_time,
+                evidence.argv,
+                evidence.cwd,
+            )
+            else {
+                return Err(ProbeError::Io);
+            };
+            if pid != child.pid
+                || start != child.start_time
+                || self
+                    .observer
+                    .inspect(&domain, pid)
+                    .map_err(|_| ProbeError::Io)?
+                    != Some(child)
+            {
+                return Err(ProbeError::Io);
+            }
+            let Some(name) = argv.first() else {
+                return Err(ProbeError::Io);
+            };
+            result.push(ForegroundProcess {
+                pid,
+                name: std::path::Path::new(name)
+                    .file_name()
+                    .map_or_else(|| name.clone(), |file| file.to_string_lossy().into_owned()),
+                argv0: Some(name.clone()),
+                argv: Some(argv),
+                cwd: Some(cwd),
+                cmdline: None,
+            });
+        }
+        if self
+            .observer
+            .inspect(&domain, shell_pid)
+            .map_err(|_| ProbeError::Io)?
+            != Some(parent)
+        {
+            return Err(ProbeError::Io);
+        }
+        Ok(result)
     }
 }
 
@@ -321,6 +410,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use agent_proc_core::evidence::{MissingReason, ProcessEvidence};
     use agent_proc_core::surface::SurfaceKind;
     use agent_proc_core::types::{BoundaryQuality, ExecutionDomain, ProjectId};
     use agent_proc_surface_herdr::{
@@ -376,6 +466,7 @@ mod tests {
         created: AtomicBool,
         submitted: AtomicBool,
         shell_name: Mutex<String>,
+        shell_only: AtomicBool,
     }
     impl FakeTransport {
         fn methods(&self) -> Vec<String> {
@@ -421,7 +512,9 @@ mod tests {
                 "pane.process_info" => {
                     let shell = self.shell_name.lock().unwrap().clone();
                     let mut rows = vec![json!({"pid":10,"name":shell})];
-                    if self.submitted.load(Ordering::SeqCst) {
+                    if self.submitted.load(Ordering::SeqCst)
+                        && !self.shell_only.load(Ordering::SeqCst)
+                    {
                         rows.push(json!({"pid":20,"name":"node","argv":["node","app.js"],"cwd":"c:/work/app"}));
                     }
                     json!({"type":"pane_process_info","process_info":{"pane_id":"w1:p1","shell_pid":10,"foreground_processes":rows}})
@@ -458,6 +551,7 @@ mod tests {
                 created: AtomicBool::new(false),
                 submitted: AtomicBool::new(false),
                 shell_name: Mutex::new("pwsh.exe".into()),
+                shell_only: AtomicBool::new(false),
             });
             let probe = HerdrProbe::new(
                 Arc::new(Resolver(resolver.clone())),
@@ -484,6 +578,50 @@ mod tests {
                 Arc::new(Shell(shell.map(str::to_owned))),
                 self.probe,
             )
+        }
+    }
+
+    struct FakeOs;
+    impl ProcessObserver for FakeOs {
+        fn inspect(
+            &self,
+            domain: &ExecutionDomain,
+            pid: u32,
+        ) -> Result<Option<ProcessIdentity>, CoreError> {
+            Ok(matches!(pid, 10 | 20).then(|| ProcessIdentity {
+                domain: domain.clone(),
+                pid,
+                start_time: if pid == 10 { 100 } else { 200 },
+            }))
+        }
+        fn observe(&self, _: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+            assert_eq!(pid, 20);
+            ProcessEvidence {
+                pid: Evidence::Present(pid),
+                start_time: Evidence::Present(200),
+                argv: Evidence::Present(vec![r"C:\nvm4w\nodejs\node.exe".into(), "app.js".into()]),
+                cwd: Evidence::Present(r"\\?\C:\work\app\".into()),
+                listeners: Evidence::Missing(MissingReason::Unsupported),
+            }
+        }
+    }
+
+    struct FakeDirectChildren(Arc<AtomicUsize>);
+    impl CandidateEnumerator for FakeDirectChildren {
+        fn enumerate(&self, _: &ServiceKey) -> Result<Vec<ProcessCandidate>, CoreError> {
+            Ok(Vec::new())
+        }
+        fn direct_children(
+            &self,
+            parent: &ProcessIdentity,
+        ) -> Result<Vec<ProcessIdentity>, CoreError> {
+            assert_eq!((parent.pid, parent.start_time), (10, 100));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![ProcessIdentity {
+                domain: parent.domain.clone(),
+                pid: 20,
+                start_time: 200,
+            }])
         }
     }
 
@@ -775,6 +913,104 @@ mod tests {
                 .methods()
                 .iter()
                 .any(|method| method == "pane.send_input")
+        );
+    }
+
+    #[test]
+    fn shell_only_real_probe_receives_direct_children_from_injected_os_observer() {
+        let mut fixture = Fixture::new();
+        fixture.transport.shell_only.store(true, Ordering::SeqCst);
+        let methods = fixture.transport.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        fixture.probe = fixture
+            .probe
+            .with_shell_children(Arc::new(ObservedShellChildren::new(
+                Arc::new(FakeOs),
+                Arc::new(FakeDirectChildren(calls.clone())),
+            )));
+        let provider = fixture.provider(Ok(valid().0), Some(ACCEPTANCE_SHELL));
+        let LaunchOutcome::Candidate {
+            foreground,
+            location,
+            ..
+        } = provider.launch(
+            &context(HerdrTarget::Session(SESSION.into())),
+            Arc::new(|_, _| Ok(())),
+        )
+        else {
+            panic!("OS 直接子程序應在期限內成為候選");
+        };
+        assert_eq!(foreground.len(), 1);
+        assert_eq!(foreground[0].pid, 20);
+        assert_eq!(
+            foreground[0].argv.as_ref().unwrap()[0],
+            r"C:\nvm4w\nodejs\node.exe"
+        );
+        assert!(foreground[0].cwd.as_deref().unwrap().starts_with(r"\\?\"));
+        let reference = SurfaceReference {
+            kind: SurfaceKind::Herdr,
+            workspace_id: Some(location.workspace_id),
+            tab_id: Some(location.tab_id),
+            pane_id: Some(location.pane_id),
+            terminal_id: Some(location.terminal_id),
+            created_workspace: true,
+            created_pane: true,
+            herdr_target: Some(HerdrTarget::Session(SESSION.into())),
+            boundary_quality: BoundaryQuality::Degraded,
+            stop_authority_lost: false,
+        };
+        assert!(matches!(provider.reconcile(ReconcileRequest {
+            target: HerdrTarget::Session(SESSION.into()), project_id: "c:/work/app".into(),
+            cwd: "c:/work/app".into(), windows: true, surface: reference.clone(),
+        }), ReconcileOutcome::Matched { foreground, .. } if foreground.len() == 1 && foreground[0].pid == 20));
+        let request = EnsureRequest {
+            project: ProjectId("c:/work/app".into()),
+            project_root: "c:/work/app".into(),
+            domain: ExecutionDomain("local".into()),
+            service_name: "web".into(),
+            argv: vec!["node".into(), "app.js".into()],
+            cwd: "c:/work/app".into(),
+            declared_port: None,
+            surface: agent_proc_core::protocol::SurfacePreference::Herdr,
+            create_workspace: true,
+            session_id: None,
+            ci: false,
+            herdr_target: HerdrTarget::Session(SESSION.into()),
+            mode: agent_proc_core::protocol::LaunchMode::Ensure,
+            readiness_timeout_ms: 0,
+        };
+        let key = ServiceKey {
+            project: request.project.clone(),
+            domain: request.domain.clone(),
+            service_name: request.service_name.clone(),
+        };
+        assert_eq!(provider.discover(&request, &key).unwrap().len(), 1);
+        let stopped = provider.stop_service(
+            StopSurfaceRequest {
+                target: request.herdr_target,
+                surface: reference,
+                deadline: Instant::now() + Duration::from_secs(15),
+            },
+            Arc::new(|check, candidates| {
+                if check == StopCheck::AfterInterrupt {
+                    StopLiveness::Exited
+                } else if candidates.len() == 1 && candidates[0].pid == 20 {
+                    StopLiveness::Alive
+                } else {
+                    StopLiveness::Unknown
+                }
+            }),
+            false,
+        );
+        assert_eq!(stopped.attempts, 1);
+        assert!(calls.load(Ordering::SeqCst) >= 4);
+        assert_eq!(
+            methods
+                .methods()
+                .iter()
+                .filter(|method| method.as_str() == "pane.send_input")
+                .count(),
+            1
         );
     }
 }

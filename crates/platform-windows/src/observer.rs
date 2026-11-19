@@ -60,6 +60,46 @@ impl Drop for ProcessHandle {
 pub struct WindowsObserver;
 
 impl WindowsObserver {
+    /// 重新核對 Toolhelp 直接子程序的現時 parent PID；PEB 資訊不可讀時不推論關係。
+    pub fn parent_pid(&self, pid: u32) -> Result<u32, MissingReason> {
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return Err(reason(io::Error::last_os_error()));
+        }
+        let handle = ProcessHandle(raw);
+        match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_OBJECT_0 => return Err(MissingReason::ProcessExited),
+            WAIT_TIMEOUT => {}
+            _ => return Err(reason(io::Error::last_os_error())),
+        }
+        let mut basic = ProcessBasicInformation::default();
+        if unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                0,
+                (&mut basic as *mut ProcessBasicInformation).cast(),
+                size_of::<ProcessBasicInformation>() as u32,
+                ptr::null_mut(),
+            )
+        } < 0
+            || basic.pid != pid as usize
+        {
+            return Err(MissingReason::Unavailable(
+                "無法核對子程序 parent PID".into(),
+            ));
+        }
+        u32::try_from(basic.parent_pid)
+            .ok()
+            .filter(|parent| *parent > 0)
+            .ok_or_else(|| MissingReason::Unavailable("無效的 parent PID".into()))
+    }
+
     /// 列出當下 TCP listener 與 PID 的快照；呼叫端仍須獨立驗證程序身分。
     pub fn listeners(&self) -> Evidence<Vec<Listener>> {
         tcp_listeners()

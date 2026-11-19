@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_proc_core::discovery::observed_argv_fingerprint;
 use agent_proc_core::evidence::{Evidence, MissingReason};
-use agent_proc_core::fingerprint::fingerprint_argv;
 use agent_proc_core::protocol::{
     CleanupReport, ProcessMember, Response, StopFailure, StopRequest, StopResponse,
 };
@@ -111,6 +111,11 @@ impl Coordinator {
         let paths = Arc::clone(&self.paths);
         let registry = Arc::clone(&self.registry);
         let fingerprint = record.argv_fingerprint.clone();
+        let original_program = launch
+            .argv_redacted
+            .first()
+            .cloned()
+            .ok_or_else(|| denied(ErrorCode::IdentityUnverified, "缺少原服務 argv 識別"))?;
         let saved_scope = scope.clone();
         let known = members.clone();
         let root = identity.clone();
@@ -130,7 +135,8 @@ impl Coordinator {
                                 root_alive = true;
                                 let valid = evidence.pid == Evidence::Present(root.pid)
                                     && matches!(evidence.argv, Evidence::Present(ref argv)
-                                    if fingerprint_argv(argv, windows_domain(&saved_scope.service_key)) == fingerprint)
+                                    if observed_argv_fingerprint(paths.as_ref(), &original_program, argv,
+                                        windows_domain(&saved_scope.service_key)) == fingerprint)
                                     && matches!(evidence.cwd, Evidence::Present(ref path)
                                     if paths.canonicalize(std::path::Path::new(path)).ok().as_deref() == Some(cwd.as_path()))
                                     && observer

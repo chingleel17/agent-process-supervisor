@@ -123,6 +123,18 @@ pub trait EndpointResolver: Send + Sync {
     ) -> Result<String, ProbeError>;
 }
 
+/// 只補充已辨識 shell 的直接 OS 子程序候選；是否為原服務仍由 daemon 核身分。
+pub trait ShellChildSource: Send + Sync {
+    fn direct_children(&self, shell_pid: u32) -> Result<Vec<ForegroundProcess>, ProbeError>;
+}
+
+struct NoShellChildren;
+impl ShellChildSource for NoShellChildren {
+    fn direct_children(&self, _: u32) -> Result<Vec<ForegroundProcess>, ProbeError> {
+        Ok(Vec::new())
+    }
+}
+
 pub trait Transport: Send + Sync {
     /// 傳回包含換行符號的單一回應；實作須遵守期限與單行上限。
     fn exchange(
@@ -311,6 +323,7 @@ pub struct HerdrProbe {
     clock: Arc<dyn Clock>,
     readiness: Arc<dyn AdapterReadiness>,
     cwd_resolver: Arc<dyn CwdResolver>,
+    children: Arc<dyn ShellChildSource>,
     pending: Mutex<Option<Arc<AtomicBool>>>,
 }
 
@@ -327,6 +340,7 @@ impl HerdrProbe {
             clock,
             readiness,
             cwd_resolver: Arc::new(OsCwdResolver),
+            children: Arc::new(NoShellChildren),
             pending: Mutex::new(None),
         }
     }
@@ -343,6 +357,11 @@ impl HerdrProbe {
     /// 可注入 canonical cwd 解析器，測試不依賴使用者檔案系統。
     pub fn with_cwd_resolver(mut self, resolver: Arc<dyn CwdResolver>) -> Self {
         self.cwd_resolver = resolver;
+        self
+    }
+
+    pub fn with_shell_children(mut self, source: Arc<dyn ShellChildSource>) -> Self {
+        self.children = source;
         self
     }
 

@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::launch::ForegroundProcess;
 use crate::readonly::{ReadonlyError, exchange, field};
 use crate::reconnect::{parse_snapshot, read_processes};
-use crate::{Clock, EndpointResolver, HerdrProbe, Transport};
+use crate::{Clock, EndpointResolver, HerdrProbe, ShellChildSource, Transport};
 
 pub const HERDR_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HERDR_STOP_GRACE: Duration = Duration::from_secs(5);
@@ -125,6 +125,7 @@ impl HerdrProbe {
         let resolver = Arc::clone(&self.resolver);
         let transport = Arc::clone(&self.transport);
         let clock = Arc::clone(&self.clock);
+        let children = Arc::clone(&self.children);
         let attempts = Arc::new(AtomicU32::new(0));
         let worker_attempts = Arc::clone(&attempts);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -140,6 +141,7 @@ impl HerdrProbe {
                     resolver.as_ref(),
                     transport.as_ref(),
                     clock.as_ref(),
+                    children.as_ref(),
                     worker_attempts.as_ref(),
                     worker_cancelled.as_ref(),
                     dry_run,
@@ -181,6 +183,7 @@ fn stop_inner(
     resolver: &dyn EndpointResolver,
     transport: &dyn Transport,
     clock: &dyn Clock,
+    children: &dyn ShellChildSource,
     attempts: &AtomicU32,
     cancelled: &AtomicBool,
     dry_run: bool,
@@ -204,7 +207,14 @@ fn stop_inner(
             return result;
         }
     };
-    let before = match validate_pane(saved, &endpoint, transport, clock, request.deadline) {
+    let before = match validate_pane(
+        saved,
+        &endpoint,
+        transport,
+        clock,
+        children,
+        request.deadline,
+    ) {
         Ok(before) => before,
         Err(error) => {
             result.fault = Some(classify(error));
@@ -261,7 +271,14 @@ fn stop_inner(
         result.fault = Some(StopFault::Timeout);
         return result;
     }
-    let before_close = match validate_pane(saved, &endpoint, transport, clock, request.deadline) {
+    let before_close = match validate_pane(
+        saved,
+        &endpoint,
+        transport,
+        clock,
+        children,
+        request.deadline,
+    ) {
         Ok(before) => before,
         Err(error) => {
             result.fault = Some(classify(error));
@@ -312,6 +329,7 @@ fn validate_pane(
     endpoint: &str,
     transport: &dyn Transport,
     clock: &dyn Clock,
+    children: &dyn ShellChildSource,
     deadline: Instant,
 ) -> Result<Vec<ForegroundProcess>, ReadonlyError> {
     let snapshot = exchange(
@@ -374,5 +392,15 @@ fn validate_pane(
     {
         return Err(ReadonlyError::Incompatible);
     }
-    read_processes(&process["process_info"])
+    let mut candidates = read_processes(&process["process_info"])?;
+    if candidates.is_empty()
+        && let Some(shell) = process["process_info"]["shell_pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+    {
+        candidates = children
+            .direct_children(shell)
+            .map_err(ReadonlyError::Transport)?;
+    }
+    Ok(candidates)
 }

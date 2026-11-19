@@ -10,6 +10,10 @@ use agent_proc_core::discovery::{
     CandidateEnumerator, CandidateSource, ProcessCandidate, ProjectPaths,
 };
 use agent_proc_core::evidence::{Evidence, MissingReason};
+#[cfg(windows)]
+use agent_proc_core::traits::ProcessObserver;
+#[cfg(windows)]
+use agent_proc_core::types::ProcessIdentity;
 use agent_proc_core::types::ServiceKey;
 use agent_proc_core::{CoreError, ErrorCode};
 use agent_proc_registry_sqlite::SqliteRegistry;
@@ -191,6 +195,43 @@ impl CandidateEnumerator for SystemEnumerator {
             }
         }
         Ok(result)
+    }
+
+    #[cfg(windows)]
+    fn direct_children(&self, parent: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, CoreError> {
+        let observer = default_observer();
+        if observer.inspect(&parent.domain, parent.pid)? != Some(parent.clone()) {
+            return Err(CoreError {
+                code: ErrorCode::IdentityUnverified,
+                message: "shell 身分已變更，不能列舉子程序".into(),
+            });
+        }
+        let pids = system::direct_child_ids(parent.pid).map_err(platform_error)?;
+        let mut children = Vec::new();
+        for pid in pids {
+            match observer.parent_pid(pid) {
+                Ok(actual) if actual == parent.pid => {}
+                Ok(_) | Err(MissingReason::ProcessExited) => continue,
+                Err(_) => {
+                    return Err(CoreError {
+                        code: ErrorCode::IdentityUnverified,
+                        message: "直接子程序 parent 身分無法讀取".into(),
+                    });
+                }
+            }
+            if let Some(child) = observer.inspect(&parent.domain, pid)?
+                && child.start_time >= parent.start_time
+            {
+                children.push(child);
+            }
+        }
+        if observer.inspect(&parent.domain, parent.pid)? != Some(parent.clone()) {
+            return Err(CoreError {
+                code: ErrorCode::IdentityUnverified,
+                message: "shell 在列舉子程序期間已變更".into(),
+            });
+        }
+        Ok(children)
     }
 }
 
@@ -399,12 +440,18 @@ pub fn build_handler(
     #[cfg(windows)]
     let backend = backend.with_exit_marker_dir(job_exit_directory(state_root));
     let backend = Arc::new(backend);
+    let observer = Arc::new(default_observer());
+    let enumerator = Arc::new(SystemEnumerator);
+    #[cfg(feature = "herdr-acceptance")]
+    let herdr = herdr_provider(state_root, observer.clone(), enumerator.clone());
+    #[cfg(not(feature = "herdr-acceptance"))]
+    let herdr = herdr_provider(state_root);
     Ok(Arc::new(
         crate::coordinator::Coordinator::new(
             registry,
             backend,
-            Arc::new(default_observer()),
-            Arc::new(SystemEnumerator),
+            observer,
+            enumerator,
             Arc::new(SystemProjectPaths),
             Arc::new(agent_proc_core::readiness::ReadinessProbe::new()),
             Arc::new(SystemPortProbe),
@@ -412,36 +459,36 @@ pub fn build_handler(
             Arc::new(SystemClock),
             Arc::new(SystemScopeIds::default()),
         )
-        .with_placement(crate::placement::PlacementEngine::new(herdr_provider(
-            state_root,
-        )))
+        .with_placement(crate::placement::PlacementEngine::new(herdr))
         .with_reconcile_interval(crate::coordinator::reconcile_interval_from_env()?),
     ))
 }
 
+#[cfg(feature = "herdr-acceptance")]
 fn herdr_provider(
     state_root: &Path,
+    observer: std::sync::Arc<dyn agent_proc_core::traits::ProcessObserver + Send + Sync>,
+    enumerator: std::sync::Arc<dyn CandidateEnumerator + Send + Sync>,
 ) -> std::sync::Arc<dyn crate::placement::HerdrPlacementProvider> {
     use std::sync::Arc;
-    #[cfg(feature = "herdr-acceptance")]
-    {
-        let gate = crate::acceptance::AcceptanceConfig::from_env(state_root);
-        match &gate {
-            Ok(_) => eprintln!("Herdr 驗收閘門已啟用：僅限明確測試 session"),
-            Err(reason) => eprintln!("Herdr 驗收閘門未啟用：{reason}"),
-        }
-        crate::acceptance::gated_provider(
-            gate,
-            Arc::new(crate::acceptance::NativeSessionLookup),
-            Arc::new(crate::acceptance::EnvironmentShellEvidence::from_env()),
-            agent_proc_surface_herdr::HerdrProbe::native(),
-        )
+    let gate = crate::acceptance::AcceptanceConfig::from_env(state_root);
+    match &gate {
+        Ok(_) => eprintln!("Herdr 驗收閘門已啟用：僅限明確測試 session"),
+        Err(reason) => eprintln!("Herdr 驗收閘門未啟用：{reason}"),
     }
-    #[cfg(not(feature = "herdr-acceptance"))]
-    {
-        let _ = state_root;
-        Arc::new(crate::placement::ProbedHerdr::native())
-    }
+    crate::acceptance::gated_provider(
+        gate,
+        Arc::new(crate::acceptance::NativeSessionLookup),
+        Arc::new(crate::acceptance::EnvironmentShellEvidence::from_env()),
+        agent_proc_surface_herdr::HerdrProbe::native().with_shell_children(Arc::new(
+            crate::acceptance::ObservedShellChildren::new(observer, enumerator),
+        )),
+    )
+}
+
+#[cfg(not(feature = "herdr-acceptance"))]
+fn herdr_provider(_: &Path) -> std::sync::Arc<dyn crate::placement::HerdrPlacementProvider> {
+    std::sync::Arc::new(crate::placement::ProbedHerdr::native())
 }
 
 /// Windows Job handle 持有程序的隱藏子命令名稱。

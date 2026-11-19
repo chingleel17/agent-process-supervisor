@@ -262,6 +262,72 @@ fn reconnect_snapshot_proves_membership_and_never_writes() {
 }
 
 #[test]
+fn shell_only_snapshot_uses_direct_children_for_reconcile_discovery_and_stop() {
+    struct Children(AtomicUsize);
+    impl crate::ShellChildSource for Children {
+        fn direct_children(&self, shell: u32) -> Result<Vec<crate::ForegroundProcess>, ProbeError> {
+            assert_eq!(shell, 10);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![crate::ForegroundProcess {
+                pid: 20,
+                name: "node.exe".into(),
+                argv: Some(vec!["node".into(), "app.js".into()]),
+                argv0: None,
+                cmdline: None,
+                cwd: Some("c:/project".into()),
+            }])
+        }
+    }
+    let fixture = harness(0, 0, |_, request| {
+        if request["method"] == "session.snapshot" {
+            return Ok(result(
+                request,
+                reconnect_snapshot(
+                    vec![pane("w:p", "w", "term-w", "c:/project")],
+                    vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})],
+                ),
+            ));
+        }
+        if request["method"] == "pane.process_info" {
+            return Ok(result(
+                request,
+                json!({"type":"pane_process_info","process_info":{"pane_id":request["params"]["pane_id"],
+                "shell_pid":10,"foreground_processes":[{"pid":10,"name":"pwsh.exe"}]}}),
+            ));
+        }
+        Ok(stop_reply(request))
+    });
+    let stop_request = stop_request(&fixture);
+    let transport = fixture.transport.clone();
+    let children = Arc::new(Children(AtomicUsize::new(0)));
+    let probe = fixture.probe.with_shell_children(children.clone());
+    assert!(
+        matches!(probe.reconcile(reconnect_input()), crate::ReconcileOutcome::Matched { foreground, .. }
+        if foreground.len() == 1 && foreground[0].pid == 20)
+    );
+    assert_eq!(probe.discover_panes(discovery_request()).unwrap().len(), 1);
+    let callback: Arc<crate::StopObserver> = Arc::new(|check, foreground| {
+        if check == crate::StopCheck::AfterInterrupt {
+            crate::StopLiveness::Exited
+        } else if foreground.len() == 1 && foreground[0].pid == 20 {
+            crate::StopLiveness::Alive
+        } else {
+            crate::StopLiveness::Unknown
+        }
+    });
+    let result = probe.stop_service(stop_request, callback);
+    assert_eq!(result.attempts, 1);
+    assert_eq!(result.fault, None);
+    assert!(children.0.load(Ordering::SeqCst) >= 3);
+    assert!(
+        !transport
+            .methods()
+            .iter()
+            .any(|method| method == "pane.close")
+    );
+}
+
+#[test]
 fn reconnect_distinguishes_gone_replacement_ambiguous_and_invalid_snapshot() {
     let workspace = vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})];
     for (scene, expected) in [

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use agent_proc_core::discovery::{
     CandidateEnumerator, ClassifiedCandidate, Discovery, DiscoveryResult, MatchCriterion,
-    ProjectPaths, observed_argv_fingerprint,
+    ProjectPaths, exact_argv_with_resolved_executable, observed_argv_fingerprint,
 };
 use agent_proc_core::error::{CoreError, ErrorCode};
 use agent_proc_core::evidence::{Evidence, MissingReason};
@@ -757,15 +757,18 @@ impl Coordinator {
         foreground: &[ForegroundProcess],
     ) -> Option<ProcessIdentity> {
         let cwd = self.paths.canonicalize(Path::new(&request.cwd)).ok()?;
+        let windows = cfg!(windows) && request.domain.0 == "local";
         let mut matches = foreground.iter().filter_map(|candidate| {
-            if candidate
-                .argv
-                .as_ref()
-                .is_some_and(|argv| argv != &request.argv)
-                || candidate.cwd.as_deref().is_some_and(|path| {
-                    self.paths.canonicalize(Path::new(path)).ok().as_deref() != Some(cwd.as_path())
-                })
-            {
+            if candidate.argv.as_ref().is_some_and(|argv| {
+                !exact_argv_with_resolved_executable(
+                    self.paths.as_ref(),
+                    &request.argv,
+                    argv,
+                    windows,
+                )
+            }) || candidate.cwd.as_deref().is_some_and(|path| {
+                self.paths.canonicalize(Path::new(path)).ok().as_deref() != Some(cwd.as_path())
+            }) {
                 return None;
             }
             let evidence = self.observer.observe(&request.domain, candidate.pid);
@@ -784,7 +787,12 @@ impl Coordinator {
                 return None;
             };
             if pid != candidate.pid
-                || argv != request.argv
+                || !exact_argv_with_resolved_executable(
+                    self.paths.as_ref(),
+                    &request.argv,
+                    &argv,
+                    windows,
+                )
                 || self.paths.canonicalize(Path::new(&path)).ok()? != cwd
             {
                 return None;
@@ -932,9 +940,22 @@ impl Coordinator {
                 return None;
             };
             if pid != candidate.pid
-                || fingerprint_argv(&argv, windows_domain(&record.summary.service_key))
-                    != record.argv_fingerprint
-                || candidate.argv.as_ref().is_some_and(|known| known != &argv)
+                || launch.argv_redacted.first().is_none_or(|program| {
+                    observed_argv_fingerprint(
+                        self.paths.as_ref(),
+                        program,
+                        &argv,
+                        windows_domain(&record.summary.service_key),
+                    ) != record.argv_fingerprint
+                })
+                || candidate.argv.as_ref().is_some_and(|known| {
+                    !exact_argv_with_resolved_executable(
+                        self.paths.as_ref(),
+                        known,
+                        &argv,
+                        windows_domain(&record.summary.service_key),
+                    )
+                })
                 || self.paths.canonicalize(Path::new(&path)).ok()? != cwd
                 || candidate.cwd.as_deref().is_some_and(|known| {
                     self.paths.canonicalize(Path::new(known)).ok().as_deref() != Some(cwd.as_path())
@@ -1054,7 +1075,9 @@ impl Coordinator {
                         );
                         alive = evidence.pid == Evidence::Present(identity.pid)
                             && matches!(&evidence.argv, Evidence::Present(argv)
-                                if fingerprint_argv(argv, windows_domain(&scope.service_key)) == record.argv_fingerprint)
+                                if launch.as_ref().and_then(|launch| launch.argv_redacted.first()).is_some_and(|program|
+                                    observed_argv_fingerprint(self.paths.as_ref(), program, argv,
+                                        windows_domain(&scope.service_key)) == record.argv_fingerprint))
                             && cwd_matches
                             && self
                                 .observer
