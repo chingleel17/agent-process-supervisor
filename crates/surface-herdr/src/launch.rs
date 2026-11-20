@@ -114,6 +114,7 @@ enum Phase {
     Preflight,
     Creating(PendingResource),
     Created(LaunchLocation),
+    WaitingForShell(LaunchLocation),
     Submitting(LaunchLocation),
     Submitted(LaunchLocation),
 }
@@ -135,6 +136,14 @@ fn failed(progress: &Mutex<Phase>, error: LaunchError) -> LaunchOutcome {
         Phase::Created(location) => LaunchOutcome::CreatedUnsubmitted {
             resource: (&location).into(),
             error,
+        },
+        Phase::WaitingForShell(location) => LaunchOutcome::CreatedUnsubmitted {
+            resource: (&location).into(),
+            error: if error == LaunchError::Probe(ProbeError::Timeout) {
+                LaunchError::ShellUnverified
+            } else {
+                error
+            },
         },
         Phase::Submitting(location) | Phase::Submitted(location) => {
             LaunchOutcome::SubmittedUnconfirmed { location, error }
@@ -480,6 +489,8 @@ fn launch_inner(
         {
             break pid;
         }
+        // 呼叫端若先碰到期限，仍能辨識是已收到回應但尚未驗證 shell。
+        set_phase(progress, Phase::WaitingForShell(location.clone()));
         clock.wait(
             deadline
                 .saturating_duration_since(clock.now())
@@ -489,6 +500,7 @@ fn launch_inner(
     if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
         return Err(LaunchError::ShellUnverified);
     }
+    set_phase(progress, Phase::Created(location.clone()));
     on_progress(HerdrPendingPhase::InputMaybeSubmitted, (&location).into())
         .map_err(|_| LaunchError::Persistence)?;
     set_phase(progress, Phase::Submitting(location.clone()));
@@ -679,9 +691,11 @@ fn process_info(
         ),
         _ => return Err(incompatible()),
     };
-    let rows = info["foreground_processes"]
-        .as_array()
-        .ok_or_else(incompatible)?;
+    // Herdr 省略空的前景清單；欄位若有出現，仍必須是陣列。
+    let rows = match info.get("foreground_processes") {
+        None => &[][..],
+        Some(value) => value.as_array().ok_or_else(incompatible)?.as_slice(),
+    };
     let foreground = rows
         .iter()
         .map(|row| {
@@ -787,6 +801,7 @@ mod tests {
         stall: Option<(&'static str, Arc<AtomicBool>)>,
         shell: bool,
         shell_after: usize,
+        process_replies: Vec<Value>,
         candidate: bool,
         candidate_after: usize,
     }
@@ -800,6 +815,7 @@ mod tests {
                 stall: None,
                 shell: true,
                 shell_after: 1,
+                process_replies: Vec::new(),
                 candidate: true,
                 candidate_after: 2,
             }
@@ -877,6 +893,9 @@ mod tests {
                     json!({"type":"pane_info", "pane":{"pane_id":format!("{workspace}:p2"),"workspace_id":workspace,"tab_id":format!("{workspace}:t1"),"terminal_id":"term-split"}})
                 }
                 "pane.send_input" => json!({"type":"ok"}),
+                "pane.process_info" if process_calls < scene.process_replies.len() => {
+                    scene.process_replies[process_calls].clone()
+                }
                 "pane.process_info" => {
                     let pane_id = request["params"]["pane_id"].clone();
                     if process_calls + 1 < scene.shell_after {
@@ -1196,6 +1215,82 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
+    }
+
+    #[test]
+    fn launch_replays_protocol_22_after_split_with_omitted_foreground() {
+        struct Children;
+        impl ShellChildSource for Children {
+            fn direct_children(
+                &self,
+                shell_pid: u32,
+            ) -> Result<Vec<ForegroundProcess>, ProbeError> {
+                assert_eq!(shell_pid, 75052);
+                Ok(vec![ForegroundProcess {
+                    pid: 20,
+                    name: "node.exe".into(),
+                    argv: None,
+                    argv0: None,
+                    cmdline: None,
+                    cwd: None,
+                }])
+            }
+        }
+
+        // 102 ms 的實機回應只遮罩路徑；前兩筆依鎖定版的序列化規則重建。
+        let capture: Value = serde_json::from_str(include_str!(
+            "fixtures/protocol-22-process-info-after-split.json"
+        ))
+        .unwrap();
+        let ready = &capture["result"];
+        let scene = |replies| Scene {
+            workspaces: vec![json!({"workspace_id":"w1","label":workspace_label("c:/work/app")})],
+            panes: vec![pane("w1:p1", "w1", "c:/work/app", false)],
+            process_replies: replies,
+            ..Default::default()
+        };
+        let harness = make_harness(scene(vec![
+            json!({"type":"pane_process_info","process_info":{"pane_id":"w1:p2"}}),
+            json!({"type":"pane_process_info","process_info":{"pane_id":"w1:p2","shell_pid":75052}}),
+            ready.clone(),
+            ready.clone(),
+        ]));
+        let probe = harness.probe.with_shell_children(Arc::new(Children));
+        let outcome = probe.launch(input(false));
+        assert!(
+            matches!(outcome, LaunchOutcome::Candidate { ref location, shell_pid: Some(75052), ref foreground }
+            if location.pane_id == "w1:p2" && foreground.len() == 1 && foreground[0].pid == 20),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            &harness.transport.methods()[5..],
+            [
+                "pane.split",
+                "pane.process_info",
+                "pane.process_info",
+                "pane.process_info",
+                "pane.send_input",
+                "pane.process_info"
+            ]
+        );
+        assert_eq!(
+            harness.transport.requests_for("pane.send_input")[0]["params"]["pane_id"],
+            "w1:p2"
+        );
+
+        for invalid in [Value::Null, json!({})] {
+            let mut reply = ready.clone();
+            reply["process_info"]["foreground_processes"] = invalid;
+            let harness = make_harness(scene(vec![reply, ready.clone()]));
+            assert!(matches!(
+                harness.probe.launch(input(false)),
+                LaunchOutcome::CreatedUnsubmitted {
+                    error: LaunchError::Probe(ProbeError::Incompatible),
+                    ..
+                }
+            ));
+            assert!(harness.transport.requests_for("pane.send_input").is_empty());
+        }
     }
 
     #[test]

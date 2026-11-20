@@ -1343,8 +1343,17 @@ fn herdr_partial_and_submitted_outcomes_persist_opaque_reference_without_retry()
         let mut request = fixture.request("partial-herdr");
         request.surface = SurfacePreference::Auto;
         request.herdr_target = HerdrTarget::Endpoint("private-endpoint".into());
+        request.argv.push("private-argv".into());
+        let expected = if submitted {
+            "identity_unverified"
+        } else {
+            "shell_unverified"
+        };
         assert!(
-            matches!(fixture.ensure(request.clone()), Response::Error {code:ErrorCode::IdentityUnverified, message, ..} if !message.contains("private-endpoint"))
+            matches!(fixture.ensure(request.clone()), Response::Error {code:ErrorCode::IdentityUnverified, message, ..}
+                if message.contains(expected) && message.contains("不可自動重試")
+                    && !message.contains("private-endpoint") && !message.contains("private-argv")
+                    && !message.contains(&request.cwd))
         );
         let stored = fixture
             .registry

@@ -491,7 +491,8 @@ impl Coordinator {
             let launch_deadline = Instant::now() + HERDR_LAUNCH_TIMEOUT;
             let outcome = self.placement.launch_herdr(&context, progress);
             if let Some(cause) = persistence_error.lock().map_err(lock_error)?.take() {
-                return Err(cause);
+                // 保留既有錯誤碼；資料庫原始訊息可能包含路徑，不向呼叫端回傳。
+                return Err(error(cause.code, herdr_reason(LaunchError::Persistence)));
             }
             match outcome {
                 LaunchOutcome::SafeFallback(reason)
@@ -510,22 +511,24 @@ impl Coordinator {
                 LaunchOutcome::SafeFallback(reason) => {
                     return Err(error(ErrorCode::SurfaceUnavailable, herdr_reason(reason)));
                 }
-                LaunchOutcome::CreatedUnsubmitted { .. } => {
-                    if self.registry.pending_for_key(key)?.is_none() {
-                        return Err(error(
-                            ErrorCode::IdentityUnverified,
-                            "Herdr 建立狀態未持久化",
-                        ));
-                    }
+                LaunchOutcome::CreatedUnsubmitted { error: reason, .. } => {
+                    let message = if self.registry.pending_for_key(key)?.is_some() {
+                        "Herdr pane 可能已建立，命令未確認提交；不可自動重試"
+                    } else {
+                        "Herdr 建立狀態未持久化；不可自動重試"
+                    };
                     return Err(error(
                         ErrorCode::IdentityUnverified,
-                        "Herdr pane 可能已建立，命令未確認提交；不可自動重試",
+                        format!("{message}（{}）", herdr_reason(reason)),
                     ));
                 }
-                LaunchOutcome::SubmittedUnconfirmed { .. } => {
+                LaunchOutcome::SubmittedUnconfirmed { error: reason, .. } => {
                     return Err(error(
                         ErrorCode::IdentityUnverified,
-                        "Herdr 命令可能已排入佇列，身分未驗證；不可自動重試",
+                        format!(
+                            "Herdr 命令可能已排入佇列，身分未驗證；不可自動重試（{}）",
+                            herdr_reason(reason)
+                        ),
                     ));
                 }
                 LaunchOutcome::Candidate {
