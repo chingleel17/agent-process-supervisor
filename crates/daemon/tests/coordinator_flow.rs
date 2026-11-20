@@ -293,6 +293,7 @@ struct FakeBackend {
     late_member: AtomicBool,
     post_stop_member_calls: AtomicUsize,
     herdr_evidence: Mutex<HashMap<u32, (Vec<String>, String)>>,
+    herdr_missing_reads: AtomicUsize,
 }
 
 impl ProcessBackend for FakeBackend {
@@ -474,6 +475,14 @@ impl ProcessObserver for Observer {
     fn observe(&self, domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
         let identity = self.inspect(domain, pid).unwrap();
         let herdr = self.0.herdr_evidence.lock().unwrap().get(&pid).cloned();
+        let missing = herdr.is_some()
+            && self
+                .0
+                .herdr_missing_reads
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
         ProcessEvidence {
             pid: Evidence::Present(pid),
             start_time: if self.0.unreadable_identity.load(Ordering::SeqCst)
@@ -487,11 +496,19 @@ impl ProcessObserver for Observer {
                     |identity| Evidence::Present(identity.start_time),
                 )
             },
-            argv: Evidence::Present(herdr.as_ref().map_or_else(
-                || vec!["vite".into(), "--token=private".into()],
-                |(argv, _)| argv.clone(),
-            )),
-            cwd: Evidence::Present(herdr.map_or_else(|| "/project".into(), |(_, cwd)| cwd)),
+            argv: if missing {
+                Evidence::Missing(MissingReason::AccessDenied)
+            } else {
+                Evidence::Present(herdr.as_ref().map_or_else(
+                    || vec!["vite".into(), "--token=private".into()],
+                    |(argv, _)| argv.clone(),
+                ))
+            },
+            cwd: if missing {
+                Evidence::Missing(MissingReason::AccessDenied)
+            } else {
+                Evidence::Present(herdr.map_or_else(|| "/project".into(), |(_, cwd)| cwd))
+            },
             listeners: Evidence::Present(Vec::new()),
         }
     }
@@ -1540,6 +1557,65 @@ fn herdr_candidate_requires_unique_os_identity_and_registry_failure_never_closes
         }
     ));
     assert_eq!(fixture.backend.terminations.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn herdr_candidate_waits_for_os_argv_and_cwd_within_one_launch_budget() {
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    fixture
+        .backend
+        .herdr_missing_reads
+        .store(2, Ordering::SeqCst);
+    let mut request = fixture.request("delayed-os-evidence");
+    request.surface = SurfacePreference::Herdr;
+    let started = Instant::now();
+    assert_eq!(
+        result(fixture.ensure(request)).result,
+        EnsureResult::Started
+    );
+    assert!(started.elapsed() < agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT);
+    assert_eq!(
+        fixture.backend.herdr_missing_reads.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .spawns
+            .load(Ordering::SeqCst),
+        1
+    );
+
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    fixture
+        .backend
+        .herdr_missing_reads
+        .store(1000, Ordering::SeqCst);
+    let mut request = fixture.request("never-readable-os-evidence");
+    request.surface = SurfacePreference::Herdr;
+    let started = Instant::now();
+    assert!(matches!(
+        fixture.ensure(request),
+        Response::Error {
+            code: ErrorCode::IdentityUnverified,
+            ..
+        }
+    ));
+    assert!(
+        started.elapsed()
+            < agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT + Duration::from_millis(250)
+    );
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .spawns
+            .load(Ordering::SeqCst),
+        1
+    );
 }
 
 #[cfg(windows)]

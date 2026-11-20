@@ -36,8 +36,8 @@ use agent_proc_core::types::{
 use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
 use crate::placement::{HerdrLaunchContext, Placement, PlacementEngine};
 use agent_proc_surface_herdr::{
-    ForegroundProcess, LaunchError, LaunchLocation, LaunchOutcome, PendingResource,
-    ReconcileOutcome, ReconcileRequest, WorkspaceIssue,
+    ForegroundProcess, HERDR_LAUNCH_TIMEOUT, LaunchError, LaunchLocation, LaunchOutcome,
+    PendingResource, ReconcileOutcome, ReconcileRequest, WorkspaceIssue,
 };
 
 #[path = "stop.rs"]
@@ -479,6 +479,9 @@ impl Coordinator {
                 }
                 Ok(())
             });
+            // 與 surface 的 3 秒 launch 共用保守上界；候選先於 OS argv/cwd 證據可讀時
+            // 只重做唯讀身分核對，不再提交 input，也不延長整體啟動期限。
+            let launch_deadline = Instant::now() + HERDR_LAUNCH_TIMEOUT;
             let outcome = self.placement.launch_herdr(&context, progress);
             if let Some(cause) = persistence_error.lock().map_err(lock_error)?.take() {
                 return Err(cause);
@@ -523,7 +526,21 @@ impl Coordinator {
                     foreground,
                     ..
                 } => {
-                    let Some(identity) = self.verify_herdr_candidate(request, &foreground) else {
+                    let identity = loop {
+                        if Instant::now() >= launch_deadline {
+                            break None;
+                        }
+                        if let Some(identity) = self.verify_herdr_candidate(request, &foreground)
+                            && Instant::now() < launch_deadline
+                        {
+                            break Some(identity);
+                        }
+                        thread::sleep(
+                            POLL_INTERVAL
+                                .min(launch_deadline.saturating_duration_since(Instant::now())),
+                        );
+                    };
+                    let Some(identity) = identity else {
                         return Err(error(
                             ErrorCode::IdentityUnverified,
                             "Herdr 前景程序身分不足或不唯一；不可自動重試",

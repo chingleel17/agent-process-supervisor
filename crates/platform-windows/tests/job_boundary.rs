@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::error::ErrorCode;
 use agent_proc_core::traits::{ProcessBackend, SpawnRequest, SpawnedProcess};
+use agent_proc_core::types::BoundaryReference;
 use agent_proc_core::types::{ExecutionDomain, ProcessStatus, ProjectId, ServiceKey};
 use agent_proc_platform_windows::job_backend::WindowsJobBackend;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -212,6 +213,71 @@ impl Drop for Case {
         self.owned.clear();
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn herdr_pane_readonly_tree_follows_owned_fixture_grandchildren_without_job_authority() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = PathBuf::from("target").join(format!("herdr-tree-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let request = SpawnRequest {
+        service_key: ServiceKey {
+            project: ProjectId(dir.to_string_lossy().into_owned()),
+            domain: ExecutionDomain("local".into()),
+            service_name: "owned-fixture".into(),
+        },
+        argv: vec![
+            fixture().to_string_lossy().into_owned(),
+            "--descendants".into(),
+            "2".into(),
+        ],
+        cwd: dir.to_string_lossy().into_owned(),
+        log_path: dir.join("output.log").to_string_lossy().into_owned(),
+    };
+    let process = backend(Duration::ZERO).spawn(&request).unwrap();
+    let mut case = Case {
+        dir,
+        process,
+        owned: Vec::new(),
+    };
+    case.capture(4);
+    let pane = BoundaryReference::HerdrPane {
+        scope_id: "scope-test".into(),
+    };
+    let inspected = backend(Duration::ZERO)
+        .members(&pane, &case.process.identity)
+        .unwrap();
+    let fixture_image = fixture().to_string_lossy().into_owned();
+    let service_members = inspected
+        .iter()
+        .filter(|member| {
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, member.pid) };
+            if handle.is_null() {
+                return false;
+            }
+            let path = image(handle);
+            unsafe { CloseHandle(handle) };
+            path.eq_ignore_ascii_case(&fixture_image)
+        })
+        .count();
+    assert_eq!(service_members, 3);
+    assert!(inspected.contains(&case.process.identity));
+    assert!(
+        inspected
+            .iter()
+            .all(|member| member.domain == case.process.identity.domain)
+    );
+    assert_eq!(
+        backend(Duration::ZERO)
+            .validate_stop(&pane, &case.process.identity)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidRequest
+    );
 }
 
 #[test]
