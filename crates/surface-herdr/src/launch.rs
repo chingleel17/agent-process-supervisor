@@ -268,7 +268,7 @@ fn launch_inner(
     if body["version"].as_str().is_none() || body["protocol"].as_u64().is_none() {
         return Err(incompatible());
     }
-    let _ = read_workspaces(&body["workspaces"])?;
+    let snapshot_workspaces = read_workspaces(&body["workspaces"])?;
     let _ = read_panes(&body["panes"])?;
     for key in ["tabs", "layouts", "agents"] {
         if !body[key].is_array() {
@@ -286,7 +286,13 @@ fn launch_inner(
         deadline,
     )?;
     expect_type(&workspaces, "workspace_list")?;
-    let workspaces = read_workspaces(&workspaces["workspaces"])?;
+    let mut workspaces = read_workspaces(&workspaces["workspaces"])?;
+    for workspace in &mut workspaces {
+        workspace.active_tab_id = snapshot_workspaces
+            .iter()
+            .find(|known| known.workspace_id == workspace.workspace_id)
+            .and_then(|known| known.active_tab_id.clone());
+    }
     let panes = exchange(
         transport,
         clock,
@@ -427,7 +433,7 @@ fn launch_inner(
             let target_tab = snapshot
                 .panes
                 .iter()
-                .find(|known| known.pane_id == target_pane_id)
+                .find(|known| known.pane_id == target_pane_id && known.workspace_id == workspace_id)
                 .ok_or_else(incompatible)?;
             if required_string(pane, "workspace_id")? != workspace_id
                 || required_string(pane, "pane_id")? == target_pane_id
@@ -452,22 +458,35 @@ fn launch_inner(
     set_phase(progress, Phase::Created(location.clone()));
     on_progress(HerdrPendingPhase::CreatedNoInput, (&location).into())
         .map_err(|_| LaunchError::Persistence)?;
-    let before = process_info(
-        transport,
-        clock,
-        &endpoint,
-        &location.pane_id,
-        "launch:preprocess",
-        deadline,
-    )?;
-    let shell_pid = before.shell_pid.ok_or(LaunchError::ShellUnverified)?;
-    if !before.foreground.iter().any(|process| {
-        process.pid == shell_pid
-            && matches!(
-                process.name.to_ascii_lowercase().as_str(),
-                "pwsh.exe" | "pwsh"
-            )
-    }) {
+    // 拓樸建立成功時 shell 可能尚未啟動；同一期限內只重查新 pane，不重做任何寫入。
+    let shell_pid = loop {
+        if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
+            return Err(LaunchError::ShellUnverified);
+        }
+        let before = process_info(
+            transport,
+            clock,
+            &endpoint,
+            &location.pane_id,
+            "launch:preprocess",
+            deadline,
+        )?;
+        if let Some(pid) = before.shell_pid
+            && before.foreground.iter().any(|process| {
+                process.pid == pid
+                    && (process.name.eq_ignore_ascii_case("pwsh.exe")
+                        || process.name.eq_ignore_ascii_case("pwsh"))
+            })
+        {
+            break pid;
+        }
+        clock.wait(
+            deadline
+                .saturating_duration_since(clock.now())
+                .min(PROCESS_POLL_INTERVAL),
+        );
+    };
+    if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
         return Err(LaunchError::ShellUnverified);
     }
     on_progress(HerdrPendingPhase::InputMaybeSubmitted, (&location).into())
@@ -578,6 +597,7 @@ fn read_workspaces(value: &Value) -> Result<Vec<WorkspaceInfo>, LaunchError> {
             Ok(WorkspaceInfo {
                 workspace_id,
                 label,
+                active_tab_id: optional_string(row, "active_tab_id")?,
             })
         })
         .collect()
@@ -766,6 +786,7 @@ mod tests {
         delays: Vec<(&'static str, u64)>,
         stall: Option<(&'static str, Arc<AtomicBool>)>,
         shell: bool,
+        shell_after: usize,
         candidate: bool,
         candidate_after: usize,
     }
@@ -778,6 +799,7 @@ mod tests {
                 delays: Vec::new(),
                 stall: None,
                 shell: true,
+                shell_after: 1,
                 candidate: true,
                 candidate_after: 2,
             }
@@ -857,6 +879,14 @@ mod tests {
                 "pane.send_input" => json!({"type":"ok"}),
                 "pane.process_info" => {
                     let pane_id = request["params"]["pane_id"].clone();
+                    if process_calls + 1 < scene.shell_after {
+                        let shell_pid = (process_calls != 0).then_some(10);
+                        let body = json!({"type":"pane_process_info", "process_info":{"pane_id":pane_id,"shell_pid":shell_pid,"foreground_processes":[]}});
+                        return Ok(
+                            format!("{}\n", json!({"id": request["id"], "result": body}))
+                                .into_bytes(),
+                        );
+                    }
                     let mut foreground = if scene.shell {
                         vec![json!({"pid":10,"name":"pwsh.exe"})]
                     } else {
@@ -1132,10 +1162,16 @@ mod tests {
         let scene = Scene {
             workspaces: vec![
                 json!({"workspace_id":"x","label":"other"}),
-                json!({"workspace_id":"y","label":label}),
+                json!({"workspace_id":"y","label":label,"active_tab_id":"y:t1"}),
             ],
             panes: vec![
                 pane("x:p1", "x", "c:/work/app", true),
+                pane("y:p3", "y", "c:/different", false),
+                {
+                    let mut other_tab = pane("y:p0", "y", "c:/different", false);
+                    other_tab["tab_id"] = json!("y:t2");
+                    other_tab
+                },
                 pane("y:p1", "y", "c:/different", false),
             ],
             ..Default::default()
@@ -1160,6 +1196,47 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
+    }
+
+    #[test]
+    fn launch_waits_for_shell_pid_and_foreground_before_single_input() {
+        for existing in [false, true] {
+            let mut scene = Scene {
+                shell_after: 3,
+                candidate_after: 4,
+                ..Default::default()
+            };
+            let new_pane = if existing {
+                scene
+                    .workspaces
+                    .push(json!({"workspace_id":"w","label":workspace_label("c:/work/app")}));
+                scene.panes.push(pane("w:p1", "w", "c:/work/app", false));
+                "w:p2"
+            } else {
+                "new:p1"
+            };
+            let harness = make_harness(scene);
+            assert!(
+                matches!(harness.probe.launch(input(!existing)), LaunchOutcome::Candidate { location, .. } if location.pane_id == new_pane)
+            );
+            assert_eq!(
+                &harness.transport.methods()[6..],
+                [
+                    "pane.process_info",
+                    "pane.process_info",
+                    "pane.process_info",
+                    "pane.send_input",
+                    "pane.process_info"
+                ]
+            );
+            assert!(
+                harness
+                    .transport
+                    .requests_for("pane.process_info")
+                    .iter()
+                    .all(|request| request["params"]["pane_id"] == new_pane)
+            );
+        }
     }
 
     #[test]
@@ -1281,6 +1358,10 @@ mod tests {
             matches!(outcome, LaunchOutcome::CreatedUnsubmitted {resource:PendingResource {pane_id:Some(ref id), ..}, error:LaunchError::ShellUnverified} if id == "new:p1")
         );
         assert!(harness.transport.requests_for("pane.send_input").is_empty());
+        assert_eq!(
+            harness.transport.requests_for("pane.process_info").len(),
+            120
+        );
     }
 
     #[test]

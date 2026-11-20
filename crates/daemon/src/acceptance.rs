@@ -342,11 +342,21 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
 
     fn reconcile(&self, mut request: ReconcileRequest) -> ReconcileOutcome {
         if request.surface.herdr_target.as_ref() != Some(&request.target) {
-            return ReconcileOutcome::Unreachable(ReadonlyError::Incompatible);
+            return ReconcileOutcome::Unreachable(ReadonlyError::InvalidReconcileTarget);
         }
         match self.target(&request.target) {
             Ok(target) => request.target = target,
-            Err(_) => return ReconcileOutcome::Unreachable(ReadonlyError::Incompatible),
+            // 本階段尚未查詢 snapshot；保留 session metadata 查詢的失敗原因。
+            Err(error) => {
+                return ReconcileOutcome::Unreachable(match error {
+                    ProbeError::Timeout => ReadonlyError::Timeout,
+                    ProbeError::PermissionDenied => ReadonlyError::PermissionDenied,
+                    ProbeError::Incompatible | ProbeError::InvalidResponse => {
+                        ReadonlyError::InvalidReconcileTarget
+                    }
+                    error => ReadonlyError::Transport(error),
+                });
+            }
         }
         self.probe.reconcile(request)
     }

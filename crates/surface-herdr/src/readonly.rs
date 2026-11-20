@@ -28,6 +28,9 @@ pub enum ReadonlyError {
     PermissionDenied,
     TerminalMismatch,
     Incompatible,
+    InvalidReconcileTarget,
+    InvalidReconcilePane,
+    InvalidReconcileProcessInfo,
     ResponseTooLarge,
     NotDedicatedPane,
     Workspace(WorkspaceIssue),
@@ -437,6 +440,7 @@ fn snapshot(body: &Value) -> Result<WorkspaceSnapshot, ReadonlyError> {
             }
             Ok(crate::selection::WorkspaceInfo {
                 workspace_id,
+                active_tab_id: optional_string(item, "active_tab_id")?,
                 label: item["label"]
                     .as_str()
                     .ok_or(ReadonlyError::Incompatible)?

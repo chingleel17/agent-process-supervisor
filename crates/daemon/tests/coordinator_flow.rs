@@ -3170,6 +3170,65 @@ fn matched_herdr(fixture: &Fixture, id: &ScopeId) -> ReconcileOutcome {
 }
 
 #[test]
+fn background_reconcile_and_inspect_only_audit_surface_transitions() {
+    use agent_proc_core::types::SurfaceStatus;
+    use agent_proc_surface_herdr::ReadonlyError;
+
+    let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
+    let id = test_herdr_scope(&fixture, "periodic");
+    let provider = fixture.herdr.as_ref().unwrap();
+    let details = || {
+        fixture
+            .registry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.scope_id == id && event.kind == "herdr_surface_changed")
+            .map(|event| event.details.clone())
+            .collect::<Vec<_>>()
+    };
+    for failure in [
+        ReadonlyError::InvalidReconcilePane,
+        ReadonlyError::InvalidReconcileProcessInfo,
+    ] {
+        *provider.reconcile_outcome.lock().unwrap() = Some(ReconcileOutcome::Unreachable(failure));
+        fixture.coordinator.reconcile_known().unwrap();
+        assert_eq!(
+            refresh_scope(&fixture, &id).surface_status,
+            SurfaceStatus::Unreachable
+        );
+    }
+    assert_eq!(details(), ["pane_get_invalid"]);
+
+    *provider.reconcile_outcome.lock().unwrap() = Some(matched_herdr(&fixture, &id));
+    assert_eq!(
+        refresh_scope(&fixture, &id).surface_status,
+        SurfaceStatus::Active
+    );
+    fixture.coordinator.reconcile_known().unwrap();
+
+    *provider.reconcile_outcome.lock().unwrap() =
+        Some(ReconcileOutcome::Unreachable(ReadonlyError::Incompatible));
+    fixture.coordinator.reconcile_known().unwrap();
+    fixture.coordinator.reconcile_known().unwrap();
+    assert_eq!(
+        details(),
+        ["pane_get_invalid", "surface_recovered", "snapshot_invalid"]
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .find(&id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::Running
+    );
+}
+
+#[test]
 fn herdr_disconnect_reconnect_terminal_change_and_external_exit_keep_independent_evidence() {
     let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
     let id = test_herdr_scope(&fixture, "reconnect");

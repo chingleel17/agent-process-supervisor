@@ -41,9 +41,15 @@ impl HerdrProbe {
         self.run_readonly_with_timeout(
             HERDR_RECONCILE_TIMEOUT,
             move |resolver, transport, clock, cwd_resolver, deadline| {
-                let endpoint = resolver
-                    .resolve(&input.target, deadline, clock)
-                    .map_err(map_probe_error)?;
+                let endpoint =
+                    resolver
+                        .resolve(&input.target, deadline, clock)
+                        .map_err(|error| {
+                            invalid_at(
+                                map_probe_error(error),
+                                ReadonlyError::InvalidReconcileTarget,
+                            )
+                        })?;
                 let result = exchange(
                     transport,
                     clock,
@@ -139,26 +145,29 @@ impl HerdrProbe {
                     deadline,
                 ) {
                     Err(ReadonlyError::PaneNotFound) => return Ok(ReconcileOutcome::Gone),
-                    result => result?,
+                    result => result
+                        .map_err(|error| invalid_at(error, ReadonlyError::InvalidReconcilePane))?,
                 };
                 if get["type"] != "pane_info" {
-                    return Err(ReadonlyError::Incompatible);
+                    return Err(ReadonlyError::InvalidReconcilePane);
                 }
                 let actual = &get["pane"];
-                if field(actual, "pane_id")? != pane.pane_id
-                    || field(actual, "workspace_id")? != pane.workspace_id
-                    || field(actual, "tab_id")? != pane.tab_id
+                let pane_field =
+                    |name| field(actual, name).map_err(|_| ReadonlyError::InvalidReconcilePane);
+                if pane_field("pane_id")? != pane.pane_id
+                    || pane_field("workspace_id")? != pane.workspace_id
+                    || pane_field("tab_id")? != pane.tab_id
                     || actual["focused"].as_bool().is_none()
                     || actual["revision"].as_u64().is_none()
                     || actual["agent_status"].as_str().is_none()
                 {
-                    return Err(ReadonlyError::Incompatible);
+                    return Err(ReadonlyError::InvalidReconcilePane);
                 }
-                if field(actual, "terminal_id")? != pane.terminal_id {
+                if pane_field("terminal_id")? != pane.terminal_id {
                     return if original.is_some() {
                         Ok(ReconcileOutcome::TerminalChanged)
                     } else {
-                        Err(ReadonlyError::Incompatible)
+                        Err(ReadonlyError::InvalidReconcilePane)
                     };
                 }
                 let process = exchange(
@@ -169,13 +178,15 @@ impl HerdrProbe {
                     "pane.process_info",
                     json!({"pane_id": pane.pane_id}),
                     deadline,
-                )?;
+                )
+                .map_err(|error| invalid_at(error, ReadonlyError::InvalidReconcileProcessInfo))?;
                 if process["type"] != "pane_process_info"
-                    || field(&process["process_info"], "pane_id")? != pane.pane_id
+                    || process["process_info"]["pane_id"].as_str() != Some(&pane.pane_id)
                 {
-                    return Err(ReadonlyError::Incompatible);
+                    return Err(ReadonlyError::InvalidReconcileProcessInfo);
                 }
-                let mut foreground = read_processes(&process["process_info"])?;
+                let mut foreground = read_processes(&process["process_info"])
+                    .map_err(|_| ReadonlyError::InvalidReconcileProcessInfo)?;
                 if foreground.is_empty()
                     && let Some(shell) = process["process_info"]["shell_pid"]
                         .as_u64()
@@ -199,6 +210,14 @@ impl HerdrProbe {
             },
         )
         .unwrap_or_else(ReconcileOutcome::Unreachable)
+    }
+}
+
+fn invalid_at(error: ReadonlyError, stage: ReadonlyError) -> ReadonlyError {
+    if error == ReadonlyError::Incompatible {
+        stage
+    } else {
+        error
     }
 }
 

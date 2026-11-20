@@ -212,6 +212,13 @@ impl Coordinator {
             let Some(mut record) = self.registry.find(&scope.scope_id)? else {
                 continue;
             };
+            // 列舉後、取得同鍵鎖前，scope 可能已被停止或結案。
+            if matches!(
+                record.summary.process_status,
+                ProcessStatus::ReleasedUnverified | ProcessStatus::Failed | ProcessStatus::Stopped
+            ) {
+                continue;
+            }
             if let Some(pending) = self.registry.pending_for_scope(&scope.scope_id)? {
                 if pending.phase.no_input_proven() {
                     continue;
@@ -880,6 +887,15 @@ impl Coordinator {
                     }
                     agent_proc_surface_herdr::ReadonlyError::Timeout => "snapshot_timeout",
                     agent_proc_surface_herdr::ReadonlyError::Incompatible => "snapshot_invalid",
+                    agent_proc_surface_herdr::ReadonlyError::InvalidReconcileTarget => {
+                        "target_invalid"
+                    }
+                    agent_proc_surface_herdr::ReadonlyError::InvalidReconcilePane => {
+                        "pane_get_invalid"
+                    }
+                    agent_proc_surface_herdr::ReadonlyError::InvalidReconcileProcessInfo => {
+                        "process_info_invalid"
+                    }
                     _ => "surface_unreachable",
                 })
             }
@@ -894,13 +910,11 @@ impl Coordinator {
             details: "OS 已證實原服務結束".into(),
         })
         .or_else(|| {
-            (previous_surface != record.summary.surface_status && reason.is_some()).then(|| {
-                ScopeEvent {
-                    scope_id: record.summary.scope_id.clone(),
-                    kind: "herdr_surface_changed".into(),
-                    source: "daemon".into(),
-                    details: reason.unwrap_or_default().into(),
-                }
+            (previous_surface != record.summary.surface_status).then(|| ScopeEvent {
+                scope_id: record.summary.scope_id.clone(),
+                kind: "herdr_surface_changed".into(),
+                source: "daemon".into(),
+                details: reason.unwrap_or("surface_recovered").into(),
             })
         });
         if record.summary.surface_status != SurfaceStatus::Active {
@@ -919,7 +933,7 @@ impl Coordinator {
     fn surface_reconcile(&self, record: &ScopeRecord, launch: &ScopeLaunch) -> ReconcileOutcome {
         let Some(target) = launch.surface.herdr_target.clone() else {
             return ReconcileOutcome::Unreachable(
-                agent_proc_surface_herdr::ReadonlyError::Incompatible,
+                agent_proc_surface_herdr::ReadonlyError::InvalidReconcileTarget,
             );
         };
         self.placement.reconcile(ReconcileRequest {

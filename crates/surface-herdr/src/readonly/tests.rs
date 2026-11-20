@@ -262,6 +262,62 @@ fn reconnect_snapshot_proves_membership_and_never_writes() {
 }
 
 #[test]
+fn protocol_22_acceptance_snapshot_and_followup_validation_are_distinct() {
+    // 6.7 第二輪 G-snapshot-raw.json；僅遮罩路徑／標題，後續回應依回報結構合成。
+    let capture: Value =
+        serde_json::from_str(include_str!("fixtures/protocol-22-restarted-snapshot.json")).unwrap();
+    let snapshot = &capture["result"];
+    for fault in [
+        None,
+        Some("session.snapshot"),
+        Some("pane.get"),
+        Some("pane.process_info"),
+    ] {
+        let scene = snapshot.clone();
+        let transport = harness(0, 0, move |_, request| {
+            let method = request["method"].as_str().unwrap();
+            let mut reply = match method {
+                "session.snapshot" => scene.clone(),
+                "pane.get" => json!({"type":"pane_info","pane":scene["snapshot"]["panes"][1]}),
+                "pane.process_info" => json!({"type":"pane_process_info","process_info":{
+                    "pane_id":"w2:p1","shell_pid":10,"foreground_process_group_id":null,
+                    "foreground_processes":[{"pid":10,"name":"pwsh.exe","argv":["pwsh.exe"],"argv0":"pwsh.exe","cmdline":"pwsh.exe","cwd":"D:/fixture/project"}]
+                }}),
+                _ => panic!("未預期的方法：{method}"),
+            };
+            if fault == Some(method) {
+                match method {
+                    "session.snapshot" => {
+                        reply["snapshot"]["tabs"][1]["workspace_id"] = json!("w1")
+                    }
+                    "pane.get" => reply["pane"]["tab_id"] = json!("w1:t1"),
+                    _ => reply["process_info"]["pane_id"] = json!("w1:p1"),
+                }
+            }
+            Ok(result(request, reply))
+        });
+        let mut input = reconnect_input();
+        input.surface.workspace_id = Some("w2".into());
+        input.surface.tab_id = Some("w2:t1".into());
+        input.surface.pane_id = Some("w2:p1".into());
+        input.surface.terminal_id = Some("term_6609e9f0072812".into());
+        let outcome = transport.probe.reconcile(input);
+        let expected = match fault {
+            None => {
+                assert!(
+                    matches!(outcome, crate::ReconcileOutcome::Matched { location, .. } if location.pane_id == "w2:p1")
+                );
+                continue;
+            }
+            Some("session.snapshot") => ReadonlyError::Incompatible,
+            Some("pane.get") => ReadonlyError::InvalidReconcilePane,
+            _ => ReadonlyError::InvalidReconcileProcessInfo,
+        };
+        assert_eq!(outcome, crate::ReconcileOutcome::Unreachable(expected));
+    }
+}
+
+#[test]
 fn shell_only_snapshot_uses_direct_children_for_reconcile_discovery_and_stop() {
     struct Children(AtomicUsize);
     impl crate::ShellChildSource for Children {
