@@ -827,7 +827,8 @@ impl HerdrPlacementProvider for TestHerdr {
                     Some((HerdrPendingPhase::CreateMaybeSubmitted, resource.clone()))
                 }
                 LaunchOutcome::SubmittedUnconfirmed { location, .. }
-                | LaunchOutcome::Candidate { location, .. } => Some((
+                | LaunchOutcome::Candidate { location, .. }
+                | LaunchOutcome::Confirmed { location, .. } => Some((
                     HerdrPendingPhase::InputMaybeSubmitted,
                     PendingResource::from(location),
                 )),
@@ -1569,12 +1570,12 @@ fn herdr_candidate_requires_unique_os_identity_and_registry_failure_never_closes
 }
 
 #[test]
-fn herdr_candidate_waits_for_os_argv_and_cwd_within_one_launch_budget() {
+fn herdr_candidate_has_a_separate_os_identity_budget() {
     let fixture = Fixture::with_test_herdr(Duration::from_secs(2), Some(true));
     fixture
         .backend
         .herdr_missing_reads
-        .store(2, Ordering::SeqCst);
+        .store(132, Ordering::SeqCst);
     let mut request = fixture.request("delayed-os-evidence");
     request.surface = SurfacePreference::Herdr;
     let started = Instant::now();
@@ -1582,7 +1583,8 @@ fn herdr_candidate_waits_for_os_argv_and_cwd_within_one_launch_budget() {
         result(fixture.ensure(request)).result,
         EnsureResult::Started
     );
-    assert!(started.elapsed() < agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT);
+    assert!(started.elapsed() > agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT);
+    assert!(started.elapsed() < agent_proc_surface_herdr::HERDR_IDENTITY_CONFIRM_TIMEOUT);
     assert_eq!(
         fixture.backend.herdr_missing_reads.load(Ordering::SeqCst),
         0
@@ -1612,9 +1614,12 @@ fn herdr_candidate_waits_for_os_argv_and_cwd_within_one_launch_budget() {
             ..
         }
     ));
+    assert!(started.elapsed() >= agent_proc_surface_herdr::HERDR_IDENTITY_CONFIRM_TIMEOUT);
     assert!(
         started.elapsed()
-            < agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT + Duration::from_millis(250)
+            < agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT
+                + agent_proc_surface_herdr::HERDR_IDENTITY_CONFIRM_TIMEOUT
+                + Duration::from_millis(250)
     );
     assert_eq!(
         fixture

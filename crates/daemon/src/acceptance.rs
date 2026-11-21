@@ -267,18 +267,22 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
             Ok(target) => target,
             Err(error) => return LaunchOutcome::SafeFallback(LaunchError::Probe(error)),
         };
-        self.probe.launch_with_progress(
-            LaunchRequest {
-                target,
-                project_id: context.project.0.clone(),
-                cwd: context.cwd.clone(),
-                create_workspace: context.create_workspace,
-                shell: ACCEPTANCE_SHELL.into(),
-                argv: context.argv.clone(),
-                windows: cfg!(windows),
-            },
-            progress,
-        )
+        let request = LaunchRequest {
+            target,
+            project_id: context.project.0.clone(),
+            cwd: context.cwd.clone(),
+            create_workspace: context.create_workspace,
+            shell: ACCEPTANCE_SHELL.into(),
+            argv: context.argv.clone(),
+            windows: cfg!(windows),
+        };
+        match &context.confirmation {
+            Some((deadline, verify)) => {
+                self.probe
+                    .launch_confirmed(request, progress, *deadline, verify.clone())
+            }
+            None => self.probe.launch_with_progress(request, progress),
+        }
     }
 
     fn read_pane(
@@ -648,6 +652,7 @@ mod tests {
 
     fn context(target: HerdrTarget) -> HerdrLaunchContext {
         HerdrLaunchContext {
+            confirmation: None,
             target,
             project: ProjectId("c:/work/app".into()),
             create_workspace: true,

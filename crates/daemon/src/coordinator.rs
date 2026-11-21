@@ -36,8 +36,9 @@ use agent_proc_core::types::{
 use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
 use crate::placement::{HerdrLaunchContext, Placement, PlacementEngine};
 use agent_proc_surface_herdr::{
-    ForegroundProcess, HERDR_LAUNCH_TIMEOUT, LaunchError, LaunchLocation, LaunchOutcome,
-    PendingResource, ReconcileOutcome, ReconcileRequest, WorkspaceIssue,
+    ForegroundProcess, HERDR_IDENTITY_CONFIRM_TIMEOUT, HERDR_LAUNCH_TIMEOUT, LaunchError,
+    LaunchLocation, LaunchOutcome, PendingResource, ReconcileOutcome, ReconcileRequest,
+    WorkspaceIssue,
 };
 
 #[path = "stop.rs"]
@@ -458,7 +459,22 @@ impl Coordinator {
     ) -> Result<Response, CoreError> {
         let mut scope = self.new_summary(key, request, Ownership::Managed);
         let herdr = if placement.kind == SurfaceKind::Herdr {
+            let launch_deadline = Instant::now() + HERDR_LAUNCH_TIMEOUT;
+            let observer = Arc::clone(&self.observer);
+            let paths = Arc::clone(&self.paths);
+            let verification_request = request.clone();
             let context = HerdrLaunchContext {
+                confirmation: Some((
+                    launch_deadline,
+                    Arc::new(move |foreground| {
+                        Self::verify_herdr_candidate(
+                            observer.as_ref(),
+                            paths.as_ref(),
+                            &verification_request,
+                            foreground,
+                        )
+                    }),
+                )),
                 target: request.herdr_target.clone(),
                 project: request.project.clone(),
                 create_workspace: request.create_workspace,
@@ -486,9 +502,6 @@ impl Coordinator {
                 }
                 Ok(())
             });
-            // 與 surface 的 3 秒 launch 共用保守上界；候選先於 OS argv/cwd 證據可讀時
-            // 只重做唯讀身分核對，不再提交 input，也不延長整體啟動期限。
-            let launch_deadline = Instant::now() + HERDR_LAUNCH_TIMEOUT;
             let outcome = self.placement.launch_herdr(&context, progress);
             if let Some(cause) = persistence_error.lock().map_err(lock_error)?.take() {
                 // 保留既有錯誤碼；資料庫原始訊息可能包含路徑，不向呼叫端回傳。
@@ -531,23 +544,31 @@ impl Coordinator {
                         ),
                     ));
                 }
+                LaunchOutcome::Confirmed { location, identity } => Some((location, identity)),
                 LaunchOutcome::Candidate {
                     location,
                     foreground,
                     ..
                 } => {
+                    // 僅提供候選的測試介接仍須重驗 OS，不將候選視為已確認身分。
+                    let confirm_until =
+                        Instant::now().min(launch_deadline) + HERDR_IDENTITY_CONFIRM_TIMEOUT;
                     let identity = loop {
-                        if Instant::now() >= launch_deadline {
+                        if Instant::now() >= confirm_until {
                             break None;
                         }
-                        if let Some(identity) = self.verify_herdr_candidate(request, &foreground)
-                            && Instant::now() < launch_deadline
+                        if let Some(identity) = Self::verify_herdr_candidate(
+                            self.observer.as_ref(),
+                            self.paths.as_ref(),
+                            request,
+                            &foreground,
+                        ) && Instant::now() < confirm_until
                         {
                             break Some(identity);
                         }
                         thread::sleep(
                             POLL_INTERVAL
-                                .min(launch_deadline.saturating_duration_since(Instant::now())),
+                                .min(confirm_until.saturating_duration_since(Instant::now())),
                         );
                     };
                     let Some(identity) = identity else {
@@ -779,26 +800,22 @@ impl Coordinator {
     }
 
     fn verify_herdr_candidate(
-        &self,
+        observer: &dyn ProcessObserver,
+        paths: &dyn ProjectPaths,
         request: &EnsureRequest,
         foreground: &[ForegroundProcess],
     ) -> Option<ProcessIdentity> {
-        let cwd = self.paths.canonicalize(Path::new(&request.cwd)).ok()?;
+        let cwd = paths.canonicalize(Path::new(&request.cwd)).ok()?;
         let windows = cfg!(windows) && request.domain.0 == "local";
         let mut matches = foreground.iter().filter_map(|candidate| {
             if candidate.argv.as_ref().is_some_and(|argv| {
-                !exact_argv_with_resolved_executable(
-                    self.paths.as_ref(),
-                    &request.argv,
-                    argv,
-                    windows,
-                )
+                !exact_argv_with_resolved_executable(paths, &request.argv, argv, windows)
             }) || candidate.cwd.as_deref().is_some_and(|path| {
-                self.paths.canonicalize(Path::new(path)).ok().as_deref() != Some(cwd.as_path())
+                paths.canonicalize(Path::new(path)).ok().as_deref() != Some(cwd.as_path())
             }) {
                 return None;
             }
-            let evidence = self.observer.observe(&request.domain, candidate.pid);
+            let evidence = observer.observe(&request.domain, candidate.pid);
             let (
                 Evidence::Present(pid),
                 Evidence::Present(start_time),
@@ -814,13 +831,8 @@ impl Coordinator {
                 return None;
             };
             if pid != candidate.pid
-                || !exact_argv_with_resolved_executable(
-                    self.paths.as_ref(),
-                    &request.argv,
-                    &argv,
-                    windows,
-                )
-                || self.paths.canonicalize(Path::new(&path)).ok()? != cwd
+                || !exact_argv_with_resolved_executable(paths, &request.argv, &argv, windows)
+                || paths.canonicalize(Path::new(&path)).ok()? != cwd
             {
                 return None;
             }
@@ -829,7 +841,7 @@ impl Coordinator {
                 pid,
                 start_time,
             };
-            (self.observer.inspect(&request.domain, pid).ok()? == Some(identity.clone()))
+            (observer.inspect(&request.domain, pid).ok()? == Some(identity.clone()))
                 .then_some(identity)
         });
         let first = matches.next()?;

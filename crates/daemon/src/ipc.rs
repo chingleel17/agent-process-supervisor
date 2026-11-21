@@ -179,10 +179,20 @@ pub fn call(endpoint: &Endpoint, version: u32, request: Request) -> io::Result<R
     let timeout = if matches!(request, Request::Stop(_)) {
         // 同鍵等待最多 10 秒；平台 grace 與清理複驗亦有各自的有界等待。
         Duration::from_secs(30)
-    } else if matches!(request, Request::Ensure(_)) {
+    } else if let Request::Ensure(ensure) = &request {
+        use agent_proc_core::protocol::SurfacePreference;
+        let herdr = match ensure.surface {
+            SurfacePreference::Managed => Duration::ZERO,
+            SurfacePreference::Auto if ensure.ci => Duration::ZERO,
+            _ => {
+                agent_proc_surface_herdr::HERDR_LAUNCH_TIMEOUT
+                    + agent_proc_surface_herdr::HERDR_IDENTITY_CONFIRM_TIMEOUT
+            }
+        };
         Duration::from_millis(agent_proc_core::protocol::DEFAULT_READINESS_TIMEOUT_MS)
             + IO_TIMEOUT
             + Duration::from_secs(2)
+            + herdr
     } else {
         IO_TIMEOUT + Duration::from_millis(500)
     };

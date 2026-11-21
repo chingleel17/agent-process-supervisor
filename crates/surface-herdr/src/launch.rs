@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_proc_core::protocol::HerdrTarget;
-use agent_proc_core::types::HerdrPendingPhase;
+use agent_proc_core::types::{HerdrPendingPhase, ProcessIdentity};
 use serde_json::{Value, json};
 
 use crate::selection::{
@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub const HERDR_LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+pub const HERDR_IDENTITY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct LaunchRequest {
@@ -45,6 +46,9 @@ pub enum LaunchError {
 /// 每個可能產生副作用的請求前，呼叫端先完成持久交易。
 pub type LaunchProgress =
     dyn Fn(HerdrPendingPhase, PendingResource) -> Result<(), ()> + Send + Sync;
+
+/// 只讀取 OS 證據，回傳唯一符合啟動請求的程序身分。
+pub type LaunchVerifier = dyn Fn(&[ForegroundProcess]) -> Option<ProcessIdentity> + Send + Sync;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PendingResource {
@@ -107,6 +111,10 @@ pub enum LaunchOutcome {
         shell_pid: Option<u32>,
         foreground: Vec<ForegroundProcess>,
     },
+    Confirmed {
+        location: LaunchLocation,
+        identity: ProcessIdentity,
+    },
 }
 
 #[derive(Clone)]
@@ -117,6 +125,7 @@ enum Phase {
     WaitingForShell(LaunchLocation),
     Submitting(LaunchLocation),
     Submitted(LaunchLocation),
+    Confirming(LaunchLocation, Instant),
 }
 
 fn set_phase(progress: &Mutex<Phase>, next: Phase) {
@@ -148,6 +157,7 @@ fn failed(progress: &Mutex<Phase>, error: LaunchError) -> LaunchOutcome {
         Phase::Submitting(location) | Phase::Submitted(location) => {
             LaunchOutcome::SubmittedUnconfirmed { location, error }
         }
+        Phase::Confirming(location, _) => LaunchOutcome::SubmittedUnconfirmed { location, error },
     }
 }
 
@@ -162,6 +172,25 @@ impl HerdrProbe {
         request: LaunchRequest,
         on_progress: Arc<LaunchProgress>,
     ) -> LaunchOutcome {
+        self.launch_impl(request, on_progress, None)
+    }
+
+    pub fn launch_confirmed(
+        &self,
+        request: LaunchRequest,
+        on_progress: Arc<LaunchProgress>,
+        launch_deadline: Instant,
+        verify: Arc<LaunchVerifier>,
+    ) -> LaunchOutcome {
+        self.launch_impl(request, on_progress, Some((launch_deadline, verify)))
+    }
+
+    fn launch_impl(
+        &self,
+        request: LaunchRequest,
+        on_progress: Arc<LaunchProgress>,
+        confirmation: Option<(Instant, Arc<LaunchVerifier>)>,
+    ) -> LaunchOutcome {
         let mut pending = match self.pending.lock() {
             Ok(pending) => pending,
             Err(_) => return LaunchOutcome::SafeFallback(LaunchError::Probe(ProbeError::Busy)),
@@ -173,8 +202,13 @@ impl HerdrProbe {
             return LaunchOutcome::SafeFallback(LaunchError::Probe(ProbeError::Busy));
         }
         let started = self.clock.now();
-        let deadline = started + HERDR_LAUNCH_TIMEOUT;
-        let probe_deadline = started + HERDR_PROBE_TIMEOUT;
+        let deadline = confirmation
+            .as_ref()
+            .map_or(started + HERDR_LAUNCH_TIMEOUT, |(limit, _)| {
+                (*limit).min(started + HERDR_LAUNCH_TIMEOUT)
+            });
+        let probe_deadline = (started + HERDR_PROBE_TIMEOUT).min(deadline);
+        let confirms_identity = confirmation.is_some();
         let (sender, receiver) = mpsc::channel();
         let resolver = Arc::clone(&self.resolver);
         let transport = Arc::clone(&self.transport);
@@ -202,6 +236,7 @@ impl HerdrProbe {
                     &worker_progress,
                     &worker_callback,
                     &worker_cancelled,
+                    confirmation.as_ref().map(|(_, verify)| verify.as_ref()),
                 )
             }))
             .unwrap_or(Err(LaunchError::Probe(ProbeError::Io)));
@@ -212,12 +247,23 @@ impl HerdrProbe {
         *pending = Some(done);
         drop(pending);
         loop {
-            let remaining = deadline.saturating_duration_since(self.clock.now());
+            let (wait_until, timeout_error) = match &*progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                Phase::Confirming(_, until) => (*until, LaunchError::IdentityUnverified),
+                Phase::Submitting(_) if confirms_identity => (
+                    deadline + HERDR_IDENTITY_CONFIRM_TIMEOUT,
+                    LaunchError::IdentityUnverified,
+                ),
+                _ => (deadline, LaunchError::Probe(ProbeError::Timeout)),
+            };
+            let remaining = wait_until.saturating_duration_since(self.clock.now());
             if remaining.is_zero() {
                 cancelled.store(true, Ordering::Release);
-                return receiver.try_recv().unwrap_or_else(|_| {
-                    failed(&progress, LaunchError::Probe(ProbeError::Timeout))
-                });
+                return receiver
+                    .try_recv()
+                    .unwrap_or_else(|_| failed(&progress, timeout_error));
             }
             match receiver.recv_timeout(remaining.min(Duration::from_millis(5))) {
                 Ok(result) => return result,
@@ -243,6 +289,7 @@ fn launch_inner(
     progress: &Mutex<Phase>,
     on_progress: &Arc<LaunchProgress>,
     cancelled: &AtomicBool,
+    verify: Option<&LaunchVerifier>,
 ) -> Result<LaunchOutcome, LaunchError> {
     if !input.windows {
         return Err(LaunchError::UnsupportedCommand);
@@ -503,10 +550,10 @@ fn launch_inner(
     set_phase(progress, Phase::Created(location.clone()));
     on_progress(HerdrPendingPhase::InputMaybeSubmitted, (&location).into())
         .map_err(|_| LaunchError::Persistence)?;
-    set_phase(progress, Phase::Submitting(location.clone()));
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
         return Err(LaunchError::Probe(ProbeError::Timeout));
     }
+    set_phase(progress, Phase::Submitting(location.clone()));
     let submitted = exchange(
         transport,
         clock,
@@ -515,8 +562,52 @@ fn launch_inner(
         "pane.send_input",
         json!({"pane_id": location.pane_id, "text": command, "keys": ["enter"]}),
         deadline,
-    )?;
-    expect_type(&submitted, "ok")?;
+    )
+    .and_then(|result| expect_type(&result, "ok"));
+    if let Some(verify) = verify {
+        // 即使提交回應遺失，命令仍可能已執行；從此只做唯讀身分核對。
+        let confirm_until = clock.now().min(deadline) + HERDR_IDENTITY_CONFIRM_TIMEOUT;
+        set_phase(progress, Phase::Confirming(location.clone(), confirm_until));
+        while !cancelled.load(Ordering::Acquire) && clock.now() < confirm_until {
+            let read_until = (clock.now() + HERDR_PROBE_TIMEOUT).min(confirm_until);
+            if let Ok(info) = process_info(
+                transport,
+                clock,
+                &endpoint,
+                &location.pane_id,
+                "launch:confirm",
+                read_until,
+            ) {
+                if info.shell_pid.is_some_and(|pid| pid != shell_pid) {
+                    return Err(LaunchError::IdentityUnverified);
+                }
+                if info.shell_pid == Some(shell_pid) {
+                    let mut foreground: Vec<_> = info
+                        .foreground
+                        .into_iter()
+                        .filter(|p| p.pid != shell_pid)
+                        .collect();
+                    if foreground.is_empty() {
+                        foreground = children.direct_children(shell_pid).unwrap_or_default();
+                    }
+                    if !foreground.is_empty()
+                        && clock.now() < confirm_until
+                        && let Some(identity) = verify(&foreground)
+                        && clock.now() < confirm_until
+                    {
+                        return Ok(LaunchOutcome::Confirmed { location, identity });
+                    }
+                }
+            }
+            clock.wait(
+                confirm_until
+                    .saturating_duration_since(clock.now())
+                    .min(PROCESS_POLL_INTERVAL),
+            );
+        }
+        return Err(LaunchError::IdentityUnverified);
+    }
+    submitted?;
     set_phase(progress, Phase::Submitted(location.clone()));
     loop {
         if clock.now() >= deadline {
@@ -1290,6 +1381,69 @@ mod tests {
                 }
             ));
             assert!(harness.transport.requests_for("pane.send_input").is_empty());
+        }
+    }
+
+    #[test]
+    fn confirmed_launch_only_reads_after_input_and_caps_the_two_deadlines() {
+        use agent_proc_core::types::ExecutionDomain;
+        for (lost_ack, ready_after) in [(false, 4_000), (true, 4_000), (false, 10_001)] {
+            let harness = make_harness(Scene {
+                delays: vec![("pane.send_input", 2_990)],
+                fail: lost_ack
+                    .then_some(("pane.send_input", Failure::Transport(ProbeError::Timeout))),
+                ..Default::default()
+            });
+            let clock = Arc::clone(&harness.transport.clock);
+            let started = clock.now();
+            let verify = Arc::new(move |candidates: &[ForegroundProcess]| {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].pid, 20);
+                (clock.now() >= started + Duration::from_millis(2_990 + ready_after)).then(|| {
+                    ProcessIdentity {
+                        domain: ExecutionDomain("local".into()),
+                        pid: 20,
+                        start_time: 1,
+                    }
+                })
+            });
+            let outcome = harness.probe.launch_confirmed(
+                input(true),
+                Arc::new(|_, _| Ok(())),
+                started + HERDR_LAUNCH_TIMEOUT,
+                verify,
+            );
+            let elapsed = harness.transport.clock.now() - started;
+            if ready_after < 10_000 {
+                assert!(
+                    matches!(outcome, LaunchOutcome::Confirmed { identity, .. } if identity.pid == 20)
+                );
+                assert!(elapsed >= Duration::from_millis(2_990 + ready_after));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    LaunchOutcome::SubmittedUnconfirmed {
+                        error: LaunchError::IdentityUnverified,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    elapsed,
+                    Duration::from_millis(2_990) + HERDR_IDENTITY_CONFIRM_TIMEOUT
+                );
+            }
+            assert!(elapsed <= HERDR_LAUNCH_TIMEOUT + HERDR_IDENTITY_CONFIRM_TIMEOUT);
+            let methods = harness.transport.methods();
+            let index = methods
+                .iter()
+                .position(|method| method == "pane.send_input")
+                .unwrap();
+            assert!(!methods[index + 1..].is_empty());
+            assert!(
+                methods[index + 1..]
+                    .iter()
+                    .all(|method| method == "pane.process_info")
+            );
         }
     }
 
