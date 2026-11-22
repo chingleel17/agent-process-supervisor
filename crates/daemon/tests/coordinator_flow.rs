@@ -2939,14 +2939,19 @@ fn stoppable_herdr_fixture(name: &str) -> (Fixture, ScopeId) {
 
 #[test]
 fn herdr_stop_preview_is_readonly_and_stoppable_is_transient() {
+    use agent_proc_core::types::SurfaceStatus;
     let (fixture, id) = stoppable_herdr_fixture("herdr-preview");
     let provider = fixture.herdr.as_ref().unwrap();
+    let mut scope = fixture.registry.find(&id).unwrap().unwrap().summary;
+    scope.surface_status = SurfaceStatus::Unreachable;
+    fixture.registry.save(&scope).unwrap();
     let events = fixture.registry.events.lock().unwrap().len();
     let preview = fixture.stop(&id, true);
     assert_eq!(preview.cleanup.attempts, 0);
     assert_eq!(preview.error, None);
     assert_eq!(preview.pane_candidate.as_deref(), Some("pane-test"));
     assert!(preview.scope.stoppable());
+    assert_eq!(preview.scope.surface_status, SurfaceStatus::Active);
     assert_eq!(serde_json::to_value(&preview).unwrap()["stoppable"], true);
     assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.registry.events.lock().unwrap().len(), events);
@@ -3077,6 +3082,7 @@ fn herdr_stop_identity_races_and_policy_reject_without_close_or_backend_kill() {
             let mut scope = fixture.registry.find(&id).unwrap().unwrap().summary;
             scope.surface_status = agent_proc_core::types::SurfaceStatus::Unreachable;
             fixture.registry.save(&scope).unwrap();
+            *provider.stop_scenario.lock().unwrap() = StopScenario::Unreachable;
         } else {
             *provider.stop_scenario.lock().unwrap() = StopScenario::Unreachable;
         }

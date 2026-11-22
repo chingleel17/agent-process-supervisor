@@ -52,13 +52,11 @@ impl Coordinator {
                 "外部服務沒有 Herdr 停止授權",
             ));
         }
-        if scope.surface_status == SurfaceStatus::Unreachable {
-            return Err(denied(
-                ErrorCode::SurfaceUnreachable,
-                "Herdr surface 無法即時核對",
-            ));
-        }
-        if scope.surface_status != SurfaceStatus::Active {
+        // 暫時失聯是快取狀態；停止仍以本次 15 秒期限內的即時核對為準。
+        if !matches!(
+            scope.surface_status,
+            SurfaceStatus::Active | SurfaceStatus::Unreachable
+        ) {
             return Err(denied(ErrorCode::IdentityUnverified, "原 pane 已失去對應"));
         }
         let surface = &launch.surface;
@@ -260,7 +258,11 @@ impl Coordinator {
             report.unstoppable_reason = Some(stop_fault_message(fault).into());
         }
         if outcome.attempts == 0 || request.dry_run {
-            report.scope.herdr_stop_verified = outcome.fault.is_none();
+            report.scope.herdr_stop_verified =
+                request.dry_run && outcome.attempts == 0 && outcome.fault.is_none();
+            if report.scope.herdr_stop_verified {
+                report.scope.surface_status = SurfaceStatus::Active;
+            }
             if let Some(fault) = outcome.fault {
                 return Ok(herdr_denied(
                     report,

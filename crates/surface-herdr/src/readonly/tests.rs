@@ -594,12 +594,18 @@ fn reconnect_errors_and_cumulative_deadline_do_not_claim_pane() {
             ),
         }
     }
-    let fixture = harness(200, 160, |_, request| Ok(standard(0, request)));
+    let fixture = harness(300, 400, |_, request| Ok(stop_reply(request)));
     assert!(matches!(
         fixture.probe.reconcile(reconnect_input()),
-        crate::ReconcileOutcome::Unreachable(_)
+        crate::ReconcileOutcome::Unreachable(ReadonlyError::Timeout)
     ));
-    assert!(fixture.transport.methods().len() <= 2);
+    assert_eq!(fixture.transport.methods().len(), 3);
+
+    let fixture = harness(250, 400, |_, request| Ok(stop_reply(request)));
+    assert!(matches!(
+        fixture.probe.reconcile(reconnect_input()),
+        crate::ReconcileOutcome::Matched { .. }
+    ));
 }
 
 fn stop_request(fixture: &Harness) -> crate::StopSurfaceRequest {
@@ -626,7 +632,7 @@ fn stop_reply(request: &Value) -> Vec<u8> {
 
 #[test]
 fn stop_preview_and_graceful_exit_only_use_explicit_readonly_and_one_interrupt() {
-    let fixture = harness(0, 0, |_, request| Ok(stop_reply(request)));
+    let fixture = harness(600, 400, |_, request| Ok(stop_reply(request)));
     let observer: Arc<crate::StopObserver> = Arc::new(|check, foreground| {
         if check == crate::StopCheck::AfterInterrupt {
             crate::StopLiveness::Exited
@@ -1182,7 +1188,9 @@ fn invalid_utf8_oversized_envelope_and_output_are_rejected() {
 
 #[test]
 fn read_deadline_includes_resolver_and_all_three_requests() {
-    let fixture = harness(200, 120, |call, request| Ok(standard(call, request)));
+    let fixture = harness(250, 400, |call, request| Ok(standard(call, request)));
+    assert!(fixture.probe.read_pane(read_request()).is_ok());
+    let fixture = harness(301, 400, |call, request| Ok(standard(call, request)));
     assert_eq!(
         fixture.probe.read_pane(read_request()),
         Err(ReadonlyError::Timeout)
@@ -1191,12 +1199,53 @@ fn read_deadline_includes_resolver_and_all_three_requests() {
         fixture.transport.methods(),
         ["pane.get", "pane.read", "pane.get"]
     );
-    let fixture = harness(501, 0, |call, request| Ok(standard(call, request)));
+    let fixture = harness(1501, 0, |call, request| Ok(standard(call, request)));
     assert_eq!(
         fixture.probe.read_pane(read_request()),
         Err(ReadonlyError::Timeout)
     );
     assert!(fixture.transport.methods().is_empty());
+}
+
+#[test]
+fn cached_targets_are_independent_and_re_resolved_after_connection_failure() {
+    let fixture = harness(0, 0, |call, request| {
+        if call == 6 {
+            Err(ProbeError::NotFound)
+        } else {
+            Ok(standard(call, request))
+        }
+    });
+    let cache = Arc::new(crate::EndpointCache::default());
+    let resolver = Arc::new(crate::endpoint_cache::CachingResolver {
+        cache: Arc::clone(&cache),
+        inner: fixture.resolver.clone(),
+    });
+    let probe = fixture.probe.with_cached_endpoint_resolver(resolver, cache);
+    let mut default = read_request();
+    default.target = HerdrTarget::Default;
+    let mut session = read_request();
+    session.target = HerdrTarget::Session("selected".into());
+    *fixture.resolver.default_endpoint.lock().unwrap() = "other-server".into();
+    assert!(probe.read_pane(default.clone()).is_ok());
+    assert!(probe.read_pane(session.clone()).is_ok());
+    *fixture.resolver.default_endpoint.lock().unwrap() = "isolated-endpoint".into();
+    assert_eq!(
+        probe.read_pane(default.clone()),
+        Err(ReadonlyError::Transport(ProbeError::NotFound))
+    );
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 2);
+    assert!(probe.read_pane(session).is_ok());
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 2);
+    assert!(probe.read_pane(default).is_ok());
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 3);
+    let endpoints = fixture.transport.endpoints();
+    assert_eq!(endpoints[6], "other-server");
+    assert!(
+        endpoints[7..]
+            .iter()
+            .all(|endpoint| endpoint == "isolated-endpoint")
+    );
 }
 
 #[test]
@@ -1373,7 +1422,7 @@ fn discovery_rejects_ambiguous_workspace_and_invalid_process_info() {
 
 #[test]
 fn discovery_requests_share_one_deadline() {
-    let fixture = harness(200, 300, |call, request| Ok(standard(call, request)));
+    let fixture = harness(500, 1000, |call, request| Ok(standard(call, request)));
     assert_eq!(
         fixture.probe.discover_panes(discovery_request()),
         Err(ReadonlyError::Timeout)

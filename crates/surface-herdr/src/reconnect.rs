@@ -11,7 +11,7 @@ use crate::launch::{ForegroundProcess, LaunchLocation};
 use crate::readonly::{ReadonlyError, exchange, field, map_probe_error};
 use crate::{HerdrProbe, workspace_label};
 
-pub const HERDR_RECONCILE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const HERDR_RECONCILE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub struct ReconcileRequest {
@@ -35,7 +35,7 @@ pub enum ReconcileOutcome {
 }
 
 impl HerdrProbe {
-    /// 單一 500ms 期限涵蓋 endpoint、snapshot、pane.get 與 process_info。
+    /// 單一 1.5 秒期限涵蓋 endpoint、snapshot、pane.get 與 process_info。
     pub fn reconcile(&self, input: ReconcileRequest) -> ReconcileOutcome {
         let children = std::sync::Arc::clone(&self.children);
         self.run_readonly_with_timeout(

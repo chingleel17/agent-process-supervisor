@@ -123,6 +123,10 @@ pub trait EndpointResolver: Send + Sync {
     ) -> Result<String, ProbeError>;
 }
 
+mod endpoint_cache;
+pub use endpoint_cache::EndpointCache;
+use endpoint_cache::{CachingResolver, InvalidatingTransport};
+
 /// 只補充已辨識 shell 的直接 OS 子程序候選；是否為原服務仍由 daemon 核身分。
 pub trait ShellChildSource: Send + Sync {
     fn direct_children(&self, shell_pid: u32) -> Result<Vec<ForegroundProcess>, ProbeError>;
@@ -346,12 +350,35 @@ impl HerdrProbe {
     }
 
     pub fn native() -> Self {
+        let cache = Arc::new(EndpointCache::default());
+        let resolver = Arc::new(CliResolver);
         Self::new(
-            Arc::new(CliResolver),
+            resolver.clone(),
             Arc::new(NativeTransport),
             Arc::new(SystemClock),
             Arc::new(PendingAdapter),
         )
+        .with_cached_endpoint_resolver(
+            Arc::new(CachingResolver {
+                cache: Arc::clone(&cache),
+                inner: resolver,
+            }),
+            cache,
+        )
+    }
+
+    /// 替換端點解析來源；傳輸失敗會清除同一份快取。
+    pub fn with_cached_endpoint_resolver(
+        mut self,
+        resolver: Arc<dyn EndpointResolver>,
+        cache: Arc<EndpointCache>,
+    ) -> Self {
+        self.resolver = resolver;
+        self.transport = Arc::new(InvalidatingTransport {
+            cache,
+            inner: self.transport,
+        });
+        self
     }
 
     /// 可注入 canonical cwd 解析器，測試不依賴使用者檔案系統。

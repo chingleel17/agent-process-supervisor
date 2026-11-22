@@ -233,9 +233,24 @@ fn call_inner(
             ));
         }
     }
+    let stop_preview = matches!(&request, Request::Stop(stop) if stop.dry_run);
     send(&mut stream, &Message::Request { request })?;
     match receive(&mut stream)? {
-        Message::Reply { response } => Ok(response),
+        Message::Reply { mut response } => {
+            // 通用 ScopeSummary 不從 wire 還原授權；只為本次成功的停止預覽恢復顯示。
+            if stop_preview && let Response::Stop(preview) = &mut response {
+                preview.scope.herdr_stop_verified = preview.dry_run
+                    && preview.scope.host_surface == "herdr"
+                    && preview.scope.surface_status
+                        == agent_proc_core::types::SurfaceStatus::Active
+                    && preview.pane_candidate.is_some()
+                    && preview.error.is_none()
+                    && preview.unstoppable_reason.is_none()
+                    && preview.cleanup.attempts == 0
+                    && !preview.cleanup.complete;
+            }
+            Ok(response)
+        }
         Message::Error { code, message } => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{code}: {message}"),

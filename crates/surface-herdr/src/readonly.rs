@@ -16,7 +16,7 @@ use crate::{
     workspace_label,
 };
 
-pub const HERDR_READ_TIMEOUT: Duration = Duration::from_millis(500);
+pub const HERDR_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MAX_PANE_READ_LINES: u32 = 256;
 const MAX_PANE_OUTPUT_BYTES: usize = 64 * 1024;
 

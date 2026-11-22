@@ -17,10 +17,10 @@ use agent_proc_core::types::{
 };
 use agent_proc_core::{CoreError, ErrorCode};
 use agent_proc_surface_herdr::{
-    CliResolver, DiscoveryRequest, ForegroundProcess, HERDR_PROBE_TIMEOUT, HerdrProbe, LaunchError,
-    LaunchLocation, LaunchOutcome, LaunchProgress, LaunchRequest, PaneReadRequest, ProbeError,
-    ReadonlyError, ReconcileOutcome, ReconcileRequest, ShellChildSource, StopFault, StopObserver,
-    StopOperation, StopSurfaceRequest, SystemClock,
+    CliResolver, Clock, DiscoveryRequest, EndpointCache, EndpointResolver, ForegroundProcess,
+    HerdrProbe, LaunchError, LaunchLocation, LaunchOutcome, LaunchProgress, LaunchRequest,
+    PaneReadRequest, ProbeError, ReadonlyError, ReconcileOutcome, ReconcileRequest,
+    ShellChildSource, StopFault, StopObserver, StopOperation, StopSurfaceRequest,
 };
 
 use crate::placement::{HerdrLaunchContext, HerdrPlacementProvider, UnavailableHerdr};
@@ -78,17 +78,23 @@ impl AcceptanceConfig {
 
 /// 回傳唯一、執行中、非 default session 的 socket_path；正式實作只讀 session metadata。
 pub trait AcceptanceSessionLookup: Send + Sync {
-    fn endpoint(&self, session: &str) -> Result<String, ProbeError>;
+    fn endpoint(
+        &self,
+        session: &str,
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<String, ProbeError>;
 }
 
 pub struct NativeSessionLookup;
 impl AcceptanceSessionLookup for NativeSessionLookup {
-    fn endpoint(&self, session: &str) -> Result<String, ProbeError> {
-        CliResolver.isolated_session_endpoint(
-            session,
-            Instant::now() + HERDR_PROBE_TIMEOUT,
-            &SystemClock,
-        )
+    fn endpoint(
+        &self,
+        session: &str,
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<String, ProbeError> {
+        CliResolver.isolated_session_endpoint(session, deadline, clock)
     }
 }
 
@@ -196,10 +202,22 @@ impl AcceptanceShellEvidence for EnvironmentShellEvidence {
 }
 
 pub struct AcceptanceHerdr {
-    config: AcceptanceConfig,
-    lookup: Arc<dyn AcceptanceSessionLookup>,
+    resolver: Arc<IsolatedResolver>,
     shell: Arc<dyn AcceptanceShellEvidence>,
     probe: HerdrProbe,
+}
+
+struct IsolatedResolver {
+    config: AcceptanceConfig,
+    lookup: Arc<dyn AcceptanceSessionLookup>,
+    cache: Arc<EndpointCache>,
+}
+
+impl IsolatedResolver {
+    fn allows(&self, target: &HerdrTarget) -> bool {
+        matches!(target, HerdrTarget::Session(name) if name == &self.config.session)
+            || matches!(target, HerdrTarget::Endpoint(endpoint) if !endpoint.is_empty())
+    }
 }
 
 impl AcceptanceHerdr {
@@ -209,27 +227,45 @@ impl AcceptanceHerdr {
         shell: Arc<dyn AcceptanceShellEvidence>,
         probe: HerdrProbe,
     ) -> Self {
-        Self {
+        let cache = Arc::new(EndpointCache::default());
+        let resolver = Arc::new(IsolatedResolver {
             config,
             lookup,
+            cache: Arc::clone(&cache),
+        });
+        Self {
             shell,
-            probe,
+            probe: probe.with_cached_endpoint_resolver(resolver.clone(), cache),
+            resolver,
         }
     }
+}
 
-    fn target(&self, target: &HerdrTarget) -> Result<HerdrTarget, ProbeError> {
-        match target {
-            HerdrTarget::Session(name) if name == &self.config.session => {}
-            HerdrTarget::Endpoint(endpoint) if !endpoint.is_empty() => {}
-            _ => return Err(ProbeError::NotFound),
+impl EndpointResolver for IsolatedResolver {
+    fn resolve(
+        &self,
+        target: &HerdrTarget,
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<String, ProbeError> {
+        if !self.allows(target) {
+            return Err(ProbeError::NotFound);
         }
-        let endpoint = self.lookup.endpoint(&self.config.session)?;
+        let session = HerdrTarget::Session(self.config.session.clone());
+        let lookup = || self.lookup.endpoint(&self.config.session, deadline, clock);
+        let (mut endpoint, cached) = self.cache.resolve(&session, lookup)?;
         if let HerdrTarget::Endpoint(requested) = target
             && requested != &endpoint
         {
-            return Err(ProbeError::NotFound);
+            if cached {
+                self.cache.invalidate_endpoint(&endpoint);
+                (endpoint, _) = self.cache.resolve(&session, lookup)?;
+            }
+            if requested != &endpoint {
+                return Err(ProbeError::NotFound);
+            }
         }
-        Ok(HerdrTarget::Endpoint(endpoint))
+        Ok(endpoint)
     }
 }
 
@@ -255,20 +291,15 @@ fn unavailable() -> CoreError {
 
 impl HerdrPlacementProvider for AcceptanceHerdr {
     fn availability_for(&self, target: &HerdrTarget) -> Result<bool, ProbeError> {
-        let target = self.target(target)?;
-        self.probe.probe(&target).result.map(|_| true)
+        self.probe.probe(target).result.map(|_| true)
     }
 
     fn launch(&self, context: &HerdrLaunchContext, progress: Arc<LaunchProgress>) -> LaunchOutcome {
         if self.shell.observed_shell().as_deref() != Some(ACCEPTANCE_SHELL) {
             return LaunchOutcome::SafeFallback(LaunchError::ShellUnverified);
         }
-        let target = match self.target(&context.target) {
-            Ok(target) => target,
-            Err(error) => return LaunchOutcome::SafeFallback(LaunchError::Probe(error)),
-        };
         let request = LaunchRequest {
-            target,
+            target: context.target.clone(),
             project_id: context.project.0.clone(),
             cwd: context.cwd.clone(),
             create_workspace: context.create_workspace,
@@ -290,9 +321,7 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
         reference: &SurfaceReference,
         max_lines: u32,
     ) -> Result<OutputSnapshot, CoreError> {
-        let target = self
-            .target(reference.herdr_target.as_ref().ok_or_else(unavailable)?)
-            .map_err(|_| unavailable())?;
+        let target = reference.herdr_target.clone().ok_or_else(unavailable)?;
         let location = LaunchLocation {
             workspace_id: reference.workspace_id.clone().ok_or_else(unavailable)?,
             tab_id: reference.tab_id.clone().ok_or_else(unavailable)?,
@@ -320,13 +349,10 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
         request: &EnsureRequest,
         _: &ServiceKey,
     ) -> Result<Vec<ProcessCandidate>, CoreError> {
-        let target = self
-            .target(&request.herdr_target)
-            .map_err(|_| unavailable())?;
         let candidates = self
             .probe
             .discover_panes(DiscoveryRequest {
-                target,
+                target: request.herdr_target.clone(),
                 project_id: request.project.0.clone(),
                 cwd: request.cwd.clone(),
                 windows: cfg!(windows) && request.domain.0 == "local",
@@ -344,30 +370,16 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
             .collect())
     }
 
-    fn reconcile(&self, mut request: ReconcileRequest) -> ReconcileOutcome {
+    fn reconcile(&self, request: ReconcileRequest) -> ReconcileOutcome {
         if request.surface.herdr_target.as_ref() != Some(&request.target) {
             return ReconcileOutcome::Unreachable(ReadonlyError::InvalidReconcileTarget);
-        }
-        match self.target(&request.target) {
-            Ok(target) => request.target = target,
-            // 本階段尚未查詢 snapshot；保留 session metadata 查詢的失敗原因。
-            Err(error) => {
-                return ReconcileOutcome::Unreachable(match error {
-                    ProbeError::Timeout => ReadonlyError::Timeout,
-                    ProbeError::PermissionDenied => ReadonlyError::PermissionDenied,
-                    ProbeError::Incompatible | ProbeError::InvalidResponse => {
-                        ReadonlyError::InvalidReconcileTarget
-                    }
-                    error => ReadonlyError::Transport(error),
-                });
-            }
         }
         self.probe.reconcile(request)
     }
 
     fn stop_service(
         &self,
-        mut request: StopSurfaceRequest,
+        request: StopSurfaceRequest,
         observer: Arc<StopObserver>,
         dry_run: bool,
     ) -> StopOperation {
@@ -377,13 +389,11 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
             transport_uncertain: false,
             pane_id: request.surface.pane_id.clone(),
         };
-        if request.surface.herdr_target.as_ref() != Some(&request.target) {
+        if request.surface.herdr_target.as_ref() != Some(&request.target)
+            || !self.resolver.allows(&request.target)
+        {
             return rejected();
         }
-        let Ok(target) = self.target(&request.target) else {
-            return rejected();
-        };
-        request.target = target;
         if dry_run {
             self.probe.preview_stop(request, observer)
         } else {
@@ -438,7 +448,7 @@ mod tests {
 
     struct Lookup(Arc<AtomicUsize>);
     impl AcceptanceSessionLookup for Lookup {
-        fn endpoint(&self, name: &str) -> Result<String, ProbeError> {
+        fn endpoint(&self, name: &str, _: Instant, _: &dyn Clock) -> Result<String, ProbeError> {
             assert_eq!(name, SESSION);
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ENDPOINT.into())
@@ -780,6 +790,54 @@ mod tests {
     }
 
     #[test]
+    fn explicit_endpoint_mismatch_refreshes_the_isolated_session_cache() {
+        struct MovingLookup(AtomicUsize);
+        impl AcceptanceSessionLookup for MovingLookup {
+            fn endpoint(
+                &self,
+                name: &str,
+                _: Instant,
+                _: &dyn Clock,
+            ) -> Result<String, ProbeError> {
+                assert_eq!(name, SESSION);
+                Ok(if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "old-endpoint"
+                } else {
+                    ENDPOINT
+                }
+                .into())
+            }
+        }
+        let lookup = Arc::new(MovingLookup(AtomicUsize::new(0)));
+        let resolver = IsolatedResolver {
+            config: valid().0,
+            lookup: lookup.clone(),
+            cache: Arc::new(EndpointCache::default()),
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let session = HerdrTarget::Session(SESSION.into());
+        assert_eq!(
+            resolver.resolve(&session, deadline, &SystemClock).unwrap(),
+            "old-endpoint"
+        );
+        let endpoint = HerdrTarget::Endpoint(ENDPOINT.into());
+        assert_eq!(
+            resolver.resolve(&endpoint, deadline, &SystemClock).unwrap(),
+            ENDPOINT
+        );
+        assert_eq!(
+            resolver.resolve(&session, deadline, &SystemClock).unwrap(),
+            ENDPOINT
+        );
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            resolver.resolve(&HerdrTarget::Default, deadline, &SystemClock),
+            Err(ProbeError::NotFound)
+        );
+        assert_eq!(lookup.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn valid_gate_routes_launch_read_discovery_reconcile_and_stop_to_isolated_endpoint() {
         let fixture = Fixture::new();
         let lookup = fixture.lookup.clone();
@@ -868,8 +926,8 @@ mod tests {
             }
         });
         assert_eq!(provider.stop_service(input, observer, false).attempts, 1);
-        assert!(lookup.load(Ordering::SeqCst) >= 6);
-        assert!(resolver.load(Ordering::SeqCst) >= 6);
+        assert_eq!(lookup.load(Ordering::SeqCst), 1);
+        assert_eq!(resolver.load(Ordering::SeqCst), 0);
         let methods = transport.methods();
         assert_eq!(
             methods
