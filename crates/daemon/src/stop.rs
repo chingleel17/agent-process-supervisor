@@ -218,7 +218,7 @@ impl Coordinator {
 
     fn stop_herdr_scope(
         &self,
-        record: ScopeRecord,
+        mut record: ScopeRecord,
         launch: Option<ScopeLaunch>,
         mut report: StopResponse,
         request: &StopRequest,
@@ -239,6 +239,48 @@ impl Coordinator {
                 "缺少 Herdr launch 紀錄",
             ));
         };
+        let root_exited =
+            launch
+                .root_pid
+                .zip(record.pid_start_time)
+                .is_some_and(|(pid, start_time)| {
+                    let root = ProcessIdentity {
+                        domain: record.summary.service_key.domain.clone(),
+                        pid,
+                        start_time,
+                    };
+                    match self.observer.observe(&root.domain, root.pid).start_time {
+                        Evidence::Missing(MissingReason::ProcessExited) => true,
+                        Evidence::Present(start) => start != root.start_time,
+                        Evidence::Missing(_) => false,
+                    }
+                });
+        if root_exited {
+            // 原服務已退出，不將目前 pane 內的程序當成停止目標。
+            if request.dry_run {
+                report.scope.process_status = ProcessStatus::Stopped;
+                report.scope.readiness = Readiness::Unknown;
+                report.scope.readiness_reason = None;
+                report.scope.actual_port = None;
+                report.scope.port_drifted = false;
+                report.unstoppable_reason = Some("原服務已由 OS 證實結束".into());
+            } else {
+                // 沿用一般校正流程寫入外部退出事件、更新登錄並清除 readiness 快取。
+                self.verify(&mut record)?;
+                report.scope = record.summary;
+                if report.scope.process_status != ProcessStatus::Stopped {
+                    return Ok(herdr_denied(
+                        report,
+                        ErrorCode::IdentityUnverified,
+                        "無法再次確認原服務已結束",
+                    ));
+                }
+                report.cleanup.complete = true;
+            }
+            report.scope.herdr_stop_verified = false;
+            report.members.clear();
+            return Ok(report);
+        }
         let (input, observer, identity, known) =
             match self.herdr_stop_plan(&record, &launch, deadline, !request.dry_run) {
                 Ok(plan) => plan,

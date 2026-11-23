@@ -629,6 +629,7 @@ enum StopScenario {
     Graceful,
     Close,
     ChangedPane,
+    ForeignForeground,
     ReusedPid,
     LostInput,
     LostClose,
@@ -697,7 +698,11 @@ impl HerdrPlacementProvider for TestHerdr {
             .cloned()
             .unwrap();
         let foreground = [ForegroundProcess {
-            pid: identity.pid,
+            pid: if matches!(scenario, StopScenario::ForeignForeground) {
+                identity.pid + 10000
+            } else {
+                identity.pid
+            },
             name: "vite".into(),
             argv: Some(argv),
             argv0: None,
@@ -2935,6 +2940,134 @@ fn stoppable_herdr_fixture(name: &str) -> (Fixture, ScopeId) {
     *provider.stop_identity.lock().unwrap() = Some(fixture.root(&id));
     *provider.reconcile_outcome.lock().unwrap() = Some(matched_herdr(&fixture, &id));
     (fixture, id)
+}
+
+fn herdr_fixture_with_foreign_foreground() -> (Fixture, ScopeId) {
+    let (fixture, id) = stoppable_herdr_fixture("herdr-foreign-foreground");
+    let provider = fixture.herdr.as_ref().unwrap();
+    *provider.stop_scenario.lock().unwrap() = StopScenario::ForeignForeground;
+    let mut outcome = matched_herdr(&fixture, &id);
+    let ReconcileOutcome::Matched { foreground, .. } = &mut outcome else {
+        panic!("預期 mock pane 可核對");
+    };
+    foreground[0].pid += 10000;
+    *provider.reconcile_outcome.lock().unwrap() = Some(outcome);
+    (fixture, id)
+}
+
+fn assert_herdr_stop_records_external_exit(fixture: &Fixture, id: &ScopeId) {
+    let report = fixture.stop(id, false);
+    assert_eq!(report.error, None);
+    assert_eq!(report.scope.process_status, ProcessStatus::Stopped);
+    assert!(report.cleanup.complete);
+    assert_eq!(report.cleanup.attempts, 0);
+    assert!(report.members.is_empty());
+    let provider = fixture.herdr.as_ref().unwrap();
+    assert_eq!(provider.stop_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture
+            .registry
+            .find(id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::Stopped
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.scope_id == *id && event.kind == "exited_external")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn herdr_stop_external_exit_leaves_foreign_pane_untouched() {
+    let (fixture, id) = herdr_fixture_with_foreign_foreground();
+    let root = fixture.root(&id);
+    fixture.backend.processes.lock().unwrap().remove(&root.pid);
+    assert_herdr_stop_records_external_exit(&fixture, &id);
+}
+
+#[test]
+fn herdr_stop_reused_root_pid_records_external_exit() {
+    let (fixture, id) = herdr_fixture_with_foreign_foreground();
+    let mut replacement = fixture.root(&id);
+    replacement.start_time += 1;
+    fixture
+        .backend
+        .processes
+        .lock()
+        .unwrap()
+        .insert(replacement.pid, replacement.clone());
+    assert_herdr_stop_records_external_exit(&fixture, &id);
+    assert_eq!(
+        fixture
+            .backend
+            .processes
+            .lock()
+            .unwrap()
+            .get(&replacement.pid),
+        Some(&replacement)
+    );
+}
+
+#[test]
+fn herdr_stop_dry_run_external_exit_leaves_registry_unchanged() {
+    let (fixture, id) = herdr_fixture_with_foreign_foreground();
+    let root = fixture.root(&id);
+    fixture.backend.processes.lock().unwrap().remove(&root.pid);
+    let before = fixture.registry.find(&id).unwrap().unwrap().summary;
+    assert_eq!(before.process_status, ProcessStatus::Running);
+    let events = fixture.registry.events.lock().unwrap().len();
+    let report = fixture.stop(&id, true);
+    assert_eq!(report.error, None);
+    assert_eq!(report.scope.process_status, ProcessStatus::Stopped);
+    assert_eq!(report.cleanup.attempts, 0);
+    assert!(!report.scope.stoppable());
+    assert_eq!(
+        report.unstoppable_reason.as_deref(),
+        Some("原服務已由 OS 證實結束")
+    );
+    assert_eq!(fixture.registry.find(&id).unwrap().unwrap().summary, before);
+    assert_eq!(fixture.registry.events.lock().unwrap().len(), events);
+    let provider = fixture.herdr.as_ref().unwrap();
+    assert_eq!(provider.stop_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.stop_writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn herdr_stop_live_root_with_foreign_foreground_still_rejects() {
+    let (fixture, id) = herdr_fixture_with_foreign_foreground();
+    let report = fixture.stop(&id, false);
+    assert_eq!(report.error.unwrap().code, ErrorCode::IdentityUnverified);
+    assert_eq!(report.cleanup.attempts, 0);
+    assert_eq!(
+        fixture
+            .herdr
+            .as_ref()
+            .unwrap()
+            .stop_writes
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        fixture
+            .registry
+            .find(&id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ProcessStatus::Running
+    );
 }
 
 #[test]

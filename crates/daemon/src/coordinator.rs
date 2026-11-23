@@ -849,7 +849,7 @@ impl Coordinator {
     }
 
     /// 身分與邊界確認先於 readiness；不明狀態不得視為存活。
-    fn verify(
+    pub(super) fn verify(
         &self,
         record: &mut ScopeRecord,
     ) -> Result<(bool, Option<ProcessIdentity>), CoreError> {
