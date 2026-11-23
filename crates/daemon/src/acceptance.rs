@@ -1,7 +1,7 @@
 //! 只在明確命名的隔離 session 啟用 Herdr 驗收路徑。
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agent_proc_core::discovery::{CandidateEnumerator, CandidateSource, ProcessCandidate};
@@ -20,16 +20,18 @@ use agent_proc_surface_herdr::{
     CliResolver, Clock, DiscoveryRequest, EndpointCache, EndpointResolver, ForegroundProcess,
     HerdrProbe, LaunchError, LaunchLocation, LaunchOutcome, LaunchProgress, LaunchRequest,
     PaneReadRequest, ProbeError, ReadonlyError, ReconcileOutcome, ReconcileRequest,
-    ShellChildSource, StopFault, StopObserver, StopOperation, StopSurfaceRequest,
+    ShellChildSource, StopFault, StopObserver, StopOperation, StopSurfaceRequest, Transport,
 };
 
 use crate::placement::{HerdrLaunchContext, HerdrPlacementProvider, UnavailableHerdr};
 
 const ACCEPTANCE_SHELL: &str = "pwsh 7.6.9";
+const UNREACHABLE_FLAG: &str = "acceptance-faults/herdr-unreachable";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptanceConfig {
     session: String,
+    state_root: PathBuf,
 }
 
 impl AcceptanceConfig {
@@ -61,6 +63,7 @@ impl AcceptanceConfig {
         }
         Ok(Self {
             session: name.to_owned(),
+            state_root: state_root.to_path_buf(),
         })
     }
 
@@ -211,6 +214,34 @@ struct IsolatedResolver {
     config: AcceptanceConfig,
     lookup: Arc<dyn AcceptanceSessionLookup>,
     cache: Arc<EndpointCache>,
+    resolved_endpoint: Arc<Mutex<Option<String>>>,
+}
+
+struct FaultInjectingTransport {
+    inner: Arc<dyn Transport>,
+    resolved_endpoint: Arc<Mutex<Option<String>>>,
+    flag: PathBuf,
+}
+
+impl Transport for FaultInjectingTransport {
+    fn exchange(
+        &self,
+        endpoint: &str,
+        request: &[u8],
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<Vec<u8>, ProbeError> {
+        let is_test_endpoint = self
+            .resolved_endpoint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            == Some(endpoint);
+        if is_test_endpoint && self.flag.is_file() {
+            return Err(ProbeError::Io);
+        }
+        self.inner.exchange(endpoint, request, deadline, clock)
+    }
 }
 
 impl IsolatedResolver {
@@ -228,14 +259,25 @@ impl AcceptanceHerdr {
         probe: HerdrProbe,
     ) -> Self {
         let cache = Arc::new(EndpointCache::default());
+        let resolved_endpoint = Arc::new(Mutex::new(None));
+        let flag = config.state_root.join(UNREACHABLE_FLAG);
         let resolver = Arc::new(IsolatedResolver {
             config,
             lookup,
             cache: Arc::clone(&cache),
+            resolved_endpoint: Arc::clone(&resolved_endpoint),
         });
         Self {
             shell,
-            probe: probe.with_cached_endpoint_resolver(resolver.clone(), cache),
+            probe: probe
+                .with_transport_wrapper(|inner| {
+                    Arc::new(FaultInjectingTransport {
+                        inner,
+                        resolved_endpoint,
+                        flag,
+                    })
+                })
+                .with_cached_endpoint_resolver(resolver.clone(), cache),
             resolver,
         }
     }
@@ -265,6 +307,8 @@ impl EndpointResolver for IsolatedResolver {
                 return Err(ProbeError::NotFound);
             }
         }
+        // 端點追蹤獨立於快取；快取失效後，同一次操作的後續傳輸仍會受注入影響。
+        *self.resolved_endpoint.lock().map_err(|_| ProbeError::Io)? = Some(endpoint.clone());
         Ok(endpoint)
     }
 }
@@ -486,6 +530,7 @@ mod tests {
     }
 
     struct FakeTransport {
+        expected_endpoint: &'static str,
         methods: Mutex<Vec<String>>,
         created: AtomicBool,
         submitted: AtomicBool,
@@ -505,7 +550,7 @@ mod tests {
             _: Instant,
             _: &dyn Clock,
         ) -> Result<Vec<u8>, ProbeError> {
-            assert_eq!(endpoint, ENDPOINT);
+            assert_eq!(endpoint, self.expected_endpoint);
             let input: Value = serde_json::from_slice(request).unwrap();
             let method = input["method"].as_str().unwrap();
             self.methods.lock().unwrap().push(method.into());
@@ -568,9 +613,14 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
+            Self::with_endpoint(ENDPOINT)
+        }
+
+        fn with_endpoint(expected_endpoint: &'static str) -> Self {
             let lookup = Arc::new(AtomicUsize::new(0));
             let resolver = Arc::new(AtomicUsize::new(0));
             let transport = Arc::new(FakeTransport {
+                expected_endpoint,
                 methods: Mutex::new(Vec::new()),
                 created: AtomicBool::new(false),
                 submitted: AtomicBool::new(false),
@@ -658,6 +708,74 @@ mod tests {
             AcceptanceConfig::validate(Some(SESSION), Some(&name), false, &state).unwrap(),
             name,
         )
+    }
+
+    #[test]
+    fn acceptance_fault_blocks_only_resolved_endpoint_and_recovers_when_flag_is_removed() {
+        let fixture = Fixture::new();
+        let calls = Arc::clone(&fixture.lookup);
+        let transport = Arc::clone(&fixture.transport);
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "acceptance-fault-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let config =
+            AcceptanceConfig::validate(Some(SESSION), root.to_str(), false, &root).unwrap();
+        let flag = config.state_root.join(UNREACHABLE_FLAG);
+        std::fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        std::fs::write(&flag, []).unwrap();
+        let provider = AcceptanceHerdr::new(
+            config,
+            Arc::new(Lookup(calls.clone())),
+            Arc::new(Shell(None)),
+            fixture.probe,
+        );
+        let session = HerdrTarget::Session(SESSION.into());
+        let explicit = HerdrTarget::Endpoint(ENDPOINT.into());
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        provider
+            .resolver
+            .resolve(&session, deadline, &SystemClock)
+            .unwrap();
+        assert_eq!(provider.availability_for(&session), Err(ProbeError::Io));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.availability_for(&explicit), Err(ProbeError::Io));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(transport.methods().is_empty());
+
+        let other = "other-endpoint";
+        let other_fixture = Fixture::with_endpoint(other);
+        let injector = FaultInjectingTransport {
+            inner: other_fixture.transport.clone(),
+            resolved_endpoint: provider.resolver.resolved_endpoint.clone(),
+            flag: flag.clone(),
+        };
+        let ping = b"{\"id\":\"fault-test\",\"method\":\"ping\"}\n";
+        assert_eq!(
+            injector.exchange(ENDPOINT, ping, deadline, &SystemClock),
+            Err(ProbeError::Io)
+        );
+        let response = injector
+            .exchange(other, ping, deadline, &SystemClock)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response).unwrap(),
+            json!({"id":"fault-test","result":{"type":"pong"}})
+        );
+        assert_eq!(other_fixture.transport.methods(), ["ping"]);
+
+        std::fs::remove_file(flag).unwrap();
+        assert_eq!(provider.availability_for(&explicit), Ok(true));
+        assert_eq!(transport.methods(), ["ping", "session.snapshot"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn context(target: HerdrTarget) -> HerdrLaunchContext {
@@ -813,6 +931,7 @@ mod tests {
             config: valid().0,
             lookup: lookup.clone(),
             cache: Arc::new(EndpointCache::default()),
+            resolved_endpoint: Arc::new(Mutex::new(None)),
         };
         let deadline = Instant::now() + Duration::from_secs(1);
         let session = HerdrTarget::Session(SESSION.into());

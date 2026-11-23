@@ -381,6 +381,15 @@ impl HerdrProbe {
         self
     }
 
+    /// 在現有傳輸外加上呼叫端提供的包裝層。
+    pub fn with_transport_wrapper(
+        mut self,
+        wrap: impl FnOnce(Arc<dyn Transport>) -> Arc<dyn Transport>,
+    ) -> Self {
+        self.transport = wrap(self.transport);
+        self
+    }
+
     /// 可注入 canonical cwd 解析器，測試不依賴使用者檔案系統。
     pub fn with_cwd_resolver(mut self, resolver: Arc<dyn CwdResolver>) -> Self {
         self.cwd_resolver = resolver;
