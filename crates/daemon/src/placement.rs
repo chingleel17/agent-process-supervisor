@@ -69,6 +69,10 @@ pub struct HerdrLaunchContext {
     pub create_workspace: bool,
     pub argv: Vec<String>,
     pub cwd: String,
+    pub confirmation: Option<(
+        std::time::Instant,
+        Shared<agent_proc_surface_herdr::LaunchVerifier>,
+    )>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,6 +491,7 @@ fn native_provider_refuses_launch_without_trusted_shell_version() {
         create_workspace: true,
         argv: vec!["node".into(), "app.js".into()],
         cwd: "project".into(),
+        confirmation: None,
     };
     assert!(matches!(
         ProbedHerdr::native().launch(&context, Arc::new(|_, _| Ok(()))),

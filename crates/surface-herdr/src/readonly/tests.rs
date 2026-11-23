@@ -262,6 +262,128 @@ fn reconnect_snapshot_proves_membership_and_never_writes() {
 }
 
 #[test]
+fn protocol_22_acceptance_snapshot_and_followup_validation_are_distinct() {
+    // 6.7 第二輪 G-snapshot-raw.json；僅遮罩路徑／標題，後續回應依回報結構合成。
+    let capture: Value =
+        serde_json::from_str(include_str!("fixtures/protocol-22-restarted-snapshot.json")).unwrap();
+    let snapshot = &capture["result"];
+    for fault in [
+        None,
+        Some("session.snapshot"),
+        Some("pane.get"),
+        Some("pane.process_info"),
+    ] {
+        let scene = snapshot.clone();
+        let transport = harness(0, 0, move |_, request| {
+            let method = request["method"].as_str().unwrap();
+            let mut reply = match method {
+                "session.snapshot" => scene.clone(),
+                "pane.get" => json!({"type":"pane_info","pane":scene["snapshot"]["panes"][1]}),
+                "pane.process_info" => json!({"type":"pane_process_info","process_info":{
+                    "pane_id":"w2:p1","shell_pid":10,"foreground_process_group_id":null,
+                    "foreground_processes":[{"pid":10,"name":"pwsh.exe","argv":["pwsh.exe"],"argv0":"pwsh.exe","cmdline":"pwsh.exe","cwd":"D:/fixture/project"}]
+                }}),
+                _ => panic!("未預期的方法：{method}"),
+            };
+            if fault == Some(method) {
+                match method {
+                    "session.snapshot" => {
+                        reply["snapshot"]["tabs"][1]["workspace_id"] = json!("w1")
+                    }
+                    "pane.get" => reply["pane"]["tab_id"] = json!("w1:t1"),
+                    _ => reply["process_info"]["pane_id"] = json!("w1:p1"),
+                }
+            }
+            Ok(result(request, reply))
+        });
+        let mut input = reconnect_input();
+        input.surface.workspace_id = Some("w2".into());
+        input.surface.tab_id = Some("w2:t1".into());
+        input.surface.pane_id = Some("w2:p1".into());
+        input.surface.terminal_id = Some("term_6609e9f0072812".into());
+        let outcome = transport.probe.reconcile(input);
+        let expected = match fault {
+            None => {
+                assert!(
+                    matches!(outcome, crate::ReconcileOutcome::Matched { location, .. } if location.pane_id == "w2:p1")
+                );
+                continue;
+            }
+            Some("session.snapshot") => ReadonlyError::Incompatible,
+            Some("pane.get") => ReadonlyError::InvalidReconcilePane,
+            _ => ReadonlyError::InvalidReconcileProcessInfo,
+        };
+        assert_eq!(outcome, crate::ReconcileOutcome::Unreachable(expected));
+    }
+}
+
+#[test]
+fn shell_only_snapshot_uses_direct_children_for_reconcile_discovery_and_stop() {
+    struct Children(AtomicUsize);
+    impl crate::ShellChildSource for Children {
+        fn direct_children(&self, shell: u32) -> Result<Vec<crate::ForegroundProcess>, ProbeError> {
+            assert_eq!(shell, 10);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![crate::ForegroundProcess {
+                pid: 20,
+                name: "node.exe".into(),
+                argv: Some(vec!["node".into(), "app.js".into()]),
+                argv0: None,
+                cmdline: None,
+                cwd: Some("c:/project".into()),
+            }])
+        }
+    }
+    let fixture = harness(0, 0, |_, request| {
+        if request["method"] == "session.snapshot" {
+            return Ok(result(
+                request,
+                reconnect_snapshot(
+                    vec![pane("w:p", "w", "term-w", "c:/project")],
+                    vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})],
+                ),
+            ));
+        }
+        if request["method"] == "pane.process_info" {
+            return Ok(result(
+                request,
+                json!({"type":"pane_process_info","process_info":{"pane_id":request["params"]["pane_id"],
+                "shell_pid":10,"foreground_processes":[{"pid":10,"name":"pwsh.exe"}]}}),
+            ));
+        }
+        Ok(stop_reply(request))
+    });
+    let stop_request = stop_request(&fixture);
+    let transport = fixture.transport.clone();
+    let children = Arc::new(Children(AtomicUsize::new(0)));
+    let probe = fixture.probe.with_shell_children(children.clone());
+    assert!(
+        matches!(probe.reconcile(reconnect_input()), crate::ReconcileOutcome::Matched { foreground, .. }
+        if foreground.len() == 1 && foreground[0].pid == 20)
+    );
+    assert_eq!(probe.discover_panes(discovery_request()).unwrap().len(), 1);
+    let callback: Arc<crate::StopObserver> = Arc::new(|check, foreground| {
+        if check == crate::StopCheck::AfterInterrupt {
+            crate::StopLiveness::Exited
+        } else if foreground.len() == 1 && foreground[0].pid == 20 {
+            crate::StopLiveness::Alive
+        } else {
+            crate::StopLiveness::Unknown
+        }
+    });
+    let result = probe.stop_service(stop_request, callback);
+    assert_eq!(result.attempts, 1);
+    assert_eq!(result.fault, None);
+    assert!(children.0.load(Ordering::SeqCst) >= 3);
+    assert!(
+        !transport
+            .methods()
+            .iter()
+            .any(|method| method == "pane.close")
+    );
+}
+
+#[test]
 fn reconnect_distinguishes_gone_replacement_ambiguous_and_invalid_snapshot() {
     let workspace = vec![json!({"workspace_id":"w","label":workspace_label("c:/project")})];
     for (scene, expected) in [
@@ -472,12 +594,18 @@ fn reconnect_errors_and_cumulative_deadline_do_not_claim_pane() {
             ),
         }
     }
-    let fixture = harness(200, 160, |_, request| Ok(standard(0, request)));
+    let fixture = harness(300, 400, |_, request| Ok(stop_reply(request)));
     assert!(matches!(
         fixture.probe.reconcile(reconnect_input()),
-        crate::ReconcileOutcome::Unreachable(_)
+        crate::ReconcileOutcome::Unreachable(ReadonlyError::Timeout)
     ));
-    assert!(fixture.transport.methods().len() <= 2);
+    assert_eq!(fixture.transport.methods().len(), 3);
+
+    let fixture = harness(250, 400, |_, request| Ok(stop_reply(request)));
+    assert!(matches!(
+        fixture.probe.reconcile(reconnect_input()),
+        crate::ReconcileOutcome::Matched { .. }
+    ));
 }
 
 fn stop_request(fixture: &Harness) -> crate::StopSurfaceRequest {
@@ -504,7 +632,7 @@ fn stop_reply(request: &Value) -> Vec<u8> {
 
 #[test]
 fn stop_preview_and_graceful_exit_only_use_explicit_readonly_and_one_interrupt() {
-    let fixture = harness(0, 0, |_, request| Ok(stop_reply(request)));
+    let fixture = harness(600, 400, |_, request| Ok(stop_reply(request)));
     let observer: Arc<crate::StopObserver> = Arc::new(|check, foreground| {
         if check == crate::StopCheck::AfterInterrupt {
             crate::StopLiveness::Exited
@@ -1060,7 +1188,9 @@ fn invalid_utf8_oversized_envelope_and_output_are_rejected() {
 
 #[test]
 fn read_deadline_includes_resolver_and_all_three_requests() {
-    let fixture = harness(200, 120, |call, request| Ok(standard(call, request)));
+    let fixture = harness(250, 400, |call, request| Ok(standard(call, request)));
+    assert!(fixture.probe.read_pane(read_request()).is_ok());
+    let fixture = harness(301, 400, |call, request| Ok(standard(call, request)));
     assert_eq!(
         fixture.probe.read_pane(read_request()),
         Err(ReadonlyError::Timeout)
@@ -1069,12 +1199,53 @@ fn read_deadline_includes_resolver_and_all_three_requests() {
         fixture.transport.methods(),
         ["pane.get", "pane.read", "pane.get"]
     );
-    let fixture = harness(501, 0, |call, request| Ok(standard(call, request)));
+    let fixture = harness(1501, 0, |call, request| Ok(standard(call, request)));
     assert_eq!(
         fixture.probe.read_pane(read_request()),
         Err(ReadonlyError::Timeout)
     );
     assert!(fixture.transport.methods().is_empty());
+}
+
+#[test]
+fn cached_targets_are_independent_and_re_resolved_after_connection_failure() {
+    let fixture = harness(0, 0, |call, request| {
+        if call == 6 {
+            Err(ProbeError::NotFound)
+        } else {
+            Ok(standard(call, request))
+        }
+    });
+    let cache = Arc::new(crate::EndpointCache::default());
+    let resolver = Arc::new(crate::endpoint_cache::CachingResolver {
+        cache: Arc::clone(&cache),
+        inner: fixture.resolver.clone(),
+    });
+    let probe = fixture.probe.with_cached_endpoint_resolver(resolver, cache);
+    let mut default = read_request();
+    default.target = HerdrTarget::Default;
+    let mut session = read_request();
+    session.target = HerdrTarget::Session("selected".into());
+    *fixture.resolver.default_endpoint.lock().unwrap() = "other-server".into();
+    assert!(probe.read_pane(default.clone()).is_ok());
+    assert!(probe.read_pane(session.clone()).is_ok());
+    *fixture.resolver.default_endpoint.lock().unwrap() = "isolated-endpoint".into();
+    assert_eq!(
+        probe.read_pane(default.clone()),
+        Err(ReadonlyError::Transport(ProbeError::NotFound))
+    );
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 2);
+    assert!(probe.read_pane(session).is_ok());
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 2);
+    assert!(probe.read_pane(default).is_ok());
+    assert_eq!(fixture.resolver.calls.load(Ordering::SeqCst), 3);
+    let endpoints = fixture.transport.endpoints();
+    assert_eq!(endpoints[6], "other-server");
+    assert!(
+        endpoints[7..]
+            .iter()
+            .all(|endpoint| endpoint == "isolated-endpoint")
+    );
 }
 
 #[test]
@@ -1251,7 +1422,7 @@ fn discovery_rejects_ambiguous_workspace_and_invalid_process_info() {
 
 #[test]
 fn discovery_requests_share_one_deadline() {
-    let fixture = harness(200, 300, |call, request| Ok(standard(call, request)));
+    let fixture = harness(500, 1000, |call, request| Ok(standard(call, request)));
     assert_eq!(
         fixture.probe.discover_panes(discovery_request()),
         Err(ReadonlyError::Timeout)

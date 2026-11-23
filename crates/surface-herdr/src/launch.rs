@@ -6,18 +6,20 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_proc_core::protocol::HerdrTarget;
-use agent_proc_core::types::HerdrPendingPhase;
+use agent_proc_core::types::{HerdrPendingPhase, ProcessIdentity};
 use serde_json::{Value, json};
 
 use crate::selection::{
     CwdResolver, PaneInfo, WorkspaceDecision, WorkspaceInfo, WorkspaceIssue, WorkspaceSnapshot,
 };
 use crate::{
-    Clock, EndpointResolver, HERDR_PROBE_TIMEOUT, HerdrProbe, ProbeError, Transport,
-    encode_pwsh_argv, probe_at_endpoint, request_params, select_workspace, workspace_label,
+    Clock, EndpointResolver, HERDR_PROBE_TIMEOUT, HerdrProbe, ProbeError, ShellChildSource,
+    Transport, encode_pwsh_argv, probe_at_endpoint, request_params, select_workspace,
+    workspace_label,
 };
 
 pub const HERDR_LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+pub const HERDR_IDENTITY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct LaunchRequest {
@@ -44,6 +46,9 @@ pub enum LaunchError {
 /// 每個可能產生副作用的請求前，呼叫端先完成持久交易。
 pub type LaunchProgress =
     dyn Fn(HerdrPendingPhase, PendingResource) -> Result<(), ()> + Send + Sync;
+
+/// 只讀取 OS 證據，回傳唯一符合啟動請求的程序身分。
+pub type LaunchVerifier = dyn Fn(&[ForegroundProcess]) -> Option<ProcessIdentity> + Send + Sync;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PendingResource {
@@ -106,6 +111,10 @@ pub enum LaunchOutcome {
         shell_pid: Option<u32>,
         foreground: Vec<ForegroundProcess>,
     },
+    Confirmed {
+        location: LaunchLocation,
+        identity: ProcessIdentity,
+    },
 }
 
 #[derive(Clone)]
@@ -113,8 +122,10 @@ enum Phase {
     Preflight,
     Creating(PendingResource),
     Created(LaunchLocation),
+    WaitingForShell(LaunchLocation),
     Submitting(LaunchLocation),
     Submitted(LaunchLocation),
+    Confirming(LaunchLocation, Instant),
 }
 
 fn set_phase(progress: &Mutex<Phase>, next: Phase) {
@@ -135,9 +146,18 @@ fn failed(progress: &Mutex<Phase>, error: LaunchError) -> LaunchOutcome {
             resource: (&location).into(),
             error,
         },
+        Phase::WaitingForShell(location) => LaunchOutcome::CreatedUnsubmitted {
+            resource: (&location).into(),
+            error: if error == LaunchError::Probe(ProbeError::Timeout) {
+                LaunchError::ShellUnverified
+            } else {
+                error
+            },
+        },
         Phase::Submitting(location) | Phase::Submitted(location) => {
             LaunchOutcome::SubmittedUnconfirmed { location, error }
         }
+        Phase::Confirming(location, _) => LaunchOutcome::SubmittedUnconfirmed { location, error },
     }
 }
 
@@ -152,6 +172,25 @@ impl HerdrProbe {
         request: LaunchRequest,
         on_progress: Arc<LaunchProgress>,
     ) -> LaunchOutcome {
+        self.launch_impl(request, on_progress, None)
+    }
+
+    pub fn launch_confirmed(
+        &self,
+        request: LaunchRequest,
+        on_progress: Arc<LaunchProgress>,
+        launch_deadline: Instant,
+        verify: Arc<LaunchVerifier>,
+    ) -> LaunchOutcome {
+        self.launch_impl(request, on_progress, Some((launch_deadline, verify)))
+    }
+
+    fn launch_impl(
+        &self,
+        request: LaunchRequest,
+        on_progress: Arc<LaunchProgress>,
+        confirmation: Option<(Instant, Arc<LaunchVerifier>)>,
+    ) -> LaunchOutcome {
         let mut pending = match self.pending.lock() {
             Ok(pending) => pending,
             Err(_) => return LaunchOutcome::SafeFallback(LaunchError::Probe(ProbeError::Busy)),
@@ -163,13 +202,19 @@ impl HerdrProbe {
             return LaunchOutcome::SafeFallback(LaunchError::Probe(ProbeError::Busy));
         }
         let started = self.clock.now();
-        let deadline = started + HERDR_LAUNCH_TIMEOUT;
-        let probe_deadline = started + HERDR_PROBE_TIMEOUT;
+        let deadline = confirmation
+            .as_ref()
+            .map_or(started + HERDR_LAUNCH_TIMEOUT, |(limit, _)| {
+                (*limit).min(started + HERDR_LAUNCH_TIMEOUT)
+            });
+        let probe_deadline = (started + HERDR_PROBE_TIMEOUT).min(deadline);
+        let confirms_identity = confirmation.is_some();
         let (sender, receiver) = mpsc::channel();
         let resolver = Arc::clone(&self.resolver);
         let transport = Arc::clone(&self.transport);
         let clock = Arc::clone(&self.clock);
         let cwd_resolver = Arc::clone(&self.cwd_resolver);
+        let children = Arc::clone(&self.children);
         let progress = Arc::new(Mutex::new(Phase::Preflight));
         let worker_progress = Arc::clone(&progress);
         let worker_callback = Arc::clone(&on_progress);
@@ -185,11 +230,13 @@ impl HerdrProbe {
                     transport.as_ref(),
                     clock.as_ref(),
                     cwd_resolver.as_ref(),
+                    children.as_ref(),
                     deadline,
                     probe_deadline,
                     &worker_progress,
                     &worker_callback,
                     &worker_cancelled,
+                    confirmation.as_ref().map(|(_, verify)| verify.as_ref()),
                 )
             }))
             .unwrap_or(Err(LaunchError::Probe(ProbeError::Io)));
@@ -200,12 +247,23 @@ impl HerdrProbe {
         *pending = Some(done);
         drop(pending);
         loop {
-            let remaining = deadline.saturating_duration_since(self.clock.now());
+            let (wait_until, timeout_error) = match &*progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                Phase::Confirming(_, until) => (*until, LaunchError::IdentityUnverified),
+                Phase::Submitting(_) if confirms_identity => (
+                    deadline + HERDR_IDENTITY_CONFIRM_TIMEOUT,
+                    LaunchError::IdentityUnverified,
+                ),
+                _ => (deadline, LaunchError::Probe(ProbeError::Timeout)),
+            };
+            let remaining = wait_until.saturating_duration_since(self.clock.now());
             if remaining.is_zero() {
                 cancelled.store(true, Ordering::Release);
-                return receiver.try_recv().unwrap_or_else(|_| {
-                    failed(&progress, LaunchError::Probe(ProbeError::Timeout))
-                });
+                return receiver
+                    .try_recv()
+                    .unwrap_or_else(|_| failed(&progress, timeout_error));
             }
             match receiver.recv_timeout(remaining.min(Duration::from_millis(5))) {
                 Ok(result) => return result,
@@ -225,11 +283,13 @@ fn launch_inner(
     transport: &dyn Transport,
     clock: &dyn Clock,
     cwd_resolver: &dyn CwdResolver,
+    children: &dyn ShellChildSource,
     deadline: Instant,
     probe_deadline: Instant,
     progress: &Mutex<Phase>,
     on_progress: &Arc<LaunchProgress>,
     cancelled: &AtomicBool,
+    verify: Option<&LaunchVerifier>,
 ) -> Result<LaunchOutcome, LaunchError> {
     if !input.windows {
         return Err(LaunchError::UnsupportedCommand);
@@ -264,7 +324,7 @@ fn launch_inner(
     if body["version"].as_str().is_none() || body["protocol"].as_u64().is_none() {
         return Err(incompatible());
     }
-    let _ = read_workspaces(&body["workspaces"])?;
+    let snapshot_workspaces = read_workspaces(&body["workspaces"])?;
     let _ = read_panes(&body["panes"])?;
     for key in ["tabs", "layouts", "agents"] {
         if !body[key].is_array() {
@@ -282,7 +342,13 @@ fn launch_inner(
         deadline,
     )?;
     expect_type(&workspaces, "workspace_list")?;
-    let workspaces = read_workspaces(&workspaces["workspaces"])?;
+    let mut workspaces = read_workspaces(&workspaces["workspaces"])?;
+    for workspace in &mut workspaces {
+        workspace.active_tab_id = snapshot_workspaces
+            .iter()
+            .find(|known| known.workspace_id == workspace.workspace_id)
+            .and_then(|known| known.active_tab_id.clone());
+    }
     let panes = exchange(
         transport,
         clock,
@@ -423,7 +489,7 @@ fn launch_inner(
             let target_tab = snapshot
                 .panes
                 .iter()
-                .find(|known| known.pane_id == target_pane_id)
+                .find(|known| known.pane_id == target_pane_id && known.workspace_id == workspace_id)
                 .ok_or_else(incompatible)?;
             if required_string(pane, "workspace_id")? != workspace_id
                 || required_string(pane, "pane_id")? == target_pane_id
@@ -448,30 +514,46 @@ fn launch_inner(
     set_phase(progress, Phase::Created(location.clone()));
     on_progress(HerdrPendingPhase::CreatedNoInput, (&location).into())
         .map_err(|_| LaunchError::Persistence)?;
-    let before = process_info(
-        transport,
-        clock,
-        &endpoint,
-        &location.pane_id,
-        "launch:preprocess",
-        deadline,
-    )?;
-    let shell_pid = before.shell_pid.ok_or(LaunchError::ShellUnverified)?;
-    if !before.foreground.iter().any(|process| {
-        process.pid == shell_pid
-            && matches!(
-                process.name.to_ascii_lowercase().as_str(),
-                "pwsh.exe" | "pwsh"
-            )
-    }) {
+    // 拓樸建立成功時 shell 可能尚未啟動；同一期限內只重查新 pane，不重做任何寫入。
+    let shell_pid = loop {
+        if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
+            return Err(LaunchError::ShellUnverified);
+        }
+        let before = process_info(
+            transport,
+            clock,
+            &endpoint,
+            &location.pane_id,
+            "launch:preprocess",
+            deadline,
+        )?;
+        if let Some(pid) = before.shell_pid
+            && before.foreground.iter().any(|process| {
+                process.pid == pid
+                    && (process.name.eq_ignore_ascii_case("pwsh.exe")
+                        || process.name.eq_ignore_ascii_case("pwsh"))
+            })
+        {
+            break pid;
+        }
+        // 呼叫端若先碰到期限，仍能辨識是已收到回應但尚未驗證 shell。
+        set_phase(progress, Phase::WaitingForShell(location.clone()));
+        clock.wait(
+            deadline
+                .saturating_duration_since(clock.now())
+                .min(PROCESS_POLL_INTERVAL),
+        );
+    };
+    if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
         return Err(LaunchError::ShellUnverified);
     }
+    set_phase(progress, Phase::Created(location.clone()));
     on_progress(HerdrPendingPhase::InputMaybeSubmitted, (&location).into())
         .map_err(|_| LaunchError::Persistence)?;
-    set_phase(progress, Phase::Submitting(location.clone()));
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || clock.now() >= deadline {
         return Err(LaunchError::Probe(ProbeError::Timeout));
     }
+    set_phase(progress, Phase::Submitting(location.clone()));
     let submitted = exchange(
         transport,
         clock,
@@ -480,8 +562,52 @@ fn launch_inner(
         "pane.send_input",
         json!({"pane_id": location.pane_id, "text": command, "keys": ["enter"]}),
         deadline,
-    )?;
-    expect_type(&submitted, "ok")?;
+    )
+    .and_then(|result| expect_type(&result, "ok"));
+    if let Some(verify) = verify {
+        // 即使提交回應遺失，命令仍可能已執行；從此只做唯讀身分核對。
+        let confirm_until = clock.now().min(deadline) + HERDR_IDENTITY_CONFIRM_TIMEOUT;
+        set_phase(progress, Phase::Confirming(location.clone(), confirm_until));
+        while !cancelled.load(Ordering::Acquire) && clock.now() < confirm_until {
+            let read_until = (clock.now() + HERDR_PROBE_TIMEOUT).min(confirm_until);
+            if let Ok(info) = process_info(
+                transport,
+                clock,
+                &endpoint,
+                &location.pane_id,
+                "launch:confirm",
+                read_until,
+            ) {
+                if info.shell_pid.is_some_and(|pid| pid != shell_pid) {
+                    return Err(LaunchError::IdentityUnverified);
+                }
+                if info.shell_pid == Some(shell_pid) {
+                    let mut foreground: Vec<_> = info
+                        .foreground
+                        .into_iter()
+                        .filter(|p| p.pid != shell_pid)
+                        .collect();
+                    if foreground.is_empty() {
+                        foreground = children.direct_children(shell_pid).unwrap_or_default();
+                    }
+                    if !foreground.is_empty()
+                        && clock.now() < confirm_until
+                        && let Some(identity) = verify(&foreground)
+                        && clock.now() < confirm_until
+                    {
+                        return Ok(LaunchOutcome::Confirmed { location, identity });
+                    }
+                }
+            }
+            clock.wait(
+                confirm_until
+                    .saturating_duration_since(clock.now())
+                    .min(PROCESS_POLL_INTERVAL),
+            );
+        }
+        return Err(LaunchError::IdentityUnverified);
+    }
+    submitted?;
     set_phase(progress, Phase::Submitted(location.clone()));
     loop {
         if clock.now() >= deadline {
@@ -498,11 +624,16 @@ fn launch_inner(
         if after.shell_pid != Some(shell_pid) {
             return Err(LaunchError::IdentityUnverified);
         }
-        let foreground: Vec<_> = after
+        let mut foreground: Vec<_> = after
             .foreground
             .into_iter()
             .filter(|process| process.pid != shell_pid)
             .collect();
+        if foreground.is_empty() {
+            foreground = children
+                .direct_children(shell_pid)
+                .map_err(LaunchError::Probe)?;
+        }
         if !foreground.is_empty() {
             return Ok(LaunchOutcome::Candidate {
                 location,
@@ -569,6 +700,7 @@ fn read_workspaces(value: &Value) -> Result<Vec<WorkspaceInfo>, LaunchError> {
             Ok(WorkspaceInfo {
                 workspace_id,
                 label,
+                active_tab_id: optional_string(row, "active_tab_id")?,
             })
         })
         .collect()
@@ -650,9 +782,11 @@ fn process_info(
         ),
         _ => return Err(incompatible()),
     };
-    let rows = info["foreground_processes"]
-        .as_array()
-        .ok_or_else(incompatible)?;
+    // Herdr 省略空的前景清單；欄位若有出現，仍必須是陣列。
+    let rows = match info.get("foreground_processes") {
+        None => &[][..],
+        Some(value) => value.as_array().ok_or_else(incompatible)?.as_slice(),
+    };
     let foreground = rows
         .iter()
         .map(|row| {
@@ -757,6 +891,8 @@ mod tests {
         delays: Vec<(&'static str, u64)>,
         stall: Option<(&'static str, Arc<AtomicBool>)>,
         shell: bool,
+        shell_after: usize,
+        process_replies: Vec<Value>,
         candidate: bool,
         candidate_after: usize,
     }
@@ -769,6 +905,8 @@ mod tests {
                 delays: Vec::new(),
                 stall: None,
                 shell: true,
+                shell_after: 1,
+                process_replies: Vec::new(),
                 candidate: true,
                 candidate_after: 2,
             }
@@ -846,8 +984,19 @@ mod tests {
                     json!({"type":"pane_info", "pane":{"pane_id":format!("{workspace}:p2"),"workspace_id":workspace,"tab_id":format!("{workspace}:t1"),"terminal_id":"term-split"}})
                 }
                 "pane.send_input" => json!({"type":"ok"}),
+                "pane.process_info" if process_calls < scene.process_replies.len() => {
+                    scene.process_replies[process_calls].clone()
+                }
                 "pane.process_info" => {
                     let pane_id = request["params"]["pane_id"].clone();
+                    if process_calls + 1 < scene.shell_after {
+                        let shell_pid = (process_calls != 0).then_some(10);
+                        let body = json!({"type":"pane_process_info", "process_info":{"pane_id":pane_id,"shell_pid":shell_pid,"foreground_processes":[]}});
+                        return Ok(
+                            format!("{}\n", json!({"id": request["id"], "result": body}))
+                                .into_bytes(),
+                        );
+                    }
                     let mut foreground = if scene.shell {
                         vec![json!({"pid":10,"name":"pwsh.exe"})]
                     } else {
@@ -929,6 +1078,42 @@ mod tests {
             argv: vec!["node".into(), "app.js".into()],
             windows: true,
         }
+    }
+
+    #[test]
+    fn shell_only_process_info_polls_direct_os_children_without_resending_input() {
+        struct Children(AtomicUsize);
+        impl ShellChildSource for Children {
+            fn direct_children(
+                &self,
+                shell_pid: u32,
+            ) -> Result<Vec<ForegroundProcess>, ProbeError> {
+                assert_eq!(shell_pid, 10);
+                Ok((self.0.fetch_add(1, Ordering::SeqCst) > 0)
+                    .then(|| ForegroundProcess {
+                        pid: 20,
+                        name: "node.exe".into(),
+                        argv: Some(vec![r"C:\nvm4w\nodejs\node.exe".into(), "app.js".into()]),
+                        argv0: None,
+                        cmdline: None,
+                        cwd: Some(r"\\?\C:\work\app\".into()),
+                    })
+                    .into_iter()
+                    .collect())
+            }
+        }
+        let harness = make_harness(Scene {
+            candidate: false,
+            ..Default::default()
+        });
+        let children = Arc::new(Children(AtomicUsize::new(0)));
+        let probe = harness.probe.with_shell_children(children.clone());
+        assert!(
+            matches!(probe.launch(input(true)), LaunchOutcome::Candidate { foreground, .. }
+            if foreground.len() == 1 && foreground[0].pid == 20)
+        );
+        assert_eq!(children.0.load(Ordering::SeqCst), 2);
+        assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
     }
 
     #[test]
@@ -1087,10 +1272,16 @@ mod tests {
         let scene = Scene {
             workspaces: vec![
                 json!({"workspace_id":"x","label":"other"}),
-                json!({"workspace_id":"y","label":label}),
+                json!({"workspace_id":"y","label":label,"active_tab_id":"y:t1"}),
             ],
             panes: vec![
                 pane("x:p1", "x", "c:/work/app", true),
+                pane("y:p3", "y", "c:/different", false),
+                {
+                    let mut other_tab = pane("y:p0", "y", "c:/different", false);
+                    other_tab["tab_id"] = json!("y:t2");
+                    other_tab
+                },
                 pane("y:p1", "y", "c:/different", false),
             ],
             ..Default::default()
@@ -1115,6 +1306,186 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(harness.transport.requests_for("pane.send_input").len(), 1);
+    }
+
+    #[test]
+    fn launch_replays_protocol_22_after_split_with_omitted_foreground() {
+        struct Children;
+        impl ShellChildSource for Children {
+            fn direct_children(
+                &self,
+                shell_pid: u32,
+            ) -> Result<Vec<ForegroundProcess>, ProbeError> {
+                assert_eq!(shell_pid, 75052);
+                Ok(vec![ForegroundProcess {
+                    pid: 20,
+                    name: "node.exe".into(),
+                    argv: None,
+                    argv0: None,
+                    cmdline: None,
+                    cwd: None,
+                }])
+            }
+        }
+
+        // 102 ms 的實機回應只遮罩路徑；前兩筆依鎖定版的序列化規則重建。
+        let capture: Value = serde_json::from_str(include_str!(
+            "fixtures/protocol-22-process-info-after-split.json"
+        ))
+        .unwrap();
+        let ready = &capture["result"];
+        let scene = |replies| Scene {
+            workspaces: vec![json!({"workspace_id":"w1","label":workspace_label("c:/work/app")})],
+            panes: vec![pane("w1:p1", "w1", "c:/work/app", false)],
+            process_replies: replies,
+            ..Default::default()
+        };
+        let harness = make_harness(scene(vec![
+            json!({"type":"pane_process_info","process_info":{"pane_id":"w1:p2"}}),
+            json!({"type":"pane_process_info","process_info":{"pane_id":"w1:p2","shell_pid":75052}}),
+            ready.clone(),
+            ready.clone(),
+        ]));
+        let probe = harness.probe.with_shell_children(Arc::new(Children));
+        let outcome = probe.launch(input(false));
+        assert!(
+            matches!(outcome, LaunchOutcome::Candidate { ref location, shell_pid: Some(75052), ref foreground }
+            if location.pane_id == "w1:p2" && foreground.len() == 1 && foreground[0].pid == 20),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            &harness.transport.methods()[5..],
+            [
+                "pane.split",
+                "pane.process_info",
+                "pane.process_info",
+                "pane.process_info",
+                "pane.send_input",
+                "pane.process_info"
+            ]
+        );
+        assert_eq!(
+            harness.transport.requests_for("pane.send_input")[0]["params"]["pane_id"],
+            "w1:p2"
+        );
+
+        for invalid in [Value::Null, json!({})] {
+            let mut reply = ready.clone();
+            reply["process_info"]["foreground_processes"] = invalid;
+            let harness = make_harness(scene(vec![reply, ready.clone()]));
+            assert!(matches!(
+                harness.probe.launch(input(false)),
+                LaunchOutcome::CreatedUnsubmitted {
+                    error: LaunchError::Probe(ProbeError::Incompatible),
+                    ..
+                }
+            ));
+            assert!(harness.transport.requests_for("pane.send_input").is_empty());
+        }
+    }
+
+    #[test]
+    fn confirmed_launch_only_reads_after_input_and_caps_the_two_deadlines() {
+        use agent_proc_core::types::ExecutionDomain;
+        for (lost_ack, ready_after) in [(false, 4_000), (true, 4_000), (false, 10_001)] {
+            let harness = make_harness(Scene {
+                delays: vec![("pane.send_input", 2_990)],
+                fail: lost_ack
+                    .then_some(("pane.send_input", Failure::Transport(ProbeError::Timeout))),
+                ..Default::default()
+            });
+            let clock = Arc::clone(&harness.transport.clock);
+            let started = clock.now();
+            let verify = Arc::new(move |candidates: &[ForegroundProcess]| {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].pid, 20);
+                (clock.now() >= started + Duration::from_millis(2_990 + ready_after)).then(|| {
+                    ProcessIdentity {
+                        domain: ExecutionDomain("local".into()),
+                        pid: 20,
+                        start_time: 1,
+                    }
+                })
+            });
+            let outcome = harness.probe.launch_confirmed(
+                input(true),
+                Arc::new(|_, _| Ok(())),
+                started + HERDR_LAUNCH_TIMEOUT,
+                verify,
+            );
+            let elapsed = harness.transport.clock.now() - started;
+            if ready_after < 10_000 {
+                assert!(
+                    matches!(outcome, LaunchOutcome::Confirmed { identity, .. } if identity.pid == 20)
+                );
+                assert!(elapsed >= Duration::from_millis(2_990 + ready_after));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    LaunchOutcome::SubmittedUnconfirmed {
+                        error: LaunchError::IdentityUnverified,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    elapsed,
+                    Duration::from_millis(2_990) + HERDR_IDENTITY_CONFIRM_TIMEOUT
+                );
+            }
+            assert!(elapsed <= HERDR_LAUNCH_TIMEOUT + HERDR_IDENTITY_CONFIRM_TIMEOUT);
+            let methods = harness.transport.methods();
+            let index = methods
+                .iter()
+                .position(|method| method == "pane.send_input")
+                .unwrap();
+            assert!(!methods[index + 1..].is_empty());
+            assert!(
+                methods[index + 1..]
+                    .iter()
+                    .all(|method| method == "pane.process_info")
+            );
+        }
+    }
+
+    #[test]
+    fn launch_waits_for_shell_pid_and_foreground_before_single_input() {
+        for existing in [false, true] {
+            let mut scene = Scene {
+                shell_after: 3,
+                candidate_after: 4,
+                ..Default::default()
+            };
+            let new_pane = if existing {
+                scene
+                    .workspaces
+                    .push(json!({"workspace_id":"w","label":workspace_label("c:/work/app")}));
+                scene.panes.push(pane("w:p1", "w", "c:/work/app", false));
+                "w:p2"
+            } else {
+                "new:p1"
+            };
+            let harness = make_harness(scene);
+            assert!(
+                matches!(harness.probe.launch(input(!existing)), LaunchOutcome::Candidate { location, .. } if location.pane_id == new_pane)
+            );
+            assert_eq!(
+                &harness.transport.methods()[6..],
+                [
+                    "pane.process_info",
+                    "pane.process_info",
+                    "pane.process_info",
+                    "pane.send_input",
+                    "pane.process_info"
+                ]
+            );
+            assert!(
+                harness
+                    .transport
+                    .requests_for("pane.process_info")
+                    .iter()
+                    .all(|request| request["params"]["pane_id"] == new_pane)
+            );
+        }
     }
 
     #[test]
@@ -1236,6 +1607,10 @@ mod tests {
             matches!(outcome, LaunchOutcome::CreatedUnsubmitted {resource:PendingResource {pane_id:Some(ref id), ..}, error:LaunchError::ShellUnverified} if id == "new:p1")
         );
         assert!(harness.transport.requests_for("pane.send_input").is_empty());
+        assert_eq!(
+            harness.transport.requests_for("pane.process_info").len(),
+            120
+        );
     }
 
     #[test]

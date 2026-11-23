@@ -7,6 +7,9 @@ edition = "2024"
 name = "agent-proc"
 path = "src/main.rs"
 
+[features]
+herdr-acceptance = ["agent-proc-daemon/herdr-acceptance"]
+
 [dependencies]
 agent-proc-core = { path = "../core" }
 agent-proc-daemon = { version = "0.1.0", path = "../daemon" }

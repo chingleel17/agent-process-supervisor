@@ -14,6 +14,19 @@ use agent_proc_daemon::platform::{
 
 static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+#[test]
+fn canonical_cwd_accepts_verbatim_prefix_and_trailing_separator() {
+    let cwd = std::env::current_dir().unwrap();
+    let plain = cwd.to_string_lossy();
+    let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain);
+    let decorated = PathBuf::from(format!("\\\\?\\{plain}\\"));
+    assert_eq!(
+        SystemProjectPaths.canonicalize(&cwd).unwrap(),
+        SystemProjectPaths.canonicalize(&decorated).unwrap()
+    );
+}
+
 struct TempTree(PathBuf);
 
 impl TempTree {

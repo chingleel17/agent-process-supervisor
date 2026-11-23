@@ -112,13 +112,19 @@ impl RequestHandler for FakeHandler {
             },
             Request::Stop(request) => {
                 let denied = matches!(&request.target, ScopeTarget::Id { scope_id } if scope_id.0 == "scope-denied");
+                let herdr = matches!(&request.target, ScopeTarget::Id { scope_id } if scope_id.0 == "scope-herdr");
                 let mut scope = summary();
+                if herdr {
+                    scope.host_surface = "herdr".into();
+                    scope.ownership = Ownership::Managed;
+                    scope.herdr_stop_verified = request.dry_run;
+                }
                 scope.scope_id = ScopeId("scope-fixture".into());
                 if !request.dry_run && !denied {
                     scope.process_status = ProcessStatus::Stopped;
                 }
                 Response::Stop(Box::new(StopResponse {
-                    pane_candidate: None,
+                    pane_candidate: herdr.then(|| "fixture-pane".into()),
                     unstoppable_reason: None,
                     scope,
                     dry_run: request.dry_run,
@@ -640,6 +646,17 @@ fn stop_forwards_exact_target_preview_and_returns_failure_exit_code() {
         assert!(!area.invoke(&area.root, &args).status.success());
     }
     assert_eq!(area.requests.lock().unwrap().len(), count);
+}
+
+#[test]
+fn herdr_stop_preview_preserves_stoppable_through_ipc_and_cli_json() {
+    let area = Area::new();
+    let output = area.invoke(&area.root, &["stop", "scope-herdr", "--dry-run", "--json"]);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["stoppable"], true);
+    assert_eq!(value["cleanup"]["attempts"], 0);
+    assert_eq!(value["pane_candidate"], "fixture-pane");
 }
 
 #[test]

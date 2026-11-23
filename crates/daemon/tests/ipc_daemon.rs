@@ -108,7 +108,16 @@ impl TestArea {
 impl Drop for TestArea {
     fn drop(&mut self) {
         if self.started {
-            let output = self.invoke("stop", &self.root);
+            let mut output = self.invoke("stop", &self.root);
+            // 高併行 fixture 測試可能讓控制連線先逾時，但停止請求已被 daemon 受理；
+            // 只重試本測試的隔離端點，讓收尾完成後再判定是否仍有殘留。
+            for attempt in 1..=3 {
+                if output.status.success() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50 * attempt));
+                output = self.invoke("stop", &self.root);
+            }
             // 測試本身已失敗時不可再 panic，否則二次 panic 會中止整個測試程序並遮蔽原始錯誤。
             if !std::thread::panicking() {
                 assert!(

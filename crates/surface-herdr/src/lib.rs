@@ -29,8 +29,8 @@ mod windows;
 
 pub use label::workspace_label;
 pub use launch::{
-    ForegroundProcess, HERDR_LAUNCH_TIMEOUT, LaunchError, LaunchLocation, LaunchOutcome,
-    LaunchProgress, LaunchRequest, PendingResource,
+    ForegroundProcess, HERDR_IDENTITY_CONFIRM_TIMEOUT, HERDR_LAUNCH_TIMEOUT, LaunchError,
+    LaunchLocation, LaunchOutcome, LaunchProgress, LaunchRequest, LaunchVerifier, PendingResource,
 };
 pub use quoting::{QuoteError, encode_pwsh_argv};
 pub use readonly::{
@@ -123,6 +123,22 @@ pub trait EndpointResolver: Send + Sync {
     ) -> Result<String, ProbeError>;
 }
 
+mod endpoint_cache;
+pub use endpoint_cache::EndpointCache;
+use endpoint_cache::{CachingResolver, InvalidatingTransport};
+
+/// 只補充已辨識 shell 的直接 OS 子程序候選；是否為原服務仍由 daemon 核身分。
+pub trait ShellChildSource: Send + Sync {
+    fn direct_children(&self, shell_pid: u32) -> Result<Vec<ForegroundProcess>, ProbeError>;
+}
+
+struct NoShellChildren;
+impl ShellChildSource for NoShellChildren {
+    fn direct_children(&self, _: u32) -> Result<Vec<ForegroundProcess>, ProbeError> {
+        Ok(Vec::new())
+    }
+}
+
 pub trait Transport: Send + Sync {
     /// 傳回包含換行符號的單一回應；實作須遵守期限與單行上限。
     fn exchange(
@@ -162,62 +178,78 @@ impl EndpointResolver for CliResolver {
                 Ok(endpoint.clone())
             };
         }
+        parse_session_list(&session_list(deadline, clock)?, target)
+    }
+}
+
+impl CliResolver {
+    /// 僅供隔離驗收：必須是唯一、執行中且非 default 的命名 session。
+    pub fn isolated_session_endpoint(
+        &self,
+        name: &str,
+        deadline: Instant,
+        clock: &dyn Clock,
+    ) -> Result<String, ProbeError> {
+        parse_isolated_session_list(&session_list(deadline, clock)?, name)
+    }
+}
+
+fn session_list(deadline: Instant, clock: &dyn Clock) -> Result<Vec<u8>, ProbeError> {
+    if clock.now() >= deadline {
+        return Err(ProbeError::Timeout);
+    }
+    let mut command = Command::new("herdr");
+    command
+        .args(["session", "list", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
+        .spawn()
+        .map_err(|error| classify_cli_spawn(&error))?;
+    let mut stdout = child.stdout.take().ok_or(ProbeError::Discovery)?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .by_ref()
+            .take((MAX_DISCOVERY_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let status = loop {
         if clock.now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // 保留 reader 至 pipe 關閉，避免逾時後累積讀取執行緒。
+            let _ = reader.join();
             return Err(ProbeError::Timeout);
         }
-        let mut command = Command::new("herdr");
-        command
-            .args(["session", "list", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = command
-            .spawn()
-            .map_err(|error| classify_cli_spawn(&error))?;
-        let mut stdout = child.stdout.take().ok_or(ProbeError::Discovery)?;
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .by_ref()
-                .take((MAX_DISCOVERY_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
-        let status = loop {
-            if clock.now() >= deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(
+                Duration::from_millis(2).min(deadline.saturating_duration_since(clock.now())),
+            ),
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // 保留 reader 至 pipe 關閉，避免逾時後累積讀取執行緒。
                 let _ = reader.join();
-                return Err(ProbeError::Timeout);
+                return Err(ProbeError::Discovery);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => std::thread::sleep(
-                    Duration::from_millis(2).min(deadline.saturating_duration_since(clock.now())),
-                ),
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return Err(ProbeError::Discovery);
-                }
-            }
-        };
-        let bytes = reader
-            .join()
-            .map_err(|_| ProbeError::Discovery)?
-            .map_err(|_| ProbeError::Discovery)?;
-        if clock.now() >= deadline {
-            return Err(ProbeError::Timeout);
         }
-        if !status.success() || bytes.len() > MAX_DISCOVERY_BYTES {
-            return Err(ProbeError::Discovery);
-        }
-        parse_session_list(&bytes, target)
+    };
+    let bytes = reader
+        .join()
+        .map_err(|_| ProbeError::Discovery)?
+        .map_err(|_| ProbeError::Discovery)?;
+    if clock.now() >= deadline {
+        return Err(ProbeError::Timeout);
     }
+    if !status.success() || bytes.len() > MAX_DISCOVERY_BYTES {
+        return Err(ProbeError::Discovery);
+    }
+    Ok(bytes)
 }
 
 fn parse_session_list(bytes: &[u8], target: &HerdrTarget) -> Result<String, ProbeError> {
@@ -232,6 +264,26 @@ fn parse_session_list(bytes: &[u8], target: &HerdrTarget) -> Result<String, Prob
         })
         .and_then(|entry| entry["socket_path"].as_str())
         .filter(|endpoint| !endpoint.is_empty())
+        .map(str::to_owned)
+        .ok_or(ProbeError::NotFound)
+}
+
+fn parse_isolated_session_list(bytes: &[u8], name: &str) -> Result<String, ProbeError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| ProbeError::Discovery)?;
+    let sessions = value["sessions"].as_array().ok_or(ProbeError::Discovery)?;
+    let mut matches = sessions
+        .iter()
+        .filter(|entry| entry["name"].as_str() == Some(name));
+    let only = matches.next().ok_or(ProbeError::NotFound)?;
+    if matches.next().is_some()
+        || only["default"].as_bool() != Some(false)
+        || only["running"].as_bool() != Some(true)
+    {
+        return Err(ProbeError::Incompatible);
+    }
+    only["socket_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
         .map(str::to_owned)
         .ok_or(ProbeError::NotFound)
 }
@@ -275,6 +327,7 @@ pub struct HerdrProbe {
     clock: Arc<dyn Clock>,
     readiness: Arc<dyn AdapterReadiness>,
     cwd_resolver: Arc<dyn CwdResolver>,
+    children: Arc<dyn ShellChildSource>,
     pending: Mutex<Option<Arc<AtomicBool>>>,
 }
 
@@ -291,22 +344,60 @@ impl HerdrProbe {
             clock,
             readiness,
             cwd_resolver: Arc::new(OsCwdResolver),
+            children: Arc::new(NoShellChildren),
             pending: Mutex::new(None),
         }
     }
 
     pub fn native() -> Self {
+        let cache = Arc::new(EndpointCache::default());
+        let resolver = Arc::new(CliResolver);
         Self::new(
-            Arc::new(CliResolver),
+            resolver.clone(),
             Arc::new(NativeTransport),
             Arc::new(SystemClock),
             Arc::new(PendingAdapter),
         )
+        .with_cached_endpoint_resolver(
+            Arc::new(CachingResolver {
+                cache: Arc::clone(&cache),
+                inner: resolver,
+            }),
+            cache,
+        )
+    }
+
+    /// 替換端點解析來源；傳輸失敗會清除同一份快取。
+    pub fn with_cached_endpoint_resolver(
+        mut self,
+        resolver: Arc<dyn EndpointResolver>,
+        cache: Arc<EndpointCache>,
+    ) -> Self {
+        self.resolver = resolver;
+        self.transport = Arc::new(InvalidatingTransport {
+            cache,
+            inner: self.transport,
+        });
+        self
+    }
+
+    /// 在現有傳輸外加上呼叫端提供的包裝層。
+    pub fn with_transport_wrapper(
+        mut self,
+        wrap: impl FnOnce(Arc<dyn Transport>) -> Arc<dyn Transport>,
+    ) -> Self {
+        self.transport = wrap(self.transport);
+        self
     }
 
     /// 可注入 canonical cwd 解析器，測試不依賴使用者檔案系統。
     pub fn with_cwd_resolver(mut self, resolver: Arc<dyn CwdResolver>) -> Self {
         self.cwd_resolver = resolver;
+        self
+    }
+
+    pub fn with_shell_children(mut self, source: Arc<dyn ShellChildSource>) -> Self {
+        self.children = source;
         self
     }
 

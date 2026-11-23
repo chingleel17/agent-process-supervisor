@@ -1,0 +1,19 @@
+{
+  "id": "cap:pi",
+  "result": {
+    "type": "pane_process_info",
+    "process_info": {
+      "pane_id": "w1:p2",
+      "shell_pid": 75052,
+      "foreground_process_group_id": 75052,
+      "foreground_processes": [{
+        "pid": 75052,
+        "name": "pwsh.exe",
+        "argv0": "D:\\fixture\\WindowsApps\\pwsh.exe",
+        "argv": ["D:\\fixture\\WindowsApps\\pwsh.exe", "-NoExit", "-Command", "if ($null -eq $global:__HerdrOriginalPrompt) { $global:__HerdrOriginalPrompt = $function:prompt; function global:prompt { $out = @(& $global:__HerdrOriginalPrompt) -join ' '; $loc = $ExecutionContext.SessionState.Path.CurrentLocation; if ($loc.Provider.Name -eq 'FileSystem') { try { [Environment]::CurrentDirectory = $loc.ProviderPath } catch {}; $esc = [string][char]27; $out += $esc + ']9;9;' + $loc.ProviderPath + $esc + '\\' }; $out } }"],
+        "cmdline": "D:\\fixture\\WindowsApps\\pwsh.exe -NoExit -Command \"if ($null -eq $global:__HerdrOriginalPrompt) { $global:__HerdrOriginalPrompt = $function:prompt; function global:prompt { $out = @(& $global:__HerdrOriginalPrompt) -join ' '; $loc = $ExecutionContext.SessionState.Path.CurrentLocation; if ($loc.Provider.Name -eq 'FileSystem') { try { [Environment]::CurrentDirectory = $loc.ProviderPath } catch {}; $esc = [string][char]27; $out += $esc + ']9;9;' + $loc.ProviderPath + $esc + '\\' }; $out } }\"",
+        "cwd": "D:\\fixture\\evidence\\"
+      }]
+    }
+  }
+}

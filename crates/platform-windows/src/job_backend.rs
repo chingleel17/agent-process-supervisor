@@ -47,6 +47,8 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::command_resolution;
 use crate::observer::WindowsObserver;
+use crate::{herdr_tree, system};
+use agent_proc_core::evidence::MissingReason;
 
 const JOB_ACCESS: u32 = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 const WAIT_TIMEOUT_MS: u32 = 5_000;
@@ -838,6 +840,39 @@ impl ProcessBackend for WindowsJobBackend {
         boundary: &BoundaryReference,
         identity: &ProcessIdentity,
     ) -> Result<Vec<ProcessIdentity>, CoreError> {
+        if matches!(boundary, BoundaryReference::HerdrPane { .. }) {
+            // 僅唯讀盤點；validate_stop／terminate 仍不接受 HerdrPane，不能當作 Job 停止權。
+            let relationships = system::process_parent_ids().map_err(|cause| {
+                failure(
+                    ErrorCode::IdentityUnverified,
+                    "無法盤點 Herdr OS 程序樹",
+                    cause,
+                )
+            })?;
+            let observe = |pid| match WindowsObserver.observe(pid).start_time {
+                Evidence::Present(start_time) => Ok(Some(ProcessIdentity {
+                    domain: identity.domain.clone(),
+                    pid,
+                    start_time,
+                })),
+                Evidence::Missing(MissingReason::ProcessExited) => Ok(None),
+                Evidence::Missing(_) => Err(failure(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 程序樹身分無法讀取",
+                    pid,
+                )),
+            };
+            let parent = |pid| match WindowsObserver.parent_pid(pid) {
+                Ok(pid) => Ok(Some(pid)),
+                Err(MissingReason::ProcessExited) => Ok(None),
+                Err(_) => Err(failure(
+                    ErrorCode::IdentityUnverified,
+                    "Herdr 程序樹 parent 無法核對",
+                    pid,
+                )),
+            };
+            return herdr_tree::members(identity, &relationships, observe, parent);
+        }
         let inspected = self.inspect_boundary(boundary, identity)?;
         let BoundaryReference::WindowsJob { name } = boundary else {
             unreachable!("inspect_boundary 已拒絕非 Job 邊界")

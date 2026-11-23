@@ -97,3 +97,35 @@ pub fn process_ids() -> io::Result<Vec<(u32, Option<String>)>> {
     }
     Ok(result)
 }
+
+/// Toolhelp 的 parent PID 只是瞬間的直接親子候選，呼叫者須再核對 parent 與 child 建立時間。
+pub fn direct_child_ids(parent_pid: u32) -> io::Result<Vec<u32>> {
+    Ok(process_parent_ids()?
+        .into_iter()
+        .filter_map(|(pid, parent)| (parent == parent_pid).then_some(pid))
+        .collect())
+}
+
+/// 一次 Toolhelp 快照的 PID／parent PID；關係只作候選，消費端必須重驗身分。
+pub fn process_parent_ids() -> io::Result<Vec<(u32, u32)>> {
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = Snapshot(raw);
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut result = Vec::new();
+    loop {
+        if entry.th32ProcessID != entry.th32ParentProcessID {
+            result.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        }
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            break;
+        }
+    }
+    Ok(result)
+}

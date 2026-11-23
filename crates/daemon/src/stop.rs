@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_proc_core::discovery::observed_argv_fingerprint;
 use agent_proc_core::evidence::{Evidence, MissingReason};
-use agent_proc_core::fingerprint::fingerprint_argv;
 use agent_proc_core::protocol::{
     CleanupReport, ProcessMember, Response, StopFailure, StopRequest, StopResponse,
 };
@@ -52,13 +52,11 @@ impl Coordinator {
                 "外部服務沒有 Herdr 停止授權",
             ));
         }
-        if scope.surface_status == SurfaceStatus::Unreachable {
-            return Err(denied(
-                ErrorCode::SurfaceUnreachable,
-                "Herdr surface 無法即時核對",
-            ));
-        }
-        if scope.surface_status != SurfaceStatus::Active {
+        // 暫時失聯是快取狀態；停止仍以本次 15 秒期限內的即時核對為準。
+        if !matches!(
+            scope.surface_status,
+            SurfaceStatus::Active | SurfaceStatus::Unreachable
+        ) {
             return Err(denied(ErrorCode::IdentityUnverified, "原 pane 已失去對應"));
         }
         let surface = &launch.surface;
@@ -111,6 +109,11 @@ impl Coordinator {
         let paths = Arc::clone(&self.paths);
         let registry = Arc::clone(&self.registry);
         let fingerprint = record.argv_fingerprint.clone();
+        let original_program = launch
+            .argv_redacted
+            .first()
+            .cloned()
+            .ok_or_else(|| denied(ErrorCode::IdentityUnverified, "缺少原服務 argv 識別"))?;
         let saved_scope = scope.clone();
         let known = members.clone();
         let root = identity.clone();
@@ -130,7 +133,8 @@ impl Coordinator {
                                 root_alive = true;
                                 let valid = evidence.pid == Evidence::Present(root.pid)
                                     && matches!(evidence.argv, Evidence::Present(ref argv)
-                                    if fingerprint_argv(argv, windows_domain(&saved_scope.service_key)) == fingerprint)
+                                    if observed_argv_fingerprint(paths.as_ref(), &original_program, argv,
+                                        windows_domain(&saved_scope.service_key)) == fingerprint)
                                     && matches!(evidence.cwd, Evidence::Present(ref path)
                                     if paths.canonicalize(std::path::Path::new(path)).ok().as_deref() == Some(cwd.as_path()))
                                     && observer
@@ -214,7 +218,7 @@ impl Coordinator {
 
     fn stop_herdr_scope(
         &self,
-        record: ScopeRecord,
+        mut record: ScopeRecord,
         launch: Option<ScopeLaunch>,
         mut report: StopResponse,
         request: &StopRequest,
@@ -235,6 +239,48 @@ impl Coordinator {
                 "缺少 Herdr launch 紀錄",
             ));
         };
+        let root_exited =
+            launch
+                .root_pid
+                .zip(record.pid_start_time)
+                .is_some_and(|(pid, start_time)| {
+                    let root = ProcessIdentity {
+                        domain: record.summary.service_key.domain.clone(),
+                        pid,
+                        start_time,
+                    };
+                    match self.observer.observe(&root.domain, root.pid).start_time {
+                        Evidence::Missing(MissingReason::ProcessExited) => true,
+                        Evidence::Present(start) => start != root.start_time,
+                        Evidence::Missing(_) => false,
+                    }
+                });
+        if root_exited {
+            // 原服務已退出，不將目前 pane 內的程序當成停止目標。
+            if request.dry_run {
+                report.scope.process_status = ProcessStatus::Stopped;
+                report.scope.readiness = Readiness::Unknown;
+                report.scope.readiness_reason = None;
+                report.scope.actual_port = None;
+                report.scope.port_drifted = false;
+                report.unstoppable_reason = Some("原服務已由 OS 證實結束".into());
+            } else {
+                // 沿用一般校正流程寫入外部退出事件、更新登錄並清除 readiness 快取。
+                self.verify(&mut record)?;
+                report.scope = record.summary;
+                if report.scope.process_status != ProcessStatus::Stopped {
+                    return Ok(herdr_denied(
+                        report,
+                        ErrorCode::IdentityUnverified,
+                        "無法再次確認原服務已結束",
+                    ));
+                }
+                report.cleanup.complete = true;
+            }
+            report.scope.herdr_stop_verified = false;
+            report.members.clear();
+            return Ok(report);
+        }
         let (input, observer, identity, known) =
             match self.herdr_stop_plan(&record, &launch, deadline, !request.dry_run) {
                 Ok(plan) => plan,
@@ -254,7 +300,11 @@ impl Coordinator {
             report.unstoppable_reason = Some(stop_fault_message(fault).into());
         }
         if outcome.attempts == 0 || request.dry_run {
-            report.scope.herdr_stop_verified = outcome.fault.is_none();
+            report.scope.herdr_stop_verified =
+                request.dry_run && outcome.attempts == 0 && outcome.fault.is_none();
+            if report.scope.herdr_stop_verified {
+                report.scope.surface_status = SurfaceStatus::Active;
+            }
             if let Some(fault) = outcome.fault {
                 return Ok(herdr_denied(
                     report,

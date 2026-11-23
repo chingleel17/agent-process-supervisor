@@ -16,7 +16,7 @@ use crate::{
     workspace_label,
 };
 
-pub const HERDR_READ_TIMEOUT: Duration = Duration::from_millis(500);
+pub const HERDR_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MAX_PANE_READ_LINES: u32 = 256;
 const MAX_PANE_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -28,6 +28,9 @@ pub enum ReadonlyError {
     PermissionDenied,
     TerminalMismatch,
     Incompatible,
+    InvalidReconcileTarget,
+    InvalidReconcilePane,
+    InvalidReconcileProcessInfo,
     ResponseTooLarge,
     NotDedicatedPane,
     Workspace(WorkspaceIssue),
@@ -117,6 +120,7 @@ impl HerdrProbe {
         &self,
         input: DiscoveryRequest,
     ) -> Result<Vec<DiscoveryCandidate>, ReadonlyError> {
+        let children = Arc::clone(&self.children);
         self.run_readonly(move |resolver, transport, clock, cwd_resolver, deadline| {
             let endpoint = resolver
                 .resolve(&input.target, deadline, clock)
@@ -174,6 +178,7 @@ impl HerdrProbe {
                 let processes = info["foreground_processes"]
                     .as_array()
                     .ok_or(ReadonlyError::Incompatible)?;
+                let initial = candidates.len();
                 for process in processes {
                     let pid = pid(process, "pid")?;
                     let name = field(process, "name")?.to_owned();
@@ -187,6 +192,22 @@ impl HerdrProbe {
                             name,
                             argv,
                             cwd,
+                        });
+                    }
+                }
+                if candidates.len() == initial
+                    && let Some(shell) = shell_pid
+                {
+                    for process in children
+                        .direct_children(shell)
+                        .map_err(ReadonlyError::Transport)?
+                    {
+                        candidates.push(DiscoveryCandidate {
+                            pane_id: pane.pane_id.clone(),
+                            pid: process.pid,
+                            name: process.name,
+                            argv: process.argv,
+                            cwd: process.cwd,
                         });
                     }
                 }
@@ -419,6 +440,7 @@ fn snapshot(body: &Value) -> Result<WorkspaceSnapshot, ReadonlyError> {
             }
             Ok(crate::selection::WorkspaceInfo {
                 workspace_id,
+                active_tab_id: optional_string(item, "active_tab_id")?,
                 label: item["label"]
                     .as_str()
                     .ok_or(ReadonlyError::Incompatible)?

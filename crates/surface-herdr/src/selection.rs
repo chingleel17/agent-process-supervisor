@@ -6,6 +6,7 @@ use std::path::Path;
 pub struct WorkspaceInfo {
     pub workspace_id: String,
     pub label: String,
+    pub active_tab_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,21 +100,18 @@ pub fn select_workspace(
         _ => return absent(create_workspace, WorkspaceIssue::Ambiguous),
     };
     let selected = selected.expect("唯一工作區已解析");
-    let panes: Vec<_> = snapshot
+    // 分割錨點只決定位置，不以目前焦點推論工作區或程序身分。
+    let target = snapshot
         .panes
         .iter()
         .filter(|pane| pane.workspace_id == selected.workspace_id)
-        .collect();
-    let target = match panes.as_slice() {
-        [only] => Some(*only),
-        _ => {
-            let focused: Vec<_> = panes.iter().filter(|pane| pane.focused).collect();
-            match focused.as_slice() {
-                [only] => Some(**only),
-                _ => None,
-            }
-        }
-    };
+        .filter(|pane| {
+            selected
+                .active_tab_id
+                .as_ref()
+                .is_none_or(|tab| *tab == pane.tab_id)
+        })
+        .min_by(|left, right| left.pane_id.cmp(&right.pane_id));
     match target {
         Some(pane) => WorkspaceDecision::Existing {
             workspace_id: selected.workspace_id.clone(),
@@ -157,6 +155,7 @@ mod tests {
                 .map(|(id, label)| WorkspaceInfo {
                     workspace_id: (*id).into(),
                     label: (*label).into(),
+                    active_tab_id: None,
                 })
                 .collect(),
             panes: panes
@@ -219,8 +218,8 @@ mod tests {
         let data = snapshot(
             &[("x", "other"), ("y", "other")],
             &[
-                ("x:p1", "x", r"C:\專案 A\web", true),
-                ("x:p2", "x", "c:/專案 a/web", false),
+                ("x:p2", "x", r"C:\專案 A\web", true),
+                ("x:p1", "x", "c:/專案 a/web", false),
                 ("y:p1", "y", "C:/other", false),
             ],
         );
