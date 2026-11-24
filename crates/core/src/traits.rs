@@ -82,6 +82,7 @@ pub trait Registry {
     }
 
     /// 列出 scope；`project` 為 `None` 時列出全部已知專案。
+    /// 同一 ServiceKey 的紀錄依建立順序排列，最早建立者在前。
     fn list(&self, project: Option<&ProjectId>) -> Result<Vec<ScopeSummary>, CoreError> {
         let _ = project;
         Err(unsupported("list"))

@@ -50,6 +50,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - 已有 `init`：安裝通用 Skill；與 daemon、專案服務的生命週期分離。
 - 已有基本 `ensure`／`start`／`run`、`list`／`inspect`／有界 `logs`、`daemon start|stop|status`；以 `--help` 與實際版本為準。
+- `agent-proc list` 預設列出目前專案未標為 `STOPPED` 的 scope；加 `--history` 一併列出已停止紀錄，文字表格與 `--json` 都適用。`--all` 可跨專案列出，文字表格會加上 `PROJECT` 欄。
 - 已有 `stop <scope> [--dry-run] [--json]`：重新驗證 managed 邊界與程序身分，優雅停止後按平台政策強制回收，再回報清理結果；不停止 OBSERVED 外部服務。
 - Herdr 停止序列僅於隔離注入 provider 下提供：dry-run 唯讀核對並以可選 `pane_candidate`／`unstoppable_reason` 說明候選與拒絕原因；正式 Herdr provider 維持不可用，不會對使用者 pane 送鍵或關閉。
 - 已有 `pending resolve <scope_id> --acknowledge-duplicate-risk [--json]`：僅以精確 ID 人工解除未驗證的 Herdr 啟動保護；**不停止原服務**，原服務可能仍在執行，下次 ensure 可能重複啟動。JSON 回傳 `resolution: released_unverified`、`process_status: RELEASED_UNVERIFIED` 與 `risk: may_duplicate_launch`。
@@ -59,7 +60,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 非 CI 的 auto 會以本次 client 指定的 Herdr 目標進行最多 500ms 的唯讀探測；連線成功但 adapter 未就緒時回 `provider_not_ready`，端點不存在、權限拒絕、逾時、不相容、CLI 缺失或 probe 繁忙時回對應的固定分類。原因不包含端點路徑或 Herdr 回應內容；明確 managed 與 auto+CI 不執行 Herdr 探測。
 - `logs` 回應新增可選 `source`（`managed`／`herdr`）；Herdr pane 日誌只在測試注入 provider 驗證，正式 Herdr provider 仍不可用。Herdr 的 `--since` 明確拒絕；`--follow` 以有界 pane 快照輪詢，可能漏行或重複，取消或 client 離線即停止後續輪詢。Managed 的 since／follow 尚待後續工作。Herdr port owner 不能驗證時回報 `readiness_reason: port_ownership_unverified`，不因 TCP 可連就判 READY。
 
-先預覽明確 scope，再依使用者需求停止；名稱必須在 project／domain 中唯一，否則回報候選 ID：
+先預覽明確 scope，再依使用者需求停止。以名稱查詢時，優先選取同專案、同執行域中唯一未標為 `STOPPED` 的 scope；若有多筆未停止紀錄，回報候選 ID。若全為 `STOPPED`，則選最近建立的一筆：
 
 ```powershell
 agent-proc stop <scope-id> --dry-run --json

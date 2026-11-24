@@ -1560,12 +1560,16 @@ impl Coordinator {
                             && scope.service_key.service_name == *service_name
                     })
                     .collect();
-                if matches.len() > 1 {
+                let current: Vec<_> = matches
+                    .iter()
+                    .filter(|scope| scope.process_status != ProcessStatus::Stopped)
+                    .collect();
+                if current.len() > 1 {
                     return Err(error(
                         ErrorCode::InvalidRequest,
                         format!(
                             "服務名稱對應多個 scope，請指定 scope_id：{}",
-                            matches
+                            current
                                 .iter()
                                 .map(|scope| scope.scope_id.0.as_str())
                                 .collect::<Vec<_>>()
@@ -1573,7 +1577,8 @@ impl Coordinator {
                         ),
                     ));
                 }
-                match matches.first() {
+                // SQLite 已依建立順序（rowid）列出同名 scope；last_verified 會隨查詢更新。
+                match current.first().copied().or_else(|| matches.last()) {
                     Some(scope) => self.registry.find(&scope.scope_id)?,
                     None => None,
                 }

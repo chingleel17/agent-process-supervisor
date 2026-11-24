@@ -12,6 +12,7 @@ dependencies = [
  "dialoguer",
  "serde",
  "serde_json",
+ "unicode-width",
  "windows-sys",
 ]
 

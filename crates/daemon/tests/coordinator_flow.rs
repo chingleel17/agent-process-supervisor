@@ -1953,6 +1953,57 @@ fn validated_descendants_can_stop_without_touching_reused_root_pid() {
 }
 
 #[test]
+fn scope_name_prefers_non_stopped_then_newest_inserted_history() {
+    let fixture = Fixture::new();
+    let id = fixture.managed("web-history");
+    let path = fixture.directory.join("name-history.sqlite");
+    let registry = Arc::new(SqliteRegistry::open(&path, "test-boot").unwrap());
+    let mut oldest = fixture.registry.find(&id).unwrap().unwrap();
+    let live = oldest.clone();
+    oldest.summary.scope_id = ScopeId("scope-z-old".into());
+    oldest.summary.process_status = ProcessStatus::Stopped;
+    oldest.summary.last_verified = Some("2099-01-01T00:00:00Z".into());
+    registry.create(&oldest).unwrap();
+    registry.create(&live).unwrap();
+    let mut latest = oldest;
+    latest.summary.scope_id = ScopeId("scope-a-latest".into());
+    latest.summary.last_verified = None;
+    registry.create(&latest).unwrap();
+    let coordinator = Coordinator::new(
+        registry.clone(),
+        fixture.backend.clone(),
+        Arc::new(Observer(fixture.backend.clone())),
+        fixture.enumerator.clone(),
+        Arc::new(Paths),
+        fixture.health.clone(),
+        fixture.ports.clone(),
+        fixture.directory.clone(),
+        Arc::new(TestClock),
+        Arc::new(Ids(AtomicUsize::new(0))),
+    );
+    let inspect = || {
+        let key = &live.summary.service_key;
+        let response = coordinator.handle(Request::Inspect(InspectRequest {
+            target: ScopeTarget::Name {
+                project: key.project.clone(),
+                domain: key.domain.clone(),
+                service_name: key.service_name.clone(),
+            },
+            refresh: false,
+        }));
+        let Response::Inspect(detail) = response else {
+            panic!("預期唯一查詢結果：{response:?}")
+        };
+        detail.summary.scope_id
+    };
+    assert_eq!(inspect(), live.summary.scope_id);
+    let mut stopped = live.summary.clone();
+    stopped.process_status = ProcessStatus::Stopped;
+    registry.save(&stopped).unwrap();
+    assert_eq!(inspect(), latest.summary.scope_id);
+}
+
+#[test]
 fn stop_is_project_scoped_and_ambiguous_names_list_candidate_ids() {
     let fixture = Fixture::new();
     let id = fixture.managed("web");
