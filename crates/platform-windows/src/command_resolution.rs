@@ -4,7 +4,9 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -31,14 +33,17 @@ pub(crate) struct PreparedCommand {
 /// 依據：https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/process/windows.rs#L180-L203
 /// 依據：https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/process/windows.rs#L350-L477
 pub fn executable_path(program: &str) -> Option<PathBuf> {
-    let (path, kind) = resolve_with(
+    let (path, kind) = resolve(program).ok()?;
+    (kind == Kind::Executable).then_some(path)
+}
+
+fn resolve(program: &str) -> io::Result<(PathBuf, Kind)> {
+    resolve_with(
         program,
         env::var_os("PATH").as_deref(),
         env::var_os("PATHEXT").as_deref(),
         Path::is_file,
     )
-    .ok()?;
-    (kind == Kind::Executable).then_some(path)
 }
 
 fn resolve_with(
@@ -126,12 +131,7 @@ fn kind(extension: &str) -> Option<Kind> {
 }
 
 pub(crate) fn prepare(program: &str, args: &[String]) -> io::Result<PreparedCommand> {
-    let (resolved, kind) = resolve_with(
-        program,
-        env::var_os("PATH").as_deref(),
-        env::var_os("PATHEXT").as_deref(),
-        Path::is_file,
-    )?;
+    let (resolved, kind) = resolve(program)?;
     let (application, command_line) = match kind {
         Kind::Executable => {
             // lpApplicationName 是解析後路徑；PEB 命令列 argv[0] 保持使用者原值。
@@ -152,10 +152,31 @@ pub(crate) fn prepare(program: &str, args: &[String]) -> io::Result<PreparedComm
     })
 }
 
+/// 沿用 managed 的解析與批次引數規則，前景執行並等待原始退出狀態。
+pub fn run_foreground(program: &str, args: &[String]) -> io::Result<ExitStatus> {
+    let (resolved, kind) = resolve(program)?;
+    match kind {
+        Kind::Executable => Command::new(resolved).args(args).status(),
+        Kind::Batch => {
+            let escaped = OsString::from_wide(&batch_arguments(&resolved, args)?);
+            Command::new(system_command_prompt()?)
+                .raw_arg(escaped)
+                .status()
+        }
+    }
+}
+
 /// 依 Rust 1.99.0 make_bat_command_line/append_bat_arg：cmd.exe /e:ON /v:OFF /d /c，
 /// Regular 引數的 CR/LF/NUL 拒絕、百分號替換、cmd 特殊字元引號處理。
 /// 依據：https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/args/windows.rs#L215-L343
 pub(crate) fn batch_command_line(script: &Path, args: &[String]) -> io::Result<Vec<u16>> {
+    let mut command: Vec<u16> = "cmd.exe ".encode_utf16().collect();
+    command.extend(batch_arguments(script, args)?);
+    command.push(0);
+    Ok(command)
+}
+
+fn batch_arguments(script: &Path, args: &[String]) -> io::Result<Vec<u16>> {
     // cmd.exe 不能以 Windows verbatim 前綴執行批次檔；只對已解析的本機 drive/UNC 路徑移除此表示前綴。
     let script = cmd_script_path(script)?;
     let script: Vec<u16> = script.as_os_str().encode_wide().collect();
@@ -168,7 +189,7 @@ pub(crate) fn batch_command_line(script: &Path, args: &[String]) -> io::Result<V
             "批次檔路徑含引號、NUL 或結尾反斜線，不能安全執行",
         ));
     }
-    let mut command: Vec<u16> = "cmd.exe /e:ON /v:OFF /d /c \"\"".encode_utf16().collect();
+    let mut command: Vec<u16> = "/e:ON /v:OFF /d /c \"\"".encode_utf16().collect();
     command.extend_from_slice(&script);
     command.push('"' as u16);
     for arg in args {
@@ -182,7 +203,6 @@ pub(crate) fn batch_command_line(script: &Path, args: &[String]) -> io::Result<V
         append_batch_arg(&mut command, arg);
     }
     command.push('"' as u16);
-    command.push(0);
     Ok(command)
 }
 

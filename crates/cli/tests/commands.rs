@@ -79,9 +79,26 @@ impl RequestHandler for FakeHandler {
                 readiness_pending: false,
                 surface_fallback_reason: None,
             })),
-            Request::List(_) => Response::List {
-                scopes: vec![summary()],
-            },
+            Request::List(request) => {
+                let mut historical = summary();
+                historical.scope_id = ScopeId("scope-history".into());
+                historical.process_status = ProcessStatus::Stopped;
+                historical.service_key.service_name = "old".into();
+                historical.actual_port = None;
+                if request.project.is_none() {
+                    historical.service_key.project = ProjectId("other".into());
+                }
+                let scopes = if request
+                    .project
+                    .as_ref()
+                    .is_some_and(|id| id.0.ends_with("/only-history"))
+                {
+                    vec![historical]
+                } else {
+                    vec![summary(), historical]
+                };
+                Response::List { scopes }
+            }
             Request::Inspect(request) => Response::Inspect(Box::new(ScopeDetail {
                 summary: {
                     let mut scope = summary();
@@ -529,6 +546,94 @@ fn herdr_since_rejects_before_logs_ipc_with_exit_one() {
     let requests = area.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(matches!(requests[0], Request::Inspect(_)));
+}
+
+#[test]
+fn list_history_filters_json_and_aligns_text_columns() {
+    let area = Area::new();
+    for (history, count) in [(false, 1), (true, 2)] {
+        let mut args = vec!["list", "--json"];
+        if history {
+            args.push("--history");
+        }
+        let output = area.invoke(&area.root, &args);
+        assert!(output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["scopes"].as_array().unwrap().len(), count);
+        if history {
+            assert_eq!(value["scopes"][1]["process_status"], "STOPPED");
+        }
+    }
+    let output = area.invoke(&area.root, &["list"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        [
+            "NAME", "STATUS", "READY", "PORT", "SURFACE", "OWNER", "SCOPE"
+        ]
+    );
+    assert!(lines[1].starts_with("網站  RUNNING"));
+    let output = area.invoke(&area.root, &["list", "--all", "--history"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].split_whitespace().last(), Some("PROJECT"));
+    assert!(lines[1].starts_with("網站  RUNNING"));
+    assert!(lines[2].starts_with("old   STOPPED"));
+    assert_eq!(lines[2].split_whitespace().collect::<Vec<_>>()[3], "-");
+    assert_eq!(lines[2].split_whitespace().last(), Some("other"));
+    let project = area.root.join("only-history");
+    fs::create_dir(&project).unwrap();
+    let output = area.invoke(
+        &area.root,
+        &["list", "--project", project.to_str().unwrap()],
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim_end(),
+        "沒有執行中的服務（加 --history 顯示已停止紀錄）"
+    );
+    assert!(
+        !area
+            .invoke(&area.root, &["inspect", "scope-fixture", "--history"])
+            .status
+            .success()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn run_resolves_windows_batch_via_pathext_and_rejects_unsafe_args() {
+    let area = Area::new();
+    let bin = area.root.join("bin with spaces");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("aps-run-fixture.bat"), b"@exit /b 37\r\n").unwrap();
+    fs::write(bin.join("aps-run-fixture.cmd"), b"@exit /b 42\r\n").unwrap();
+    for (pathext, expected) in [(".BAT;.CMD", 37), (".CMD;.BAT", 42)] {
+        let output = area.invoke_with_env(
+            &area.root,
+            &["run", "--", "aps-run-fixture", "兩個 字"],
+            &[("PATH", bin.to_str()), ("PATHEXT", Some(pathext))],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let output = area.invoke_with_env(
+        &area.root,
+        &["run", "--", "aps-run-fixture", "a\nb"],
+        &[("PATH", bin.to_str()), ("PATHEXT", Some(".CMD"))],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("批次檔引數含換行"));
+    assert!(area.requests.lock().unwrap().is_empty());
 }
 
 #[test]

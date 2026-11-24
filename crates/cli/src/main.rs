@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -14,10 +15,11 @@ use agent_proc_core::protocol::{
     EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
     RequestHandler, ResolvePendingRequest, Response, ScopeTarget, StopRequest, SurfacePreference,
 };
-use agent_proc_core::types::{ExecutionDomain, Ownership, ScopeId};
+use agent_proc_core::types::{ExecutionDomain, Ownership, ProcessStatus, ScopeId, ScopeSummary};
 use agent_proc_daemon::ipc::{self, Endpoint};
 use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthStr;
 
 mod init;
 
@@ -102,6 +104,7 @@ enum Action {
         project: Option<String>,
         all: bool,
         refresh: bool,
+        history: bool,
     },
     Inspect {
         scope: String,
@@ -201,6 +204,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut session = None;
     let mut herdr_session = None;
     let mut all = false;
+    let mut history = false;
     let mut refresh = false;
     let mut lines = DEFAULT_LOG_LINES;
     let mut bytes = DEFAULT_LOG_BYTES;
@@ -271,6 +275,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 herdr_session = Some(name.to_owned());
             }
             "--all" => all = true,
+            "--history" => history = true,
             "--refresh" => refresh = true,
             "--lines" => {
                 lines = value
@@ -305,6 +310,9 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         || herdr_session.is_some();
     if command != "logs" && (follow || since.is_some()) {
         return Err(CliError::invalid("--follow 與 --since 僅供 logs 使用"));
+    }
+    if command != "list" && history {
+        return Err(CliError::invalid("--history 僅供 list 使用"));
     }
     if dry_run && command != "stop" {
         return Err(CliError::invalid("此命令不支援 --dry-run"));
@@ -355,6 +363,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 project,
                 all,
                 refresh,
+                history,
             }
         }
         "inspect"
@@ -501,15 +510,20 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
-                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
+                "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list [--project <path> | --all] [--history] [--refresh] [--json]；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
         }
         Action::Run(argv) => {
-            let status = Command::new(&argv[0])
-                .args(&argv[1..])
-                .status()
-                .map_err(|error| CliError::invalid(format!("無法執行前景命令：{error}")))?;
+            #[cfg(windows)]
+            let status = agent_proc_platform_windows::command_resolution::run_foreground(
+                &argv[0],
+                &argv[1..],
+            );
+            #[cfg(not(windows))]
+            let status = Command::new(&argv[0]).args(&argv[1..]).status();
+            let status =
+                status.map_err(|error| CliError::invalid(format!("無法執行前景命令：{error}")))?;
             Ok(status.code().unwrap_or(1))
         }
         Action::Daemon { command } => daemon_command(&command, json_output),
@@ -538,7 +552,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                 }),
             )?;
             let Response::Inspect(detail) = detail else {
-                return render(detail, json_output);
+                return render(detail, json_output, ListOptions::default());
             };
             if let Some(_since) = since {
                 return Err(CliError::invalid(
@@ -573,6 +587,13 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
         }
         action => {
             let resolver = ProjectResolver::new(OsProjectFileSystem);
+            let list_options = match &action {
+                Action::List { history, all, .. } => ListOptions {
+                    history: *history,
+                    all: *all,
+                },
+                _ => ListOptions::default(),
+            };
             let request = match action {
                 Action::Launch {
                     mode,
@@ -616,6 +637,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     project,
                     all,
                     refresh,
+                    ..
                 } => Request::List(ListRequest {
                     project: if all {
                         None
@@ -672,7 +694,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             let endpoint = Endpoint::for_user()?;
             start(&endpoint)?;
             let response = ipc::call(&endpoint, ipc::PROTOCOL_VERSION, request)?;
-            render(response, json_output)
+            render(response, json_output, list_options)
         }
     }
 }
@@ -693,7 +715,7 @@ where
             source,
         } = response
         else {
-            return render(response, false);
+            return render(response, false, ListOptions::default());
         };
         if source != Some(agent_proc_core::protocol::LogSource::Herdr) {
             return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
@@ -765,7 +787,17 @@ fn is_scope_id(scope: &str) -> bool {
     scope.starts_with("scope-") || uuid
 }
 
-fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
+#[derive(Default)]
+struct ListOptions {
+    history: bool,
+    all: bool,
+}
+
+fn render(
+    response: Response,
+    json_output: bool,
+    list_options: ListOptions,
+) -> Result<i32, CliError> {
     match response {
         Response::Error {
             code,
@@ -807,13 +839,14 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
             }
             Ok(0)
         }
-        Response::List { scopes } => {
+        Response::List { mut scopes } => {
+            if !list_options.history {
+                scopes.retain(|scope| scope.process_status != ProcessStatus::Stopped);
+            }
             if json_output {
                 println!("{}", json!({"scopes": scopes}));
             } else {
-                for scope in &scopes {
-                    summary(scope);
-                }
+                list_table(&scopes, list_options.all);
             }
             Ok(0)
         }
@@ -919,6 +952,49 @@ fn render(response: Response, json_output: bool) -> Result<i32, CliError> {
             Ok(exit)
         }
         _ => Err(CliError::invalid("daemon 回傳非預期回應")),
+    }
+}
+
+fn list_table(scopes: &[ScopeSummary], all: bool) {
+    if scopes.is_empty() {
+        println!("沒有執行中的服務（加 --history 顯示已停止紀錄）");
+        return;
+    }
+    let headings = [
+        "NAME", "STATUS", "READY", "PORT", "SURFACE", "OWNER", "SCOPE", "PROJECT",
+    ];
+    let columns = headings.len() - usize::from(!all);
+    let mut rows = vec![headings.map(str::to_owned)];
+    rows.extend(scopes.iter().map(|scope| {
+        [
+            scope.service_key.service_name.clone(),
+            enum_name(&scope.process_status),
+            enum_name(&scope.readiness),
+            scope
+                .actual_port
+                .map_or_else(|| "-".into(), |port| port.to_string()),
+            scope.host_surface.clone(),
+            enum_name(&scope.ownership),
+            scope.scope_id.0.clone(),
+            scope.service_key.project.0.clone(),
+        ]
+        .map(|cell| cell.replace(char::is_control, " "))
+    }));
+    let mut widths = [0; 8];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.width());
+        }
+    }
+    for row in rows {
+        let mut line = String::new();
+        for (index, cell) in row.iter().take(columns).enumerate() {
+            line.push_str(cell);
+            if index + 1 < columns {
+                line.extend(std::iter::repeat_n(' ', widths[index] - cell.width() + 2));
+            }
+        }
+        println!("{line}");
     }
 }
 

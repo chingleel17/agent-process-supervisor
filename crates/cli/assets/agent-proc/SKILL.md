@@ -21,7 +21,7 @@ metadata: {template-version: "1.1.0"}
 agent-proc list --project "<project-root>" --refresh --json
 ```
 
-讀取 scopes，確認 project、服務名稱、process_status、ownership、actual_port 與 stoppable。只有需要跨專案總覽時才執行 `agent-proc list --all --json`。
+讀取 scopes，確認 project、服務名稱、process_status、ownership、actual_port 與 stoppable。預設不含 `STOPPED`；需要已停止紀錄時加 `--history`。只有需要跨專案總覽時才執行 `agent-proc list --all --json`。不加 `--json` 時以一個 scope 一行的表格顯示，`--all` 時加上 `PROJECT` 欄。
 
 ## 3. 冪等啟動或重用
 
