@@ -1887,7 +1887,8 @@ fn read_managed_log_cursor(
     }
     file.seek(SeekFrom::Start(start)).map_err(io_error)?;
     let mut content = Vec::new();
-    file.take((bytes as u64).min(length - start))
+    (&mut file)
+        .take((bytes as u64).min(length - start))
         .read_to_end(&mut content)
         .map_err(io_error)?;
 
@@ -1914,15 +1915,35 @@ fn read_managed_log_cursor(
         (begin, end, start > 0 || begin > 0)
     } else {
         // 續讀只受位元組上限約束；無換行但達上限時仍須推進位移。
-        let end = last_newline.map_or_else(
-            || if content.len() == bytes { bytes } else { 0 },
-            |index| index + 1,
-        );
-        (
-            0,
-            end,
-            content.len() == bytes && (end as u64) < length - start,
-        )
+        let full = content.len() == bytes;
+        let end = if let Some(index) = last_newline {
+            index + 1
+        } else if full {
+            let boundary = long_log_chunk_end(&content);
+            if boundary == 0 {
+                // 上限比單一 UTF-8 字元還小時，最多多讀三個位元組以免游標卡住。
+                (&mut file)
+                    .take(3_u64.min((length - start).saturating_sub(bytes as u64)))
+                    .read_to_end(&mut content)
+                    .map_err(io_error)?;
+                let available = utf8_chunk_boundary(&content);
+                content[..available]
+                    .utf8_chunks()
+                    .next()
+                    .map_or(0, |chunk| {
+                        chunk
+                            .valid()
+                            .chars()
+                            .next()
+                            .map_or(chunk.invalid().len(), char::len_utf8)
+                    })
+            } else {
+                boundary
+            }
+        } else {
+            0
+        };
+        (0, end, full && end != 0 && (end as u64) < length - start)
     };
     let text = String::from_utf8_lossy(&content[begin..end])
         .split_inclusive('\n')
@@ -1935,6 +1956,51 @@ fn read_managed_log_cursor(
         next_offset: Some(start + end as u64),
         reset,
     })
+}
+
+fn utf8_chunk_boundary(content: &[u8]) -> usize {
+    let mut tail = content;
+    loop {
+        match std::str::from_utf8(tail) {
+            Ok(_) => break content.len(),
+            Err(error) => match error.error_len() {
+                Some(length) => tail = &tail[error.valid_up_to() + length..],
+                None => break content.len() - tail.len() + error.valid_up_to(),
+            },
+        }
+    }
+}
+
+fn long_log_chunk_end(content: &[u8]) -> usize {
+    let boundary = utf8_chunk_boundary(content);
+    // 空白比 query 標點保守：避免切開網址；引號內及欄位和值之間也不可切割。
+    let mut quote = None;
+    let mut last_separator = 0;
+    let mut word_end = 0;
+    for (index, &byte) in content[..boundary].iter().enumerate() {
+        if matches!(byte, b'\'' | b'"') {
+            if quote == Some(byte) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(byte);
+            }
+        }
+        if !byte.is_ascii_whitespace() {
+            word_end = index + 1;
+        } else if quote.is_none()
+            && !matches!(content[..word_end].last(), Some(b'=' | b':'))
+            && !content[..word_end]
+                .get(word_end.saturating_sub(6)..)
+                .is_some_and(|word| word.eq_ignore_ascii_case(b"bearer"))
+        {
+            last_separator = index + 1;
+        }
+    }
+    if last_separator == 0 {
+        boundary
+    } else {
+        last_separator
+    }
 }
 
 fn bounded_pane_output(
@@ -2210,6 +2276,50 @@ impl Registry for EmptyRegistry {
 mod managed_log_tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn managed_log_chunks_keep_utf8_and_secret_tokens_intact() {
+        for (input, limit, split, expected) in [
+            ("甲乙\n", 5, 3, "甲乙\n"),
+            ("前 token=sample\n", 14, 4, "前 token=***\n"),
+            (
+                "ok password: \"demo value\"\n",
+                25,
+                3,
+                "ok password: \"***\"\n",
+            ),
+        ] {
+            let read = |start| {
+                read_managed_log_cursor(
+                    Cursor::new(input),
+                    input.len() as u64,
+                    Some(start),
+                    limit,
+                    10,
+                )
+                .unwrap()
+            };
+            let Response::Logs {
+                text: first,
+                next_offset: Some(next),
+                ..
+            } = read(0)
+            else {
+                panic!("預期第一區塊");
+            };
+            assert_eq!(next, split);
+            let Response::Logs {
+                text: second,
+                next_offset: Some(end),
+                ..
+            } = read(next)
+            else {
+                panic!("預期第二區塊");
+            };
+            assert_eq!(end, input.len() as u64);
+            assert_eq!(first + &second, expected);
+        }
+    }
 
     #[test]
     fn managed_log_cursor_reads_raw_offsets_and_redacts_complete_lines() {

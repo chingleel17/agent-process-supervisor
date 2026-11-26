@@ -27,7 +27,7 @@ pub struct StopClaim<'a> {
     _guard: PhantomData<&'a InterruptGuard>,
 }
 
-/// 安裝 SIGINT、SIGTERM 與 SIGHUP 的處理函式；三者都交由主迴圈處理。
+/// 安裝 SIGINT、SIGTERM 與 SIGHUP 的處理函式；保留原本已忽略的訊號。
 pub fn install() -> io::Result<InterruptGuard> {
     let previous = Vec::with_capacity(SIGNALS.len());
     if INSTALLED
@@ -56,7 +56,15 @@ pub fn install() -> io::Result<InterruptGuard> {
 
     for signal in SIGNALS {
         let mut old = MaybeUninit::uninit();
-        // SAFETY: action 已初始化；old 指向可寫入的 sigaction 儲存空間，訊號可安裝處理函式。
+        // SAFETY: 空的 act 只查詢目前處置；old 指向可寫入的 sigaction 儲存空間。
+        if unsafe { libc::sigaction(signal, ptr::null(), old.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: sigaction 成功且 oldact 非空，已填入完整的目前設定。
+        if unsafe { old.assume_init_ref() }.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
+        // SAFETY: action 已初始化，old 可接收安裝當下實際替換的處置。
         if unsafe { libc::sigaction(signal, &action, old.as_mut_ptr()) } != 0 {
             // guard 會還原此之前已成功安裝的訊號。
             return Err(io::Error::last_os_error());
@@ -141,8 +149,18 @@ mod tests {
             assert!(guard.try_begin_stop().is_none());
         }
         assert_eq!(SIGNALS.map(current_handler), previous);
+        // SAFETY: 僅在隔離的測試子程序變更 SIGHUP 處置。
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
         let guard = install().unwrap();
         assert!(!guard.take_interrupt());
+        // SAFETY: 只向隔離子程序內的目前執行緒送出 SIGHUP。
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        assert!(!guard.take_interrupt());
         assert!(guard.try_begin_stop().is_some());
+        drop(guard);
+        assert_eq!(current_handler(libc::SIGHUP), libc::SIG_IGN);
     }
 }

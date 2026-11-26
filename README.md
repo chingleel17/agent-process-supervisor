@@ -80,7 +80,7 @@ agent-proc stop <scope-id> --json
 & .\target\debug\agent-proc.exe ensure foreground-demo -f --surface managed -- (Resolve-Path .\target\debug\agent-proc-fixture.exe).Path --continuous-output --exit-after-secs 10
 ```
 
-進入前景後，按 Ctrl+C（Windows 也可按 Ctrl+Break）或關閉終端機視窗，都會要求停止該服務，即使服務是從另一個終端機重用的。外部服務（OBSERVED）不會被接管或停止。如果在 Windows 尚未取得服務識別時就關閉視窗，CLI 無法指定停止目標。強制終止 CLI（例如 `taskkill /F` 或 `kill -9`）不會送出停止請求，服務可能繼續在背景執行；可查到 scope 後再用 `stop` 停止。
+進入前景後，按 Ctrl+C（Windows 也可按 Ctrl+Break）或關閉終端機視窗，都會要求停止該服務，即使服務是從另一個終端機重用的。外部服務（OBSERVED）不會被接管或停止。若在 Windows 啟動期間關閉視窗，CLI 最多等約 4 秒取得服務識別；啟動尚需超過約 4 秒時，服務可能留在背景。強制終止 CLI（例如 `taskkill /F` 或 `kill -9`）也可能讓服務繼續在背景執行；可查到 scope 後再用 `stop` 停止。
 
 ## 非目標
 

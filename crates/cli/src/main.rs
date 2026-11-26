@@ -522,7 +522,12 @@ fn main() {
                     "existing": error.existing}})
                 );
             } else {
-                eprintln!("agent-proc [{}]: {}", error.code, error.message);
+                let _ = writeln!(
+                    io::stderr(),
+                    "agent-proc [{}]: {}",
+                    error.code,
+                    error.message
+                );
             }
             std::process::exit(1);
         }
@@ -765,10 +770,7 @@ fn stop_request(target: ScopeTarget, dry_run: bool) -> Request {
 fn ended_status(status: ProcessStatus) -> bool {
     matches!(
         status,
-        ProcessStatus::Stopped
-            | ProcessStatus::Failed
-            | ProcessStatus::Unknown
-            | ProcessStatus::ReleasedUnverified
+        ProcessStatus::Stopped | ProcessStatus::Failed | ProcessStatus::ReleasedUnverified
     )
 }
 
@@ -805,7 +807,8 @@ fn follow_managed_logs(
         let Response::Logs { .. } = response else {
             return render(response, false, ListOptions::default());
         };
-        let Some(more) = managed_log_batch(response, &mut request, output)? else {
+        let Some(more) = managed_log_batch(response, &mut request, output, &mut io::stderr())?
+        else {
             return Ok(0);
         };
         if ended && !more {
@@ -820,7 +823,8 @@ fn managed_log_batch(
     response: Response,
     request: &mut LogsRequest,
     output: &mut impl Write,
-) -> Result<Option<bool>, CliError> {
+    notices: &mut impl Write,
+) -> Result<Option<bool>, LogBatchError> {
     let Response::Logs {
         text,
         truncated,
@@ -829,22 +833,43 @@ fn managed_log_batch(
         reset,
     } = response
     else {
-        return unexpected_reply(response);
+        return unexpected_reply(response).map_err(LogBatchError::Reply);
     };
     if source == Some(LogSource::Herdr) {
-        return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
+        return Err(LogBatchError::Reply(CliError::invalid(
+            "追蹤來源已改變，不繼續讀取",
+        )));
     }
-    let next_offset =
-        next_offset.ok_or_else(|| CliError::invalid("daemon 版本過舊，不支援 managed 日誌追蹤"))?;
+    let next_offset = next_offset.ok_or_else(|| {
+        LogBatchError::Reply(CliError::invalid(
+            "daemon 版本過舊，不支援 managed 日誌追蹤",
+        ))
+    })?;
     if reset {
-        eprintln!("日誌已重設");
+        writeln!(notices, "日誌已重設").map_err(LogBatchError::Output)?;
     } else if request.after_offset.is_none() && truncated {
-        eprintln!("日誌尾段已截斷");
+        writeln!(notices, "日誌尾段已截斷").map_err(LogBatchError::Output)?;
     }
     let more = request.after_offset.is_some() && truncated;
     request.after_offset = Some(next_offset);
     request.follow = false;
-    Ok(write_follow_output(output, &text)?.then_some(more))
+    Ok(write_follow_output(output, &text)
+        .map_err(LogBatchError::Output)?
+        .then_some(more))
+}
+
+enum LogBatchError {
+    Reply(CliError),
+    Output(io::Error),
+}
+
+impl From<LogBatchError> for CliError {
+    fn from(error: LogBatchError) -> Self {
+        match error {
+            LogBatchError::Reply(error) => error,
+            LogBatchError::Output(error) => error.into(),
+        }
+    }
 }
 
 fn unexpected_reply<T>(response: Response) -> Result<T, CliError> {
@@ -863,14 +888,14 @@ fn unexpected_reply<T>(response: Response) -> Result<T, CliError> {
     Err(CliError::invalid("daemon 回傳非預期回應"))
 }
 
-fn write_follow_output(output: &mut impl Write, text: &str) -> Result<bool, CliError> {
+fn write_follow_output(output: &mut impl Write, text: &str) -> io::Result<bool> {
     match output
         .write_all(text.as_bytes())
         .and_then(|()| output.flush())
     {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -884,7 +909,7 @@ where
     let mut previous = String::new();
     while active() {
         let response = fetch()?;
-        if !herdr_log_batch(response, &mut previous, output)? {
+        if !herdr_log_batch(response, &mut previous, output, &mut io::stderr())? {
             return Ok(0);
         }
         if active() {
@@ -898,7 +923,8 @@ fn herdr_log_batch(
     response: Response,
     previous: &mut String,
     output: &mut impl Write,
-) -> Result<bool, CliError> {
+    notices: &mut impl Write,
+) -> Result<bool, LogBatchError> {
     let Response::Logs {
         text,
         truncated,
@@ -906,16 +932,19 @@ fn herdr_log_batch(
         ..
     } = response
     else {
-        return unexpected_reply(response);
+        return unexpected_reply(response).map_err(LogBatchError::Reply);
     };
     if source != Some(LogSource::Herdr) {
-        return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
+        return Err(LogBatchError::Reply(CliError::invalid(
+            "追蹤來源已改變，不繼續讀取",
+        )));
     }
-    if !write_follow_output(output, follow_delta(previous, &text))? {
+    if !write_follow_output(output, follow_delta(previous, &text)).map_err(LogBatchError::Output)? {
         return Ok(false);
     }
     if truncated {
-        eprintln!("Herdr pane 快照已截斷，追蹤可能漏行或重複");
+        writeln!(notices, "Herdr pane 快照已截斷，追蹤可能漏行或重複")
+            .map_err(LogBatchError::Output)?;
     }
     *previous = text;
     Ok(true)
@@ -992,19 +1021,7 @@ fn render(
             if json_output {
                 println!("{}", serde_json::to_string(&result).expect("回應可序列化"));
             } else {
-                summary(&result.scope);
-                println!(
-                    "結果：{}{}",
-                    enum_name(&result.result),
-                    if result.readiness_pending {
-                        "（就緒檢查仍在等待）"
-                    } else {
-                        ""
-                    }
-                );
-                if let Some(reason) = &result.surface_fallback_reason {
-                    println!("落點降級：{reason}");
-                }
+                write_ensure(&mut io::stdout(), &result)?;
             }
             Ok(0)
         }
@@ -1089,51 +1106,90 @@ fn render(
             if json_output {
                 println!("{}", serde_json::to_string(&result).expect("回應可序列化"));
             } else {
-                summary(&result.scope);
-                println!(
-                    "{}  root PID {}  命令 {}",
-                    if result.dry_run {
-                        "停止預覽（未執行）"
-                    } else {
-                        "停止結果"
-                    },
-                    result
-                        .root_pid
-                        .map_or_else(|| "-".into(), |pid| pid.to_string()),
-                    result.argv.join(" ")
-                );
-                if let Some(pane) = &result.pane_candidate {
-                    println!("    Herdr pane 候選 {pane}");
-                }
-                if let Some(reason) = &result.unstoppable_reason {
-                    println!("    不可停止原因 {reason}");
-                }
-                for member in &result.members {
-                    println!(
-                        "    程序 PID {}  {}",
-                        member.pid,
-                        member.command.as_deref().unwrap_or("-")
-                    );
-                }
-                if let Some(error) = &result.error {
-                    eprintln!("agent-proc [{}]: {}", code_name(error.code), error.message);
-                }
-                if !result.dry_run {
-                    println!(
-                        "清理完整={}；嘗試次數={}；殘留程序={}",
-                        result.cleanup.complete,
-                        result.cleanup.attempts,
-                        result.cleanup.remaining.len()
-                    );
-                }
-                for message in &result.cleanup.errors {
-                    eprintln!("    {message}");
-                }
+                write_stop(&mut io::stdout(), &mut io::stderr(), &result)?;
             }
             Ok(exit)
         }
         _ => Err(CliError::invalid("daemon 回傳非預期回應")),
     }
+}
+
+fn write_ensure(
+    output: &mut impl Write,
+    result: &agent_proc_core::types::EnsureResponse,
+) -> io::Result<()> {
+    write_summary(output, &result.scope)?;
+    writeln!(
+        output,
+        "結果：{}{}",
+        enum_name(&result.result),
+        if result.readiness_pending {
+            "（就緒檢查仍在等待）"
+        } else {
+            ""
+        }
+    )?;
+    if let Some(reason) = &result.surface_fallback_reason {
+        writeln!(output, "落點降級：{reason}")?;
+    }
+    output.flush()
+}
+
+fn write_stop(
+    output: &mut impl Write,
+    notices: &mut impl Write,
+    result: &agent_proc_core::protocol::StopResponse,
+) -> io::Result<()> {
+    write_summary(output, &result.scope)?;
+    writeln!(
+        output,
+        "{}  root PID {}  命令 {}",
+        if result.dry_run {
+            "停止預覽（未執行）"
+        } else {
+            "停止結果"
+        },
+        result
+            .root_pid
+            .map_or_else(|| "-".into(), |pid| pid.to_string()),
+        result.argv.join(" ")
+    )?;
+    if let Some(pane) = &result.pane_candidate {
+        writeln!(output, "    Herdr pane 候選 {pane}")?;
+    }
+    if let Some(reason) = &result.unstoppable_reason {
+        writeln!(output, "    不可停止原因 {reason}")?;
+    }
+    for member in &result.members {
+        writeln!(
+            output,
+            "    程序 PID {}  {}",
+            member.pid,
+            member.command.as_deref().unwrap_or("-")
+        )?;
+    }
+    if let Some(error) = &result.error {
+        writeln!(
+            notices,
+            "agent-proc [{}]: {}",
+            code_name(error.code),
+            error.message
+        )?;
+    }
+    if !result.dry_run {
+        writeln!(
+            output,
+            "清理完整={}；嘗試次數={}；殘留程序={}",
+            result.cleanup.complete,
+            result.cleanup.attempts,
+            result.cleanup.remaining.len()
+        )?;
+    }
+    for message in &result.cleanup.errors {
+        writeln!(notices, "    {message}")?;
+    }
+    output.flush()?;
+    notices.flush()
 }
 
 fn list_table(scopes: &[ScopeSummary], all: bool) {
@@ -1180,6 +1236,10 @@ fn list_table(scopes: &[ScopeSummary], all: bool) {
 }
 
 fn summary(scope: &agent_proc_core::types::ScopeSummary) {
+    write_summary(&mut io::stdout(), scope).expect("可寫入服務摘要");
+}
+
+fn write_summary(output: &mut impl Write, scope: &ScopeSummary) -> io::Result<()> {
     let port = scope
         .actual_port
         .map_or_else(|| "-".to_owned(), |port| port.to_string());
@@ -1190,7 +1250,8 @@ fn summary(scope: &agent_proc_core::types::ScopeSummary) {
     } else {
         "不可由工具停止"
     };
-    println!(
+    writeln!(
+        output,
         "{}  {}  port={}  {}  {}  {}",
         scope.service_key.service_name,
         enum_name(&scope.process_status),
@@ -1198,13 +1259,14 @@ fn summary(scope: &agent_proc_core::types::ScopeSummary) {
         enum_name(&scope.ownership),
         stop,
         scope.scope_id.0,
-    );
-    println!(
+    )?;
+    writeln!(
+        output,
         "    專案 {}  surface {}  最後驗證 {}",
         scope.service_key.project.0,
         scope.host_surface,
         scope.last_verified.as_deref().unwrap_or("-"),
-    );
+    )
 }
 
 /// 以 JSON 相同的大寫名稱顯示列舉值，讓文字與 JSON 輸出一致。

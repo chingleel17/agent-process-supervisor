@@ -14,7 +14,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::core::BOOL;
 
 // 關閉類事件受 Windows 的處理時限限制；讓已取得資格的一方有時間完成停止。
-const CLOSE_WAIT: Duration = Duration::from_secs(4);
+/// 關閉事件可用來等待服務識別或已開始的停止操作的時間。
+pub const CLOSE_WAIT: Duration = Duration::from_secs(4);
 static SESSION: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 
 #[derive(Debug, PartialEq, Eq)]

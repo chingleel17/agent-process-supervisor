@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::sync::mpsc;
 #[cfg(windows)]
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
@@ -23,13 +23,53 @@ use agent_proc_platform_posix::interrupt;
 use agent_proc_platform_windows::interrupt;
 
 use super::{
-    CliError, FOLLOW_INTERVAL, ListOptions, ended_status, enum_name, herdr_log_batch,
-    managed_log_batch, render, start, stop_request, unexpected_reply,
+    CliError, FOLLOW_INTERVAL, LogBatchError, ended_status, enum_name, herdr_log_batch,
+    managed_log_batch, start, stop_request, unexpected_reply, write_ensure, write_stop,
 };
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const IPC_FAILURE_LIMIT: Duration = Duration::from_secs(5);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+#[derive(Default)]
+enum CloseState {
+    #[default]
+    Pending,
+    Stoppable(ScopeId),
+    NotStoppable,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CloseScope {
+    state: Mutex<CloseState>,
+    changed: Condvar,
+}
+
+#[cfg(windows)]
+impl CloseScope {
+    fn publish(&self, scope: Option<&ScopeId>) {
+        *self.state.lock().unwrap_or_else(|error| error.into_inner()) = scope
+            .cloned()
+            .map_or(CloseState::NotStoppable, CloseState::Stoppable);
+        self.changed.notify_all();
+    }
+
+    fn with_scope<T>(&self, timeout: Duration, action: impl FnOnce(&ScopeId) -> T) -> Option<T> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| matches!(state, CloseState::Pending))
+            .unwrap_or_else(|error| error.into_inner());
+        let scope = match &*state {
+            CloseState::Stoppable(scope) => scope.clone(),
+            _ => return None,
+        };
+        drop(state);
+        Some(action(&scope))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Exit {
@@ -90,7 +130,13 @@ impl Signals for PlatformSignals {
 
     #[cfg(windows)]
     fn close_result(&self) -> Option<io::Result<Response>> {
-        self.close_result.try_recv().ok()
+        match self.close_result.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(io::Error::other("關閉回呼未取得停止結果")))
+            }
+        }
     }
 }
 
@@ -136,7 +182,7 @@ impl Runtime for IpcRuntime {
 pub(super) fn execute(endpoint: Endpoint, request: Request) -> Result<i32, CliError> {
     #[cfg(windows)]
     let (signals, ready) = {
-        let known = Arc::new(OnceLock::<ScopeId>::new());
+        let known = Arc::new(CloseScope::default());
         let closing = Arc::new(AtomicBool::new(false));
         let (send, receive) = mpsc::sync_channel(1);
         let guard = interrupt::install({
@@ -145,20 +191,20 @@ pub(super) fn execute(endpoint: Endpoint, request: Request) -> Result<i32, CliEr
             let endpoint = endpoint.clone();
             move || {
                 closing.store(true, Ordering::Release);
-                if let Some(scope_id) = known.get() {
-                    let result = call(
-                        &endpoint,
-                        stop_request(
-                            ScopeTarget::Id {
-                                scope_id: scope_id.clone(),
-                            },
-                            false,
-                        ),
-                    );
-                    let _ = send.try_send(result);
-                } else {
-                    let _ = send.try_send(Err(io::Error::other("關閉時尚未取得服務識別")));
-                }
+                let result = known
+                    .with_scope(interrupt::CLOSE_WAIT, |scope_id| {
+                        call(
+                            &endpoint,
+                            stop_request(
+                                ScopeTarget::Id {
+                                    scope_id: scope_id.clone(),
+                                },
+                                false,
+                            ),
+                        )
+                    })
+                    .unwrap_or_else(|| Err(io::Error::other("關閉時未取得可停止的服務識別")));
+                let _ = send.try_send(result);
             }
         })?;
         (
@@ -167,9 +213,7 @@ pub(super) fn execute(endpoint: Endpoint, request: Request) -> Result<i32, CliEr
                 closing,
                 close_result: receive,
             },
-            move |id: &ScopeId| {
-                let _ = known.set(id.clone());
-            },
+            move |id: Option<&ScopeId>| known.publish(id),
         )
     };
     #[cfg(unix)]
@@ -177,10 +221,13 @@ pub(super) fn execute(endpoint: Endpoint, request: Request) -> Result<i32, CliEr
         PlatformSignals {
             guard: interrupt::install()?,
         },
-        |_: &ScopeId| (),
+        |_: Option<&ScopeId>| (),
     );
 
-    start(&endpoint)?;
+    if let Err(error) = start(&endpoint) {
+        ready(None);
+        return Err(error.into());
+    }
     session(
         &mut IpcRuntime(endpoint),
         &signals,
@@ -195,33 +242,38 @@ fn session(
     runtime: &mut impl Runtime,
     signals: &impl Signals,
     request: Request,
-    ready: impl FnOnce(&ScopeId),
+    ready: impl FnOnce(Option<&ScopeId>),
     output: &mut impl Write,
 ) -> Result<Exit, CliError> {
-    let response = runtime.call(request)?;
+    let mut notices = io::stderr();
+    let response = match runtime.call(request) {
+        Ok(response) => response,
+        Err(error) => {
+            ready(None);
+            return Err(error.into());
+        }
+    };
     let Response::Ensure(result) = &response else {
+        ready(None);
         return unexpected_reply(response);
     };
     let scope = result.scope.clone();
     if result.result == EnsureResult::PortConflict {
-        render(response, false, ListOptions::default())?;
+        ready(None);
+        let _ = write_ensure(output, result);
         return unexpected_reply(Response::error(
             agent_proc_core::error::ErrorCode::PortConflict,
             "服務埠號衝突，無法進入前景模式",
         ));
     }
     if scope.ownership == Ownership::Observed {
-        render(response, false, ListOptions::default())?;
-        eprintln!("外部服務無法由前景模式接管，服務會繼續執行");
+        ready(None);
+        let _ = write_ensure(output, result);
+        let _ = writeln!(notices, "外部服務無法由前景模式接管，服務會繼續執行");
         return Ok(Exit::Observed);
     }
-    ready(&scope.scope_id);
-    render(response, false, ListOptions::default())?;
-
+    ready(Some(&scope.scope_id));
     let herdr = scope.host_surface == "herdr";
-    if herdr {
-        eprintln!("Herdr pane 日誌 best-effort 追蹤；快照可能漏行或重複");
-    }
     let mut request = LogsRequest {
         target: ScopeTarget::Id {
             scope_id: scope.scope_id,
@@ -231,77 +283,115 @@ fn session(
         after_offset: None,
         follow: !herdr,
     };
+    if signals.take_interrupt()
+        || signals.closing()
+        || write_ensure(output, result).is_err()
+        || (herdr
+            && writeln!(
+                notices,
+                "Herdr pane 日誌 best-effort 追蹤；快照可能漏行或重複"
+            )
+            .is_err())
+    {
+        return stop(runtime, signals, &request.target, output, &mut notices);
+    }
     let mut previous = String::new();
     let mut last_status = runtime.now();
     let mut ended = None;
-    let mut outage = None;
+    let mut outage: Option<(Instant, CheckError)> = None;
     loop {
-        if let Some(exit) = handle_interrupt(runtime, signals, &request.target)? {
-            return Ok(exit);
+        if signals.take_interrupt() || signals.closing() {
+            return stop(runtime, signals, &request.target, output, &mut notices);
         }
-        if let Some(since) = outage
-            && runtime.now().duration_since(since) >= IPC_FAILURE_LIMIT
+        if let Some((since, failure)) = &outage
+            && runtime.now().duration_since(*since) >= IPC_FAILURE_LIMIT
         {
-            eprintln!("與 daemon 的連線已中斷，結束前景模式");
-            return Ok(Exit::DaemonUnavailable);
+            match failure {
+                CheckError::Ipc => {
+                    let _ = writeln!(notices, "與 daemon 的連線已中斷，結束前景模式");
+                    return Ok(Exit::DaemonUnavailable);
+                }
+                CheckError::Reply(error) => {
+                    let _ = writeln!(notices, "agent-proc [{}]: {}", error.code, error.message);
+                    return stop(runtime, signals, &request.target, output, &mut notices);
+                }
+            }
         }
         let attempt = runtime.now();
         if ended.is_none() && attempt.duration_since(last_status) >= STATUS_INTERVAL {
             match inspect(runtime, &request.target) {
                 Ok(status) => {
-                    outage = None;
                     last_status = runtime.now();
                     ended = ended_status(status).then_some(status);
                 }
-                Err(CheckError::Ipc) => {
-                    outage.get_or_insert(attempt);
+                Err(error) => {
+                    note_failure(&mut outage, attempt, error);
                     runtime.sleep(FOLLOW_INTERVAL);
                     continue;
                 }
-                Err(CheckError::Reply(error)) => return Err(error),
             }
         }
-        if let Some(exit) = handle_interrupt(runtime, signals, &request.target)? {
-            return Ok(exit);
+        if signals.take_interrupt() || signals.closing() {
+            return stop(runtime, signals, &request.target, output, &mut notices);
         }
         if herdr && let Some(status) = ended {
             // 程序身分消失後，daemon 不再允許讀取 Herdr pane。
-            return Ok(service_ended(status));
+            if write_service_ended(&mut notices, status).is_err() {
+                return stop(runtime, signals, &request.target, output, &mut notices);
+            }
+            return Ok(Exit::ServiceEnded);
         }
         let attempt = runtime.now();
         let response = match runtime.call(Request::Logs(request.clone())) {
-            Ok(response) => {
-                outage = None;
-                response
-            }
+            Ok(response) => response,
             Err(_) => {
-                outage.get_or_insert(attempt);
+                note_failure(&mut outage, attempt, CheckError::Ipc);
                 runtime.sleep(FOLLOW_INTERVAL);
                 continue;
             }
         };
-        if let Some(exit) = handle_interrupt(runtime, signals, &request.target)? {
-            return Ok(exit);
+        if signals.take_interrupt() || signals.closing() {
+            return stop(runtime, signals, &request.target, output, &mut notices);
         }
-        if herdr {
-            if matches!(&response, Response::Error { .. })
-                && let Ok(status) = inspect(runtime, &request.target)
-                && ended_status(status)
-            {
-                return Ok(service_ended(status));
+        if herdr
+            && matches!(&response, Response::Error { .. })
+            && let Ok(status) = inspect(runtime, &request.target)
+            && ended_status(status)
+        {
+            if write_service_ended(&mut notices, status).is_err() {
+                return stop(runtime, signals, &request.target, output, &mut notices);
             }
-            if !herdr_log_batch(response, &mut previous, output)? {
-                return stop(runtime, signals, &request.target);
-            }
+            return Ok(Exit::ServiceEnded);
+        }
+        let batch = if herdr {
+            herdr_log_batch(response, &mut previous, output, &mut notices)
+                .map(|written| written.then_some(false))
         } else {
-            match managed_log_batch(response, &mut request, output)? {
-                None => return stop(runtime, signals, &request.target),
-                Some(false) if ended.is_some() => return Ok(service_ended(ended.unwrap())),
-                Some(_) => {}
+            managed_log_batch(response, &mut request, output, &mut notices)
+        };
+        match batch {
+            Ok(None) | Err(LogBatchError::Output(_)) => {
+                return stop(runtime, signals, &request.target, output, &mut notices);
+            }
+            Ok(Some(more)) => {
+                outage = None;
+                if let Some(status) = ended.filter(|_| !more) {
+                    if write_service_ended(&mut notices, status).is_err() {
+                        return stop(runtime, signals, &request.target, output, &mut notices);
+                    }
+                    return Ok(Exit::ServiceEnded);
+                }
+            }
+            Err(LogBatchError::Reply(error)) => {
+                note_failure(&mut outage, attempt, CheckError::Reply(error))
             }
         }
         runtime.sleep(FOLLOW_INTERVAL);
     }
+}
+
+fn note_failure(outage: &mut Option<(Instant, CheckError)>, attempt: Instant, error: CheckError) {
+    *outage = Some((outage.as_ref().map_or(attempt, |(since, _)| *since), error));
 }
 
 enum CheckError {
@@ -323,31 +413,20 @@ fn inspect(runtime: &mut impl Runtime, target: &ScopeTarget) -> Result<ProcessSt
     }
 }
 
-fn service_ended(status: ProcessStatus) -> Exit {
-    eprintln!("服務已結束，最後狀態：{}", enum_name(&status));
-    Exit::ServiceEnded
-}
-
-fn handle_interrupt(
-    runtime: &mut impl Runtime,
-    signals: &impl Signals,
-    target: &ScopeTarget,
-) -> Result<Option<Exit>, CliError> {
-    if signals.take_interrupt() || signals.closing() {
-        stop(runtime, signals, target).map(Some)
-    } else {
-        Ok(None)
-    }
+fn write_service_ended(notices: &mut impl Write, status: ProcessStatus) -> io::Result<()> {
+    writeln!(notices, "服務已結束，最後狀態：{}", enum_name(&status))
 }
 
 fn stop(
     runtime: &mut impl Runtime,
     signals: &impl Signals,
     target: &ScopeTarget,
+    output: &mut impl Write,
+    notices: &mut impl Write,
 ) -> Result<Exit, CliError> {
     let mut repeated_interrupt = || {
         if signals.take_interrupt() {
-            eprintln!("停止進行中");
+            let _ = writeln!(notices, "停止進行中");
         }
     };
     let response = if let Some(_claim) = signals.claim() {
@@ -367,7 +446,7 @@ fn stop(
         return unexpected_reply(response);
     };
     let success = result.cleanup.complete && result.error.is_none();
-    render(response, false, ListOptions::default())?;
+    let _ = write_stop(output, notices, result);
     Ok(if success {
         Exit::Stopped
     } else {
@@ -431,6 +510,28 @@ mod tests {
             next_offset: Some(next_offset),
             reset: false,
         }
+    }
+
+    fn inspected(status: ProcessStatus) -> Response {
+        Response::Inspect(Box::new(ScopeDetail {
+            summary: serde_json::from_value(scope(&enum_name(&status), "MANAGED")).unwrap(),
+            argv: vec![],
+            cwd: None,
+            log_path: None,
+            root_pid: None,
+            members: vec![],
+            matched_by: vec![],
+            unstoppable_reason: None,
+            readiness_basis: agent_proc_core::readiness::ReadinessBasis::None,
+            http_status: None,
+        }))
+    }
+
+    fn busy() -> Response {
+        Response::error(
+            agent_proc_core::error::ErrorCode::IdentityUnverified,
+            "暫時無法核對服務",
+        )
     }
 
     struct Fake {
@@ -517,12 +618,12 @@ mod tests {
             &mut fake,
             &FakeSignals::default(),
             Request::Ping,
-            |id| assert_eq!(id.0, "scope-test"),
+            |id| assert_eq!(id.unwrap().0, "scope-test"),
             &mut output,
         )
         .unwrap();
         assert_eq!(result, Exit::ServiceEnded);
-        assert_eq!(output, "一\n二\n三\n".as_bytes());
+        assert!(output.ends_with("一\n二\n三\n".as_bytes()));
         assert!(
             matches!(&fake.requests[1], Request::Logs(log) if log.follow && log.after_offset.is_none())
         );
@@ -549,7 +650,7 @@ mod tests {
                 &mut fake,
                 &signals,
                 Request::Ping,
-                |_| panic!("不應發布外部服務識別"),
+                |id| assert!(id.is_none(), "不應發布外部服務識別"),
                 &mut Vec::new()
             )
             .unwrap(),
@@ -618,5 +719,199 @@ mod tests {
             session(&mut fake, &signals, Request::Ping, |_| {}, &mut Vec::new()).unwrap(),
             Exit::StopFailed
         );
+    }
+
+    #[test]
+    fn inspect_and_logs_errors_recover_without_stop() {
+        let mut replies = vec![
+            ensured("MANAGED"),
+            busy(),
+            busy(),
+            logs("甲\n", 4, false),
+            logs("", 4, false),
+            busy(),
+            busy(),
+            inspected(ProcessStatus::Stopped),
+            logs("乙\n", 8, false),
+        ];
+        let mut fake = Fake::new(replies.drain(..));
+        let mut output = Vec::new();
+        assert_eq!(
+            session(
+                &mut fake,
+                &FakeSignals::default(),
+                Request::Ping,
+                |_| {},
+                &mut output
+            )
+            .unwrap(),
+            Exit::ServiceEnded
+        );
+        assert!(String::from_utf8(output).unwrap().contains("甲\n乙\n"));
+        assert!(!fake.requests.iter().any(|r| matches!(r, Request::Stop(_))));
+    }
+
+    #[test]
+    fn persistent_inspect_or_logs_error_stops_once_after_five_seconds() {
+        struct Persistent {
+            fake: Fake,
+            inspect_fails: bool,
+        }
+        impl Runtime for Persistent {
+            fn call(&mut self, request: Request) -> io::Result<Response> {
+                self.fake.requests.push(request.clone());
+                Ok(match request {
+                    Request::Ping => ensured("MANAGED"),
+                    Request::Inspect(_) if self.inspect_fails => busy(),
+                    Request::Inspect(_) => inspected(ProcessStatus::Running),
+                    Request::Logs(_) if self.inspect_fails => logs("", 0, false),
+                    Request::Logs(_) => busy(),
+                    _ => panic!("非預期請求"),
+                })
+            }
+            fn now(&self) -> Instant {
+                self.fake.now()
+            }
+            fn sleep(&mut self, duration: Duration) {
+                self.fake.sleep(duration);
+            }
+            fn stop(&mut self, request: Request, _: impl FnMut()) -> io::Result<Response> {
+                self.fake.requests.push(request);
+                Ok(stopped(true))
+            }
+        }
+        for inspect_fails in [false, true] {
+            let mut runtime = Persistent {
+                fake: Fake::new([]),
+                inspect_fails,
+            };
+            assert_eq!(
+                session(
+                    &mut runtime,
+                    &FakeSignals::default(),
+                    Request::Ping,
+                    |_| {},
+                    &mut Vec::new()
+                )
+                .unwrap(),
+                Exit::Stopped
+            );
+            assert_eq!(
+                runtime.fake.elapsed,
+                IPC_FAILURE_LIMIT
+                    + if inspect_fails {
+                        STATUS_INTERVAL
+                    } else {
+                        Duration::ZERO
+                    }
+            );
+            assert_eq!(
+                runtime
+                    .fake
+                    .requests
+                    .iter()
+                    .filter(|r| matches!(r, Request::Stop(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_status_keeps_streaming_until_stopped() {
+        let mut replies = vec![ensured("MANAGED")];
+        replies.extend((0..4).map(|_| logs("", 0, false)));
+        replies.push(inspected(ProcessStatus::Unknown));
+        replies.extend((0..4).map(|_| logs("仍在執行\n", 12, false)));
+        replies.push(inspected(ProcessStatus::Stopped));
+        replies.push(logs("最後日誌\n", 25, false));
+        let mut fake = Fake::new(replies);
+        let mut output = Vec::new();
+        assert_eq!(
+            session(
+                &mut fake,
+                &FakeSignals::default(),
+                Request::Ping,
+                |_| {},
+                &mut output
+            )
+            .unwrap(),
+            Exit::ServiceEnded
+        );
+        assert_eq!(
+            fake.requests
+                .iter()
+                .filter(|r| matches!(r, Request::Inspect(_)))
+                .count(),
+            2
+        );
+        assert!(String::from_utf8(output).unwrap().contains("最後日誌\n"));
+    }
+
+    #[test]
+    fn output_failure_still_stops_once_and_uses_cleanup_result() {
+        struct Disconnected;
+        impl Write for Disconnected {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::NotConnected.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::NotConnected.into())
+            }
+        }
+        let mut fake = Fake::new([ensured("MANAGED"), stopped(true)]);
+        assert_eq!(
+            session(
+                &mut fake,
+                &FakeSignals::default(),
+                Request::Ping,
+                |_| {},
+                &mut Disconnected
+            )
+            .unwrap(),
+            Exit::Stopped
+        );
+        assert_eq!(
+            fake.requests
+                .iter()
+                .filter(|r| matches!(r, Request::Stop(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn close_waits_for_scope_and_only_stops_when_published() {
+        for (scope, publish) in [
+            (Some(ScopeId("scope-close".into())), true),
+            (None, true),
+            (None, false),
+        ] {
+            let gate = CloseScope::default();
+            let (entered, waiting) = mpsc::channel();
+            let (sent, requests) = mpsc::channel();
+            let start = Instant::now();
+            thread::scope(|threads| {
+                threads.spawn(|| {
+                    entered.send(()).unwrap();
+                    gate.with_scope(Duration::from_millis(100), |id| {
+                        sent.send(id.clone()).unwrap()
+                    });
+                });
+                waiting.recv().unwrap();
+                assert!(requests.try_recv().is_err());
+                if publish {
+                    gate.publish(scope.as_ref());
+                }
+            });
+            assert_eq!(
+                requests.try_iter().collect::<Vec<_>>(),
+                scope.into_iter().collect::<Vec<_>>()
+            );
+            if !publish {
+                assert!(start.elapsed() >= Duration::from_millis(100));
+            }
+        }
     }
 }
