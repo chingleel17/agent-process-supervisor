@@ -25,6 +25,8 @@ agent-proc list --project "<project-root>" --refresh --json
 
 ## 3. 冪等啟動或重用
 
+**Agent 不應使用 `--foreground`／`-f`。** 此模式供人類在終端機手動執行，會持續串流日誌，並在中斷時停止服務，包括本次重用的既有服務；不能與 `--json` 併用。
+
 ```text
 agent-proc ensure frontend --project "<project-root>" --cwd "<service-directory>" --port 5173 --json -- npm run dev
 ```
@@ -51,7 +53,9 @@ agent-proc inspect <scope-id> --refresh --json
 agent-proc logs <scope-id> --lines 100 --bytes 16384 --json
 ```
 
-有界讀取輸出，避免長時間 follow 阻塞 Agent。日誌回應的 `source` 標示 managed 檔案或 Herdr pane；Herdr `--since` 不支援，`--follow` 為可能漏行或重複的 best-effort 輪詢，managed 的 since／follow 尚未補齊。`readiness_reason: port_ownership_unverified` 表示 Herdr port 歸屬尚未核對，不能聲稱 READY。外部服務為 OBSERVED 時可能無歷史日誌且不可停止；看得見不代表已接管。
+Agent 優先有界讀取輸出，避免長時間追蹤阻塞。手動查看 managed 服務時，可用 `agent-proc logs <scope-id> --follow`，先看有界尾段，再依檔案位移持續查看新日誌；日誌重設會提示並從頭續讀，服務結束或按 Ctrl+C 都會離開追蹤。按 Ctrl+C 不會停止服務；`--follow` 不可與 `--json` 併用。
+
+日誌回應的 `source` 標示 managed 檔案或 Herdr pane。兩者均不支援 `--since`；Herdr 的 `--follow` 為可能漏行或重複的 best-effort 輪詢。`readiness_reason: port_ownership_unverified` 表示 Herdr port 歸屬尚未核對，不能聲稱 READY。外部服務為 OBSERVED 時可能無歷史日誌且不可停止；看得見不代表已接管。
 
 ## 5. 保留服務與明確停止
 
