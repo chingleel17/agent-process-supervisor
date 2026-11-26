@@ -1673,7 +1673,7 @@ impl Coordinator {
                     .ok_or_else(|| error(ErrorCode::InvalidRequest, "找不到指定 scope"))?;
             }
             let (alive, _) = self.verify(&mut record)?;
-            if alive {
+            if alive && !request.skip_readiness {
                 self.check_readiness(&mut record.summary, false, Duration::ZERO)?;
             }
             self.registry.save(&record.summary)?;
@@ -1798,6 +1798,8 @@ impl Coordinator {
                 text: redact_text(&snapshot.text),
                 truncated: snapshot.truncated,
                 source: Some(LogSource::Herdr),
+                next_offset: None,
+                reset: false,
             });
         }
         let path = launch
@@ -1811,11 +1813,16 @@ impl Coordinator {
         let length = file.metadata().map_err(io_error)?.len();
         let bytes = request.max_bytes.min(MAX_OUTPUT_BYTES);
         let lines = request.max_lines.min(MAX_OUTPUT_LINES);
+        if request.follow || request.after_offset.is_some() {
+            return read_managed_log_cursor(file, length, request.after_offset, bytes, lines);
+        }
         if bytes == 0 || lines == 0 {
             return Ok(Response::Logs {
                 text: String::new(),
                 truncated: length > 0,
                 source: Some(LogSource::Managed),
+                next_offset: None,
+                reset: false,
             });
         }
         let start = length.saturating_sub(bytes as u64);
@@ -1845,8 +1852,89 @@ impl Coordinator {
             text: redact_text(&text[offset..]),
             truncated: start > 0 || offset > 0,
             source: Some(LogSource::Managed),
+            next_offset: None,
+            reset: false,
         })
     }
+}
+
+fn read_managed_log_cursor(
+    mut file: impl std::io::Read + std::io::Seek,
+    length: u64,
+    after_offset: Option<u64>,
+    bytes: usize,
+    lines: usize,
+) -> Result<Response, CoreError> {
+    use std::io::{Read, SeekFrom};
+
+    if bytes == 0 || lines == 0 {
+        return Err(error(
+            ErrorCode::InvalidRequest,
+            "日誌追蹤的行數與位元組上限必須大於 0",
+        ));
+    }
+    let reset = after_offset.is_some_and(|offset| offset > length);
+    let start = match after_offset {
+        None => length.saturating_sub(bytes as u64),
+        Some(_) if reset => 0,
+        Some(offset) => offset,
+    };
+    let mut starts_mid_line = false;
+    if after_offset.is_none() && start > 0 {
+        file.seek(SeekFrom::Start(start - 1)).map_err(io_error)?;
+        let mut previous = [0];
+        starts_mid_line = file.read(&mut previous).map_err(io_error)? != 0 && previous[0] != b'\n';
+    }
+    file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+    let mut content = Vec::new();
+    file.take((bytes as u64).min(length - start))
+        .read_to_end(&mut content)
+        .map_err(io_error)?;
+
+    let last_newline = content.iter().rposition(|&byte| byte == b'\n');
+    let (begin, end, truncated) = if after_offset.is_none() {
+        // 略過歷史尾段開頭被切斷的行，並將未換行的尾端保留給下一輪。
+        let incomplete = if starts_mid_line {
+            content
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(content.len(), |index| index + 1)
+        } else {
+            0
+        };
+        let end = last_newline.map_or(incomplete, |index| index + 1);
+        let begin = content[..end]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(lines)
+            .map_or(0, |(index, _)| index + 1)
+            .max(incomplete);
+        (begin, end, start > 0 || begin > 0)
+    } else {
+        // 續讀只受位元組上限約束；無換行但達上限時仍須推進位移。
+        let end = last_newline.map_or_else(
+            || if content.len() == bytes { bytes } else { 0 },
+            |index| index + 1,
+        );
+        (
+            0,
+            end,
+            content.len() == bytes && (end as u64) < length - start,
+        )
+    };
+    let text = String::from_utf8_lossy(&content[begin..end])
+        .split_inclusive('\n')
+        .map(redact_text)
+        .collect();
+    Ok(Response::Logs {
+        text,
+        truncated,
+        source: Some(LogSource::Managed),
+        next_offset: Some(start + end as u64),
+        reset,
+    })
 }
 
 fn bounded_pane_output(
@@ -2115,5 +2203,87 @@ impl Registry for EmptyRegistry {
     }
     fn create(&self, _: &ScopeRecord) -> Result<(), CoreError> {
         unreachable!()
+    }
+}
+
+#[cfg(test)]
+mod managed_log_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn managed_log_cursor_reads_raw_offsets_and_redacts_complete_lines() {
+        let log = "舊\n新\npassword=測試值\n";
+        assert_eq!(
+            read_managed_log_cursor(Cursor::new(log), log.len() as u64, Some(4), 64, 1).unwrap(),
+            Response::Logs {
+                text: "新\npassword=***\n".into(),
+                truncated: false,
+                source: Some(LogSource::Managed),
+                next_offset: Some(27),
+                reset: false,
+            }
+        );
+    }
+
+    #[test]
+    fn managed_log_cursor_waits_for_partial_line_and_advances_over_full_chunks() {
+        for (log, offset, limit, expected, next) in [
+            ("a\npart", 0, 8, "a\n", 2),
+            ("a\npart", 2, 8, "", 2),
+            ("a\npartial\n", 2, 8, "partial\n", 10),
+            ("123456789", 0, 4, "1234", 4),
+            ("123456789", 4, 4, "5678", 8),
+        ] {
+            let Response::Logs {
+                text,
+                next_offset,
+                reset,
+                ..
+            } = read_managed_log_cursor(
+                Cursor::new(log),
+                log.len() as u64,
+                Some(offset),
+                limit,
+                10,
+            )
+            .unwrap()
+            else {
+                panic!("預期續讀日誌");
+            };
+            assert_eq!(
+                (text.as_str(), next_offset, reset),
+                (expected, Some(next), false)
+            );
+        }
+    }
+
+    #[test]
+    fn managed_log_cursor_resets_after_truncation() {
+        assert_eq!(
+            read_managed_log_cursor(Cursor::new("新\n"), 4, Some(128), 64, 10).unwrap(),
+            Response::Logs {
+                text: "新\n".into(),
+                truncated: false,
+                source: Some(LogSource::Managed),
+                next_offset: Some(4),
+                reset: true,
+            }
+        );
+    }
+
+    #[test]
+    fn managed_log_cursor_initial_tail_keeps_partial_line_for_next_poll() {
+        let log = "old\nkeep\npart";
+        assert_eq!(
+            read_managed_log_cursor(Cursor::new(log), 13, None, 10, 1).unwrap(),
+            Response::Logs {
+                text: "keep\n".into(),
+                truncated: true,
+                source: Some(LogSource::Managed),
+                next_offset: Some(9),
+                reset: false,
+            }
+        );
     }
 }

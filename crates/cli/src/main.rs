@@ -12,8 +12,9 @@ use agent_proc_core::error::ErrorCode;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
     CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
-    EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogsRequest, Request,
-    RequestHandler, ResolvePendingRequest, Response, ScopeTarget, StopRequest, SurfacePreference,
+    EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogSource, LogsRequest,
+    Request, RequestHandler, ResolvePendingRequest, Response, ScopeTarget, StopRequest,
+    SurfacePreference,
 };
 use agent_proc_core::types::{ExecutionDomain, Ownership, ProcessStatus, ScopeId, ScopeSummary};
 use agent_proc_daemon::ipc::{self, Endpoint};
@@ -21,6 +22,7 @@ use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
+mod foreground;
 mod init;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,6 +99,7 @@ enum Action {
         create_workspace: bool,
         session: Option<String>,
         herdr_session: Option<String>,
+        foreground: bool,
         argv: Vec<String>,
     },
     Run(Vec<String>),
@@ -143,6 +146,14 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         return Err(CliError::invalid("缺少命令"));
     };
     if command == "--help" || command == "-h" {
+        if args[1..]
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--foreground" | "-f"))
+        {
+            return Err(CliError::invalid(
+                "--foreground／-f 僅供 ensure 與 start 使用",
+            ));
+        }
         return Ok(Parsed {
             action: Action::Help,
             json_output: false,
@@ -209,6 +220,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let mut lines = DEFAULT_LOG_LINES;
     let mut bytes = DEFAULT_LOG_BYTES;
     let mut follow = false;
+    let mut foreground = false;
     let mut since = None;
     let mut json_output = false;
     let mut dry_run = false;
@@ -291,6 +303,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
             }
             "--since" => since = value.map(str::to_owned),
             "--follow" => follow = true,
+            "--foreground" | "-f" => foreground = true,
             "--json" => json_output = true,
             "--dry-run" => dry_run = true,
             "--stop-on-session-end" => {
@@ -308,6 +321,16 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
         || !create_workspace
         || session.is_some()
         || herdr_session.is_some();
+    if foreground {
+        if !matches!(command.as_str(), "ensure" | "start") {
+            return Err(CliError::invalid(
+                "--foreground／-f 僅供 ensure 與 start 使用",
+            ));
+        }
+        if json_output {
+            return Err(CliError::invalid("--foreground／-f 不可與 --json 併用"));
+        }
+    }
     if command != "logs" && (follow || since.is_some()) {
         return Err(CliError::invalid("--follow 與 --since 僅供 logs 使用"));
     }
@@ -336,6 +359,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 create_workspace,
                 session,
                 herdr_session,
+                foreground,
                 argv: argv.expect("已驗證 argv"),
             }
         }
@@ -510,6 +534,9 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
+                "ensure／start 可加 --foreground／-f 持續顯示日誌並在中斷時停止服務；不可與 --json 併用，Agent 與腳本不應使用。"
+            );
+            println!(
                 "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list [--project <path> | --all] [--history] [--refresh] [--json]；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
@@ -549,6 +576,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                 Request::Inspect(InspectRequest {
                     target: target.clone(),
                     refresh: false,
+                    skip_readiness: false,
                 }),
             )?;
             let Response::Inspect(detail) = detail else {
@@ -564,13 +592,27 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                 ));
             }
             if detail.summary.host_surface != "herdr" {
-                return Err(CliError::invalid("managed 日誌尚未支援 --follow"));
+                return follow_managed_logs(
+                    &endpoint,
+                    LogsRequest {
+                        target: ScopeTarget::Id {
+                            scope_id: detail.summary.scope_id,
+                        },
+                        max_lines: lines,
+                        max_bytes: bytes,
+                        after_offset: None,
+                        follow: true,
+                    },
+                    &mut io::stdout().lock(),
+                );
             }
             eprintln!("Herdr pane 日誌 best-effort 追蹤；快照可能漏行或重複");
             let request = LogsRequest {
                 target,
                 max_lines: lines,
                 max_bytes: bytes,
+                after_offset: None,
+                follow: false,
             };
             follow_logs(
                 || {
@@ -587,6 +629,13 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
         }
         action => {
             let resolver = ProjectResolver::new(OsProjectFileSystem);
+            let foreground = matches!(
+                &action,
+                Action::Launch {
+                    foreground: true,
+                    ..
+                }
+            );
             let list_options = match &action {
                 Action::List { history, all, .. } => ListOptions {
                     history: *history,
@@ -607,6 +656,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     session,
                     herdr_session,
                     argv,
+                    ..
                 } => {
                     let resolved = resolver.resolve(
                         project.as_deref().map(Path::new),
@@ -658,6 +708,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                 } => Request::Inspect(InspectRequest {
                     target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
                     refresh,
+                    skip_readiness: false,
                 }),
                 Action::Logs {
                     scope,
@@ -671,17 +722,18 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
                     max_lines: lines,
                     max_bytes: bytes,
+                    after_offset: None,
+                    follow: false,
                 }),
                 Action::Stop {
                     scope,
                     project,
                     domain,
                     dry_run,
-                } => Request::Stop(StopRequest {
-                    target: target(&resolver, &scope, project.as_deref(), domain.as_str())?,
+                } => stop_request(
+                    target(&resolver, &scope, project.as_deref(), domain.as_str())?,
                     dry_run,
-                    source: CallerSource::Cli,
-                }),
+                ),
                 Action::PendingResolve { scope_id } => {
                     Request::ResolvePending(ResolvePendingRequest {
                         scope_id: ScopeId(scope_id),
@@ -692,10 +744,133 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                 _ => unreachable!(),
             };
             let endpoint = Endpoint::for_user()?;
+            if foreground {
+                return foreground::execute(endpoint, request);
+            }
             start(&endpoint)?;
             let response = ipc::call(&endpoint, ipc::PROTOCOL_VERSION, request)?;
             render(response, json_output, list_options)
         }
+    }
+}
+
+fn stop_request(target: ScopeTarget, dry_run: bool) -> Request {
+    Request::Stop(StopRequest {
+        target,
+        dry_run,
+        source: CallerSource::Cli,
+    })
+}
+
+fn ended_status(status: ProcessStatus) -> bool {
+    matches!(
+        status,
+        ProcessStatus::Stopped
+            | ProcessStatus::Failed
+            | ProcessStatus::Unknown
+            | ProcessStatus::ReleasedUnverified
+    )
+}
+
+fn follow_managed_logs(
+    endpoint: &Endpoint,
+    mut request: LogsRequest,
+    output: &mut impl Write,
+) -> Result<i32, CliError> {
+    let mut last_status_check = Instant::now();
+    let mut ended = false;
+    // 沿用作業系統的 Ctrl+C 預設行為：只結束此 CLI，不送出停止請求。
+    loop {
+        if !ended && last_status_check.elapsed() >= Duration::from_secs(1) {
+            let response = ipc::call(
+                endpoint,
+                ipc::PROTOCOL_VERSION,
+                Request::Inspect(InspectRequest {
+                    target: request.target.clone(),
+                    refresh: true,
+                    skip_readiness: true,
+                }),
+            )?;
+            let Response::Inspect(detail) = response else {
+                return render(response, false, ListOptions::default());
+            };
+            ended = ended_status(detail.summary.process_status);
+            last_status_check = Instant::now();
+        }
+        let response = ipc::call(
+            endpoint,
+            ipc::PROTOCOL_VERSION,
+            Request::Logs(request.clone()),
+        )?;
+        let Response::Logs { .. } = response else {
+            return render(response, false, ListOptions::default());
+        };
+        let Some(more) = managed_log_batch(response, &mut request, output)? else {
+            return Ok(0);
+        };
+        if ended && !more {
+            return Ok(0);
+        }
+        thread::sleep(FOLLOW_INTERVAL);
+    }
+}
+
+/// `None` 表示輸出已關閉；`Some(true)` 表示仍有日誌可續讀。
+fn managed_log_batch(
+    response: Response,
+    request: &mut LogsRequest,
+    output: &mut impl Write,
+) -> Result<Option<bool>, CliError> {
+    let Response::Logs {
+        text,
+        truncated,
+        source,
+        next_offset,
+        reset,
+    } = response
+    else {
+        return unexpected_reply(response);
+    };
+    if source == Some(LogSource::Herdr) {
+        return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
+    }
+    let next_offset =
+        next_offset.ok_or_else(|| CliError::invalid("daemon 版本過舊，不支援 managed 日誌追蹤"))?;
+    if reset {
+        eprintln!("日誌已重設");
+    } else if request.after_offset.is_none() && truncated {
+        eprintln!("日誌尾段已截斷");
+    }
+    let more = request.after_offset.is_some() && truncated;
+    request.after_offset = Some(next_offset);
+    request.follow = false;
+    Ok(write_follow_output(output, &text)?.then_some(more))
+}
+
+fn unexpected_reply<T>(response: Response) -> Result<T, CliError> {
+    if let Response::Error {
+        code,
+        message,
+        existing,
+    } = response
+    {
+        return Err(CliError {
+            code: code_name(code),
+            message,
+            existing,
+        });
+    }
+    Err(CliError::invalid("daemon 回傳非預期回應"))
+}
+
+fn write_follow_output(output: &mut impl Write, text: &str) -> Result<bool, CliError> {
+    match output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush())
+    {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -709,36 +884,41 @@ where
     let mut previous = String::new();
     while active() {
         let response = fetch()?;
-        let Response::Logs {
-            text,
-            truncated,
-            source,
-        } = response
-        else {
-            return render(response, false, ListOptions::default());
-        };
-        if source != Some(agent_proc_core::protocol::LogSource::Herdr) {
-            return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
+        if !herdr_log_batch(response, &mut previous, output)? {
+            return Ok(0);
         }
-        let next = follow_delta(&previous, &text);
-        if let Err(error) = output
-            .write_all(next.as_bytes())
-            .and_then(|()| output.flush())
-        {
-            if error.kind() == io::ErrorKind::BrokenPipe {
-                return Ok(0);
-            }
-            return Err(CliError::from(error));
-        }
-        if truncated {
-            eprintln!("Herdr pane 快照已截斷，追蹤可能漏行或重複");
-        }
-        previous = text;
         if active() {
             thread::sleep(FOLLOW_INTERVAL);
         }
     }
     Ok(0)
+}
+
+fn herdr_log_batch(
+    response: Response,
+    previous: &mut String,
+    output: &mut impl Write,
+) -> Result<bool, CliError> {
+    let Response::Logs {
+        text,
+        truncated,
+        source,
+        ..
+    } = response
+    else {
+        return unexpected_reply(response);
+    };
+    if source != Some(LogSource::Herdr) {
+        return Err(CliError::invalid("追蹤來源已改變，不繼續讀取"));
+    }
+    if !write_follow_output(output, follow_delta(previous, &text))? {
+        return Ok(false);
+    }
+    if truncated {
+        eprintln!("Herdr pane 快照已截斷，追蹤可能漏行或重複");
+    }
+    *previous = text;
+    Ok(true)
 }
 
 fn follow_delta<'a>(previous: &str, current: &'a str) -> &'a str {
@@ -880,6 +1060,7 @@ fn render(
             text,
             truncated,
             source,
+            ..
         } => {
             if json_output {
                 println!(
@@ -1366,6 +1547,44 @@ mod tests {
     }
 
     #[test]
+    fn foreground_flag_is_launch_only_and_conflicts_with_json() {
+        for command in ["ensure", "start"] {
+            for flag in ["--foreground", "-f"] {
+                let parsed = parse_words(&[command, "web", flag, "--", "node", "--json"]).unwrap();
+                assert!(matches!(
+                    parsed.action,
+                    Action::Launch {
+                        foreground: true,
+                        ..
+                    }
+                ));
+                assert!(!parsed.json_output);
+                let error =
+                    parse_words(&[command, "web", flag, "--json", "--", "node"]).unwrap_err();
+                assert_eq!(error.code, "INVALID_REQUEST");
+            }
+        }
+        for args in [
+            &["list", "-f"][..],
+            &["logs", "web", "--foreground"],
+            &["run", "-f", "--", "node"],
+            &["daemon", "status", "-f"],
+            &["--help", "-f"],
+        ] {
+            assert_eq!(parse_words(args).unwrap_err().code, "INVALID_REQUEST");
+        }
+        assert!(matches!(
+            parse_words(&["ensure", "web", "--", "node", "-f"])
+                .unwrap()
+                .action,
+            Action::Launch {
+                foreground: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn pending_resolve_requires_exact_arguments_and_acknowledgement() {
         let parsed = parse_words(&[
             "pending",
@@ -1509,6 +1728,8 @@ mod tests {
                     text: snapshots[index].into(),
                     truncated: false,
                     source: Some(agent_proc_core::protocol::LogSource::Herdr),
+                    next_offset: None,
+                    reset: false,
                 })
             },
             || {
@@ -1534,6 +1755,8 @@ mod tests {
                     text: "x".into(),
                     truncated: false,
                     source: Some(agent_proc_core::protocol::LogSource::Managed),
+                    next_offset: None,
+                    reset: false,
                 })
             },
             || true,
@@ -1558,6 +1781,8 @@ mod tests {
                     text: "x".into(),
                     truncated: false,
                     source: Some(agent_proc_core::protocol::LogSource::Herdr),
+                    next_offset: None,
+                    reset: false,
                 })
             },
             || true,

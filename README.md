@@ -58,7 +58,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - 待完成獨立 `discover`／`doctor`／`surfaces`、TUI 與完整平台整合驗收。
 - `ensure`／`start` 可用 `--surface auto|managed|herdr` 與 `--herdr-session <name>` 指定落點；`--session` 僅標記 Agent 來源。auto 的降級原因見 `surface_fallback_reason`，CI 已設定時預設 managed。Herdr 探測完成不等於 Herdr 服務管理可用；在 adapter 啟動、查詢與安全停止能力完成並通過整合驗收前，正式 provider 維持不可用，明確 herdr 會回報 `SURFACE_UNAVAILABLE`。
 - 非 CI 的 auto 會以本次 client 指定的 Herdr 目標進行最多 500ms 的唯讀探測；連線成功但 adapter 未就緒時回 `provider_not_ready`，端點不存在、權限拒絕、逾時、不相容、CLI 缺失或 probe 繁忙時回對應的固定分類。原因不包含端點路徑或 Herdr 回應內容；明確 managed 與 auto+CI 不執行 Herdr 探測。
-- `logs` 回應新增可選 `source`（`managed`／`herdr`）；Herdr pane 日誌只在測試注入 provider 驗證，正式 Herdr provider 仍不可用。Herdr 的 `--since` 明確拒絕；`--follow` 以有界 pane 快照輪詢，可能漏行或重複，取消或 client 離線即停止後續輪詢。Managed 的 since／follow 尚待後續工作。Herdr port owner 不能驗證時回報 `readiness_reason: port_ownership_unverified`，不因 TCP 可連就判 READY。
+- `logs` 回應的 `source` 標示 `managed` 或 `herdr`。對 managed 服務執行 `agent-proc logs <scope> --follow`，會先顯示有界尾段，再依檔案位移持續顯示新日誌。檔案縮短至已讀位置之前時會提示「日誌已重設」，並從頭續讀。服務結束後會離開追蹤；按 Ctrl+C 也可結束追蹤，服務會繼續執行。`--follow` 不可與 `--json` 併用，managed 尚不支援 `--since`。
+- Herdr pane 日誌只在測試注入 provider 驗證，正式 Herdr provider 仍不可用。Herdr 不支援 `--since`；`--follow` 以有界 pane 快照輪詢，可能漏行或重複。Herdr 無法核對 port 歸屬時回報 `readiness_reason: port_ownership_unverified`，不因 TCP 可連就判 READY。
 
 先預覽明確 scope，再依使用者需求停止。以名稱查詢時，優先選取同專案、同執行域中唯一未標為 `STOPPED` 的 scope；若有多筆未停止紀錄，回報候選 ID。若全為 `STOPPED`，則選最近建立的一筆：
 
@@ -68,6 +69,18 @@ agent-proc stop <scope-id> --json
 ```
 
 成功結果包含 `process_status: STOPPED` 與 `cleanup.complete: true`；拒絕或不完整清理以非零退出碼及 `error`／`cleanup.remaining`／`cleanup.errors` 說明，不使用 port 或模糊程序名稱強殺。`daemon stop` 只停止監督，不能代替單一服務停止；它會先等進行中的 ensure／stop 完成（最多約 30 秒），期間新的業務命令回報 `DAEMON_STOPPING`。本版 IPC 協定為 3；registry schema v4 保存同鍵唯一的 Herdr pending reservation，daemon 重啟後依 SQLite 恢復同鍵保護。專案未發布，不提供舊 client／daemon 降版處理。
+
+## 手動以前景模式執行
+
+`ensure` 與 `start` 預設在背景啟動；加上 `--foreground` 或 `-f` 才會在終端機持續顯示服務日誌。前景模式不能與 `--json` 併用，Agent 與腳本不應使用。
+
+在 Windows PowerShell 從專案根目錄執行以下範例（需先建置 workspace）：
+
+```powershell
+& .\target\debug\agent-proc.exe ensure foreground-demo -f --surface managed -- (Resolve-Path .\target\debug\agent-proc-fixture.exe).Path --continuous-output --exit-after-secs 10
+```
+
+進入前景後，按 Ctrl+C（Windows 也可按 Ctrl+Break）或關閉終端機視窗，都會要求停止該服務，即使服務是從另一個終端機重用的。外部服務（OBSERVED）不會被接管或停止。如果在 Windows 尚未取得服務識別時就關閉視窗，CLI 無法指定停止目標。強制終止 CLI（例如 `taskkill /F` 或 `kill -9`）不會送出停止請求，服務可能繼續在背景執行；可查到 scope 後再用 `stop` 停止。
 
 ## 非目標
 

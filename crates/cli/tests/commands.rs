@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::error::ErrorCode;
 use agent_proc_core::protocol::{
-    CallerSource, CleanupReport, HerdrTarget, ProcessMember, Request, RequestHandler,
+    CallerSource, CleanupReport, HerdrTarget, LogSource, ProcessMember, Request, RequestHandler,
     ResolvePendingResponse, Response, ScopeDetail, ScopeTarget, StopFailure, StopResponse,
 };
 use agent_proc_core::readiness::ReadinessBasis;
@@ -106,6 +106,17 @@ impl RequestHandler for FakeHandler {
                     {
                         scope.host_surface = "herdr".into();
                     }
+                    if request.refresh
+                        && matches!(request.target, ScopeTarget::Id { ref scope_id } if scope_id.0 == "scope-managed-follow")
+                        && self.0.lock().unwrap().iter().any(|request| {
+                            matches!(request, Request::Logs(logs) if logs.after_offset == Some(8))
+                        })
+                    {
+                        scope.process_status = ProcessStatus::Stopped;
+                    }
+                    if let ScopeTarget::Id { scope_id } = request.target {
+                        scope.scope_id = scope_id;
+                    }
                     scope
                 },
                 argv: vec!["程式".into()],
@@ -122,10 +133,30 @@ impl RequestHandler for FakeHandler {
                 readiness_basis: ReadinessBasis::None,
                 http_status: None,
             })),
+            Request::Logs(logs) if matches!(&logs.target, ScopeTarget::Id { scope_id } if scope_id.0 == "scope-managed-follow") =>
+            {
+                let (text, next_offset, reset) = match (logs.follow, logs.after_offset) {
+                    (true, None) => ("尾段\n", 100, false),
+                    (_, Some(100)) => ("第一行\n", 110, false),
+                    (_, Some(110)) => ("第二行\n", 4, true),
+                    (_, Some(4)) => ("第三行\n", 8, false),
+                    (_, Some(8)) => ("", 8, false),
+                    _ => return Response::error(ErrorCode::InvalidRequest, "未依位移續讀"),
+                };
+                Response::Logs {
+                    text: text.into(),
+                    truncated: false,
+                    source: Some(LogSource::Managed),
+                    next_offset: Some(next_offset),
+                    reset,
+                }
+            }
             Request::Logs(_) => Response::Logs {
                 text: "日誌內容\n".into(),
                 truncated: false,
                 source: None,
+                next_offset: None,
+                reset: false,
             },
             Request::Stop(request) => {
                 let denied = matches!(&request.target, ScopeTarget::Id { scope_id } if scope_id.0 == "scope-denied");
@@ -517,7 +548,11 @@ fn list_inspect_and_logs_forward_scopes_and_bounds() {
     let Request::Inspect(request) = area.last() else {
         panic!("預期 inspect");
     };
-    assert!(request.refresh && matches!(request.target, ScopeTarget::Id { .. }));
+    assert!(
+        request.refresh
+            && !request.skip_readiness
+            && matches!(request.target, ScopeTarget::Id { .. })
+    );
     let output = area.invoke(
         &area.root,
         &["logs", "網站", "--lines", "12", "--bytes", "1024", "--json"],
@@ -530,6 +565,49 @@ fn list_inspect_and_logs_forward_scopes_and_bounds() {
     };
     assert_eq!((request.max_lines, request.max_bytes), (12, 1024));
     assert!(matches!(request.target, ScopeTarget::Name { .. }));
+}
+
+#[test]
+fn managed_follow_prints_each_new_line_once_and_continues_after_reset() {
+    let area = Area::new();
+    let output = area.invoke(&area.root, &["logs", "scope-managed-follow", "--follow"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "尾段\n第一行\n第二行\n第三行\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("日誌已重設"));
+    let requests = area.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|request| matches!(request, Request::Inspect(inspect) if inspect.refresh && inspect.skip_readiness))
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !matches!(request, Request::Stop(_)))
+    );
+}
+
+#[test]
+fn managed_follow_rejects_legacy_daemon_without_reprinting_tail() {
+    let area = Area::new();
+    let output = area.invoke(&area.root, &["logs", "scope-fixture", "--follow"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("daemon 版本過舊，不支援 managed 日誌追蹤")
+    );
+    let requests = area.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| matches!(request, Request::Logs(_)))
+            .count(),
+        1
+    );
 }
 
 #[test]

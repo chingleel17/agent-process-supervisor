@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent_proc_core::protocol::{LogsRequest, Request, RequestHandler, Response, ScopeTarget};
+use agent_proc_core::protocol::{
+    CallerSource, LogsRequest, Request, RequestHandler, Response, ScopeTarget, StopRequest,
+};
 use agent_proc_core::traits::ProcessObserver;
 use agent_proc_core::types::{ExecutionDomain, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint, Message};
@@ -680,6 +682,234 @@ fn ensure_reuses_service_whose_descendant_listens() {
 }
 
 #[test]
+#[cfg(windows)]
+fn foreground_ctrl_break_stops_tree_and_keeps_daemon_alive() {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Stdio};
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList,
+    };
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP};
+
+    const CONSOLE_CHILD: &str = "APS_FOREGROUND_CONSOLE_TEST_CHILD";
+    let mut attached = [0];
+    // SAFETY: 緩衝區可寫入一個 PID；回傳值為零表示無法取得目前的 console。
+    if unsafe { GetConsoleProcessList(attached.as_mut_ptr(), 1) } == 0 {
+        let error = std::io::Error::last_os_error();
+        assert!(
+            std::env::var_os(CONSOLE_CHILD).is_none(),
+            "專用子程序沒有 console：{error}"
+        );
+        eprintln!(
+            "測試執行器未附加 console（{error}），改在專用 console 子程序執行 Ctrl+Break 驗證"
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "foreground_ctrl_break_stops_tree_and_keeps_daemon_alive",
+                "--nocapture",
+            ])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .env(CONSOLE_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    struct Client(Child);
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let fixture = fixture_binary();
+    assert!(fixture.is_file());
+    let worktree = binary().ancestors().nth(3).unwrap();
+    let mut area = TestArea::in_worktree();
+    area.started = true;
+    let mut client = Client(
+        Command::new(binary())
+            .args([
+                "ensure",
+                "foreground-demo",
+                "-f",
+                "--surface",
+                "managed",
+                "--",
+                fixture.to_str().unwrap(),
+                "--continuous-output",
+                "--descendants",
+                "2",
+                "--exit-after-secs",
+                "60",
+            ])
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .current_dir(worktree)
+            .env("AGENT_PROC_STATE_DIR", &area.endpoint.state_dir)
+            .env("AGENT_PROC_RUNTIME_DIR", area.root.join("runtime"))
+            .env_remove("CI")
+            .env_remove("HERDR_ENV")
+            .env_remove("HERDR_SESSION")
+            .env("HERDR_SOCKET_PATH", missing_herdr_endpoint(&area))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = client.0.stdout.take().unwrap();
+    let (tick_tx, tick_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut output = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            if line.starts_with("tick ") {
+                let _ = tick_tx.send(());
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
+        output
+    });
+    tick_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("未收到前景服務日誌");
+    let mut owned = OwnedPids(Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let scope = loop {
+        let (ok, detail) = cli(&area, worktree, &["inspect", "foreground-demo", "--json"]);
+        assert!(ok, "{detail}");
+        for member in detail["members"].as_array().unwrap() {
+            let identity = (
+                member["pid"].as_u64().unwrap(),
+                member["start_time"].as_u64().unwrap(),
+            );
+            if !owned.0.contains(&identity) {
+                owned.0.push(identity);
+            }
+        }
+        if owned.0.len() >= 3 {
+            break detail["scope_id"].as_str().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "fixture 後代未啟動：{detail}");
+        thread::sleep(Duration::from_millis(30));
+    };
+    let daemon_pid =
+        || match ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Status).unwrap() {
+            Response::Status { pid, .. } => pid,
+            response => panic!("daemon 狀態回應錯誤：{response:?}"),
+        };
+    let before = daemon_pid();
+    // SAFETY: 指定本測試以 CREATE_NEW_PROCESS_GROUP 啟動的子程序群組，不廣播至其他群組。
+    assert_ne!(
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, client.0.id()) },
+        0,
+        "無法送出 Ctrl+Break：{}",
+        std::io::Error::last_os_error()
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = client.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "前景 CLI 收到 Ctrl+Break 後未結束"
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+    let output = reader.join().unwrap();
+    assert_eq!(status.code(), Some(0), "{output}");
+    assert!(output.contains("清理完整=true"), "{output}");
+    assert_eq!(daemon_pid(), before, "收到 Ctrl+Break 後應仍是原 daemon");
+    let (ok, detail) = cli(&area, worktree, &["inspect", &scope, "--json"]);
+    assert!(ok, "{detail}");
+    assert_eq!(detail["process_status"], "STOPPED");
+    assert!(
+        owned.0.iter().all(|identity| !alive(*identity)),
+        "fixture 程序樹未完整結束"
+    );
+}
+
+#[test]
+fn disconnected_stop_client_does_not_cancel_daemon_cleanup() {
+    let mut area = TestArea::new();
+    let daemon = area.start();
+    let fixture = fixture_binary();
+    let (ok, launched) = cli(
+        &area,
+        &area.root,
+        &[
+            "ensure",
+            "disconnect-stop",
+            "--surface",
+            "managed",
+            "--json",
+            "--",
+            fixture.to_str().unwrap(),
+            "--exit-after-secs",
+            "30",
+        ],
+    );
+    assert!(ok, "{launched}");
+    let scope_id = ScopeId(launched["scope_id"].as_str().unwrap().into());
+    let (ok, detail) = cli(&area, &area.root, &["inspect", &scope_id.0, "--json"]);
+    assert!(ok, "{detail}");
+    let identity = tracked_member(&detail, detail["root_pid"].as_u64().unwrap());
+    let _owned = OwnedPids(vec![identity]);
+    assert!(alive(identity));
+
+    let mut stream = ipc::connect(&area.endpoint).unwrap();
+    ipc::send(
+        &mut stream,
+        &Message::Hello {
+            version: ipc::PROTOCOL_VERSION,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        ipc::receive(&mut stream).unwrap(),
+        Message::Welcome { .. }
+    ));
+    ipc::send(
+        &mut stream,
+        &Message::Request {
+            request: Request::Stop(StopRequest {
+                target: ScopeTarget::Id {
+                    scope_id: scope_id.clone(),
+                },
+                dry_run: false,
+                source: CallerSource::Cli,
+            }),
+        },
+    )
+    .unwrap();
+    // 完整送出請求後關閉連線，不讀取回覆。
+    drop(stream);
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let (ok, result) = cli(&area, &area.root, &["inspect", &scope_id.0, "--json"]);
+        assert!(ok, "{result}");
+        if result["process_status"] == "STOPPED" && !alive(identity) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon 未完成停止：{result}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        matches!(ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, Request::Status).unwrap(),
+        Response::Status { pid, .. } if u64::from(pid) == daemon["pid"].as_u64().unwrap())
+    );
+}
+
+#[test]
 fn cli_stop_previews_then_reclaims_real_process_tree_without_affecting_other_project() {
     let mut area = TestArea::new();
     area.started = true;
@@ -1200,6 +1430,8 @@ impl RequestHandler for EchoHandler {
             text: "日".repeat(40_000),
             truncated: false,
             source: None,
+            next_offset: None,
+            reset: false,
         }
     }
 }
@@ -1224,6 +1456,8 @@ fn injected_handler_receives_business_requests_and_large_bounded_reply() {
         },
         max_lines: 200,
         max_bytes: 128 * 1024,
+        after_offset: None,
+        follow: false,
     });
     let result = ipc::call(&area.endpoint, ipc::PROTOCOL_VERSION, request.clone()).unwrap();
     let Response::Logs { text, .. } = result else {
@@ -1267,6 +1501,8 @@ impl RequestHandler for GateHandler {
             text: "ok".into(),
             truncated: false,
             source: None,
+            next_offset: None,
+            reset: false,
         }
     }
 }
@@ -1294,6 +1530,8 @@ fn logs(scope: &str) -> Request {
         },
         max_lines: 10,
         max_bytes: 1024,
+        after_offset: None,
+        follow: false,
     })
 }
 

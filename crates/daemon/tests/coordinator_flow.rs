@@ -1990,6 +1990,7 @@ fn scope_name_prefers_non_stopped_then_newest_inserted_history() {
                 service_name: key.service_name.clone(),
             },
             refresh: false,
+            skip_readiness: false,
         }));
         let Response::Inspect(detail) = response else {
             panic!("預期唯一查詢結果：{response:?}")
@@ -2629,6 +2630,61 @@ fn unknown_owner_uses_readiness_without_port_conflict() {
 }
 
 #[test]
+fn inspect_liveness_refresh_skips_readiness_but_still_detects_exit() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut request = fixture.request("inspect-liveness");
+    request.declared_port = Some(listener.local_addr().unwrap().port());
+    fixture.ports.1.store(true, Ordering::SeqCst);
+    fixture.backend.verified.store(true, Ordering::SeqCst);
+    let started = result(fixture.ensure(request));
+    assert_eq!(started.scope.readiness, Readiness::Ready);
+    let id = started.scope.scope_id;
+    let root = fixture.root(&id);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let count = probes.clone();
+    *fixture.health.1.lock().unwrap() = Some(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    fixture.health.0.store(true, Ordering::SeqCst);
+
+    let legacy = serde_json::json!({"operation":"inspect","target":{"by":"id","scope_id":id},"refresh":true});
+    let inspect = |wire| {
+        let Response::Inspect(detail) = fixture
+            .coordinator
+            .handle(serde_json::from_value(wire).unwrap())
+        else {
+            panic!("預期 inspect 回應");
+        };
+        detail.summary
+    };
+    let mut liveness = legacy.clone();
+    liveness["skip_readiness"] = serde_json::json!(true);
+    let scope = inspect(liveness.clone());
+    assert_eq!(scope.process_status, ProcessStatus::Running);
+    assert_eq!(scope.readiness, Readiness::Ready);
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+    assert_eq!(inspect(legacy).readiness, Readiness::Unhealthy);
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    fixture.backend.processes.lock().unwrap().remove(&root.pid);
+    let ended = inspect(liveness);
+    assert_eq!(ended.process_status, ProcessStatus::Stopped);
+    assert_eq!(
+        fixture
+            .registry
+            .find(&id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .process_status,
+        ended.process_status
+    );
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn observed_and_suspected_are_distinct() {
     let fixture = Fixture::new();
     let identity = ProcessIdentity {
@@ -2658,6 +2714,7 @@ fn observed_and_suspected_are_distinct() {
             scope_id: observed.scope.scope_id,
         },
         refresh: true,
+        skip_readiness: false,
     }));
     match inspect {
         Response::Inspect(detail) => {
@@ -2720,6 +2777,8 @@ fn list_scope_logs_limits_and_name_ambiguity() {
         },
         max_lines: 2,
         max_bytes: 100,
+        after_offset: None,
+        follow: false,
     }));
     match logs {
         Response::Logs {
@@ -2742,6 +2801,8 @@ fn list_scope_logs_limits_and_name_ambiguity() {
         },
         max_lines: 10,
         max_bytes: 15,
+        after_offset: None,
+        follow: false,
     }));
     match partial {
         Response::Logs {
@@ -2768,6 +2829,7 @@ fn list_scope_logs_limits_and_name_ambiguity() {
                 service_name: "web".into()
             },
             refresh: false,
+            skip_readiness: false,
         }))),
         ErrorCode::InvalidRequest
     );
@@ -3164,6 +3226,7 @@ fn herdr_stop_preview_is_readonly_and_stoppable_is_transient() {
             scope_id: id.clone(),
         },
         refresh: true,
+        skip_readiness: false,
     }));
     let Response::Inspect(detail) = detail else {
         panic!("預期 inspect");
@@ -3352,6 +3415,7 @@ fn refresh_scope(fixture: &Fixture, id: &ScopeId) -> ScopeSummary {
             scope_id: id.clone(),
         },
         refresh: true,
+        skip_readiness: false,
     })) else {
         panic!("預期 inspect 回應");
     };
@@ -3657,6 +3721,7 @@ fn periodic_reconcile_can_be_disabled_and_shutdown_wakes_worker() {
     let Response::Inspect(_) = disabled.handle(Request::Inspect(InspectRequest {
         target: ScopeTarget::Id { scope_id: id },
         refresh: true,
+        skip_readiness: false,
     })) else {
         panic!("預期 inspect");
     };
@@ -3819,6 +3884,8 @@ fn herdr_logs_require_live_dedicated_pane_and_bound_redacted_output() {
         },
         max_lines: 2,
         max_bytes: 64,
+        after_offset: None,
+        follow: false,
     };
     let Response::Logs { text, source, .. } =
         fixture.coordinator.handle(Request::Logs(request.clone()))

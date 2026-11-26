@@ -95,6 +95,9 @@ pub enum ScopeTarget {
 pub struct InspectRequest {
     pub target: ScopeTarget,
     pub refresh: bool,
+    /// 刷新程序狀態時略過 readiness 探測；僅在 `refresh` 為 true 時生效。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_readiness: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +105,12 @@ pub struct LogsRequest {
     pub target: ScopeTarget,
     pub max_lines: usize,
     pub max_bytes: usize,
+    /// 從這個原始檔案位移續讀 managed 日誌。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_offset: Option<u64>,
+    /// 首次追蹤時讀取有界尾段，並回傳續讀位移。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +245,10 @@ pub enum Response {
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<LogSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset: bool,
     },
     Stop(Box<StopResponse>),
     ResolvePending(ResolvePendingResponse),
@@ -413,6 +426,58 @@ mod tests {
     }
 
     #[test]
+    fn inspect_skip_readiness_preserves_legacy_wire_format() {
+        let legacy = json!({"operation":"inspect","target":{"by":"id","scope_id":"scope-test"},"refresh":true});
+        let request: Request = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(to_value(request).unwrap(), legacy);
+
+        let mut updated = legacy;
+        updated["skip_readiness"] = json!(true);
+        let request: Request = serde_json::from_value(updated.clone()).unwrap();
+        assert_eq!(to_value(request).unwrap(), updated);
+    }
+
+    #[test]
+    fn managed_log_cursor_fields_preserve_legacy_wire_format() {
+        let legacy = json!({"operation":"logs","target":{"by":"id","scope_id":"scope-test"},
+            "max_lines":10,"max_bytes":100});
+        let request: Request = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(to_value(&request).unwrap(), legacy);
+        let Request::Logs(mut request) = request else {
+            panic!("預期日誌請求");
+        };
+        assert_eq!(request.after_offset, None);
+        assert!(!request.follow);
+        request.follow = true;
+        request.after_offset = Some(42);
+        let wire = to_value(Request::Logs(request.clone())).unwrap();
+        assert_eq!(wire["after_offset"], 42);
+        assert_eq!(wire["follow"], true);
+        #[derive(Deserialize)]
+        struct LegacyLogsRequest {
+            target: ScopeTarget,
+            max_lines: usize,
+            max_bytes: usize,
+        }
+        let old: LegacyLogsRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(old.target, request.target);
+        assert_eq!((old.max_lines, old.max_bytes), (10, 100));
+        assert_eq!(
+            serde_json::from_value::<Request>(wire).unwrap(),
+            Request::Logs(request)
+        );
+
+        let legacy = json!({"kind":"logs","text":"old","truncated":false,"source":"managed"});
+        let response: Response = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(to_value(response).unwrap(), legacy);
+        let mut updated = legacy;
+        updated["next_offset"] = json!(3);
+        updated["reset"] = json!(true);
+        let response: Response = serde_json::from_value(updated.clone()).unwrap();
+        assert_eq!(to_value(response).unwrap(), updated);
+    }
+
+    #[test]
     fn log_source_is_optional_and_protocol_two_response_remains_readable() {
         let old = json!({"kind":"logs","text":"old","truncated":false});
         assert_eq!(
@@ -421,12 +486,16 @@ mod tests {
                 text: "old".into(),
                 truncated: false,
                 source: None,
+                next_offset: None,
+                reset: false,
             }
         );
         let new = Response::Logs {
             text: "pane".into(),
             truncated: true,
             source: Some(LogSource::Herdr),
+            next_offset: None,
+            reset: false,
         };
         let json = to_value(new).unwrap();
         assert_eq!(json["source"], "herdr");
