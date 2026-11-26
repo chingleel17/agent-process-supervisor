@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use agent_proc_core::discovery::{CandidateEnumerator, CandidateSource, ProcessCandidate};
 use agent_proc_core::evidence::Evidence;
-use agent_proc_core::protocol::{EnsureRequest, HerdrTarget};
+use agent_proc_core::protocol::HerdrTarget;
 use agent_proc_core::surface::{
     HostSurfaceProvider, OutputLimits, OutputSnapshot, SurfaceAvailability, SurfaceReference,
     SurfaceSpawn,
@@ -388,24 +388,25 @@ impl HerdrPlacementProvider for AcceptanceHerdr {
         })
     }
 
-    fn discover(
+    fn discover_project(
         &self,
-        request: &EnsureRequest,
-        _: &ServiceKey,
+        target: &HerdrTarget,
+        key: &ServiceKey,
+        cwd: &str,
     ) -> Result<Vec<ProcessCandidate>, CoreError> {
         let candidates = self
             .probe
             .discover_panes(DiscoveryRequest {
-                target: request.herdr_target.clone(),
-                project_id: request.project.0.clone(),
-                cwd: request.cwd.clone(),
-                windows: cfg!(windows) && request.domain.0 == "local",
+                target: target.clone(),
+                project_id: key.project.0.clone(),
+                cwd: cwd.to_owned(),
+                windows: cfg!(windows) && key.domain.0 == "local",
             })
             .map_err(|_| unavailable())?;
         Ok(candidates
             .into_iter()
             .map(|candidate| ProcessCandidate {
-                domain: request.domain.clone(),
+                domain: key.domain.clone(),
                 pid: candidate.pid,
                 source: CandidateSource::Herdr,
                 name: Some(candidate.name),
@@ -479,6 +480,7 @@ mod tests {
     use std::time::Duration;
 
     use agent_proc_core::evidence::{MissingReason, ProcessEvidence};
+    use agent_proc_core::protocol::EnsureRequest;
     use agent_proc_core::surface::SurfaceKind;
     use agent_proc_core::types::{BoundaryQuality, ExecutionDomain, ProjectId};
     use agent_proc_surface_herdr::{

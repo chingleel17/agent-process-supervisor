@@ -7,15 +7,19 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_proc_core::error::ErrorCode;
+use agent_proc_core::evidence::Evidence;
+use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
-    CallerSource, CleanupReport, HerdrTarget, LogSource, ProcessMember, Request, RequestHandler,
-    ResolvePendingResponse, Response, ScopeDetail, ScopeTarget, StopFailure, StopResponse,
+    CallerSource, CleanupReport, DiscoveredProcess, HerdrTarget, LogSource, ProcessMember, Request,
+    RequestHandler, ResolvePendingResponse, Response, ScopeDetail, ScopeTarget, StopFailure,
+    StopResponse, SurfaceReport,
 };
 use agent_proc_core::readiness::ReadinessBasis;
+use agent_proc_core::surface::SurfaceKind;
 use agent_proc_core::types::{
     BoundaryQuality, EnsureResponse, EnsureResult, ExecutionDomain, HerdrPendingPhase, OwnerStatus,
-    Ownership, ProcessStatus, ProjectId, Readiness, ScopeId, ScopeSummary, ServiceKey,
-    SurfaceStatus,
+    Ownership, ProcessIdentity, ProcessStatus, ProjectId, Readiness, ScopeId, ScopeSummary,
+    ServiceKey, SurfaceStatus,
 };
 use agent_proc_daemon::ipc::{self, Endpoint};
 use agent_proc_daemon::server::{BindResult, Listener};
@@ -99,6 +103,38 @@ impl RequestHandler for FakeHandler {
                 };
                 Response::List { scopes }
             }
+            Request::Discover(request) => Response::Discover {
+                project: ProjectId(request.project_root.clone()),
+                candidates: vec![DiscoveredProcess {
+                    pid: 42,
+                    ownership: Ownership::Observed,
+                    stoppable: false,
+                    cwd: Evidence::Present(request.project_root),
+                    argv: Evidence::Present(vec!["測試命令".into(), "--token=***".into()]),
+                    identity: Evidence::Present(ProcessIdentity {
+                        domain: ExecutionDomain("local".into()),
+                        pid: 42,
+                        start_time: 420,
+                    }),
+                    sources: vec![],
+                    matched_by: vec![],
+                }],
+                truncated: false,
+            },
+            Request::Surfaces(_) => Response::Surfaces {
+                surfaces: vec![
+                    SurfaceReport {
+                        kind: SurfaceKind::Managed,
+                        available: true,
+                        reason: None,
+                    },
+                    SurfaceReport {
+                        kind: SurfaceKind::Herdr,
+                        available: false,
+                        reason: Some("endpoint_not_found".into()),
+                    },
+                ],
+            },
             Request::Inspect(request) => Response::Inspect(Box::new(ScopeDetail {
                 summary: {
                     let mut scope = summary();
@@ -522,6 +558,56 @@ fn fallback_reason_is_visible_in_text_and_json_and_help_describes_option() {
 }
 
 #[test]
+fn discover_requires_explicit_project_and_displays_read_only_candidates() {
+    let area = Area::new();
+    let project = area.root.join("專案 路徑");
+    fs::create_dir(&project).unwrap();
+    let output = area.invoke(&area.root, &["discover", "--json"]);
+    assert!(!output.status.success());
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["error"]["code"], "INVALID_REQUEST");
+    assert!(area.requests.lock().unwrap().is_empty());
+
+    let output = area.invoke(&area.root, &["discover", "--project", "專案 路徑"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("OBSERVED") && text.contains("不可停止"));
+    assert!(text.contains("測試命令 --token=***"));
+    let Request::Discover(request) = area.last() else {
+        panic!("預期 discover 請求");
+    };
+    let resolved = ProjectResolver::new(OsProjectFileSystem)
+        .resolve(Some(&project), None)
+        .unwrap();
+    assert_eq!(Path::new(&request.project_root), resolved.project_root);
+}
+
+#[test]
+fn surfaces_uses_caller_context_and_explains_unavailability_in_text() {
+    let area = Area::new();
+    let output = area.invoke_with_env(
+        &area.root,
+        &["surfaces"],
+        &[
+            ("HERDR_SOCKET_PATH", Some("fixture-endpoint")),
+            ("HERDR_SESSION", Some("ignored-session")),
+            ("CI", Some("true")),
+        ],
+    );
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("managed：可用"));
+    assert!(text.contains("herdr：不可用（endpoint_not_found）"));
+    let Request::Surfaces(request) = area.last() else {
+        panic!("預期 surfaces 請求");
+    };
+    assert_eq!(
+        request.herdr_target,
+        HerdrTarget::Endpoint("fixture-endpoint".into())
+    );
+}
+
+#[test]
 fn list_inspect_and_logs_forward_scopes_and_bounds() {
     let area = Area::new();
     let output = area.invoke(&area.root, &["list", "--refresh", "--json"]);
@@ -890,10 +976,12 @@ fn daemon_status_reports_effective_reconcile_interval() {
 
 #[test]
 fn protocol_mismatch_rejects_all_requests_without_downgrade() {
-    let area = Area::with_protocol(1);
+    let area = Area::with_protocol(3);
     for args in [
         vec!["daemon", "status", "--json"],
         vec!["list", "--json"],
+        vec!["discover", "--project", ".", "--json"],
+        vec!["surfaces", "--json"],
         vec!["daemon", "stop", "--json"],
     ] {
         let output = area.invoke(&area.root, &args);

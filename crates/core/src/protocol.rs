@@ -5,12 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::MatchCriterion;
+use crate::discovery::{CandidateSourceDetail, MatchCriterion};
 use crate::error::ErrorCode;
+use crate::evidence::Evidence;
 use crate::readiness::ReadinessBasis;
+use crate::surface::SurfaceKind;
 use crate::types::{
-    EnsureResponse, ExecutionDomain, HerdrPendingPhase, ProcessIdentity, ProcessStatus, ProjectId,
-    ScopeId, ScopeSummary,
+    EnsureResponse, ExecutionDomain, HerdrPendingPhase, Ownership, ProcessIdentity, ProcessStatus,
+    ProjectId, ScopeId, ScopeSummary,
 };
 
 /// readiness 等待上限的預設值（毫秒）。
@@ -75,6 +77,40 @@ pub struct ListRequest {
     /// `None` 表示同一 daemon 已知的全部專案。
     pub project: Option<ProjectId>,
     pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverRequest {
+    /// 呼叫端解析出的絕對專案根目錄。
+    pub project_root: String,
+    #[serde(default)]
+    pub herdr_target: HerdrTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfacesRequest {
+    #[serde(default)]
+    pub herdr_target: HerdrTarget,
+}
+
+/// 唯讀候選的顯示資料；不包含 scope_id 或可供重用的 fingerprint。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredProcess {
+    pub pid: u32,
+    pub ownership: Ownership,
+    pub stoppable: bool,
+    pub cwd: Evidence<String>,
+    pub argv: Evidence<Vec<String>>,
+    pub identity: Evidence<ProcessIdentity>,
+    pub sources: Vec<CandidateSourceDetail>,
+    pub matched_by: Vec<MatchCriterion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceReport {
+    pub kind: SurfaceKind,
+    pub available: bool,
+    pub reason: Option<String>,
 }
 
 /// 以名稱指定時必須限定 project 與 domain，且須唯一解析。
@@ -218,6 +254,8 @@ pub enum Request {
     Shutdown,
     Ensure(Box<EnsureRequest>),
     List(ListRequest),
+    Discover(DiscoverRequest),
+    Surfaces(SurfacesRequest),
     Inspect(InspectRequest),
     Logs(LogsRequest),
     Stop(StopRequest),
@@ -238,6 +276,14 @@ pub enum Response {
     Ensure(Box<EnsureResponse>),
     List {
         scopes: Vec<ScopeSummary>,
+    },
+    Discover {
+        project: ProjectId,
+        candidates: Vec<DiscoveredProcess>,
+        truncated: bool,
+    },
+    Surfaces {
+        surfaces: Vec<SurfaceReport>,
     },
     Inspect(Box<ScopeDetail>),
     Logs {
@@ -284,6 +330,24 @@ pub trait RequestHandler: Send + Sync {
 mod tests {
     use super::*;
     use serde_json::{json, to_value};
+
+    #[test]
+    fn diagnostic_requests_and_surface_results_have_stable_wire_fields() {
+        let discover = json!({"operation":"discover", "project_root":"/work", "herdr_target":{"session":"dev"}});
+        let surfaces = json!({"operation":"surfaces", "herdr_target":"default"});
+        for wire in [discover, surfaces] {
+            let request = serde_json::from_value::<Request>(wire.clone()).unwrap();
+            assert_eq!(to_value(request).unwrap(), wire);
+        }
+        let report = json!({"kind":"surfaces", "surfaces":[
+            {"kind":"MANAGED", "available":true, "reason":null},
+            {"kind":"HERDR", "available":false, "reason":"endpoint_not_found"}
+        ]});
+        assert_eq!(
+            to_value(serde_json::from_value::<Response>(report.clone()).unwrap()).unwrap(),
+            report
+        );
+    }
 
     #[derive(Deserialize)]
     struct LegacyEnsureRequest {

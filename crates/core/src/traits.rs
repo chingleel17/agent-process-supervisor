@@ -180,4 +180,9 @@ pub trait ProcessObserver {
     ) -> Result<Option<ProcessIdentity>, CoreError>;
     /// 回傳完整證據；不可讀的欄位以缺失原因表示。
     fn observe(&self, domain: &ExecutionDomain, pid: u32) -> ProcessEvidence;
+
+    /// 候選列舉已提供 listener 來源，專案盤點不需對每個 PID 重讀監聽表。
+    fn observe_process(&self, domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+        self.observe(domain, pid)
+    }
 }
