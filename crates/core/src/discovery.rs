@@ -53,7 +53,7 @@ pub trait ProjectPaths {
     }
 }
 
-/// fingerprint 仍使用原始命令；僅當兩個 argv[0] 經檔案系統證實是同一映像，
+/// fingerprint 仍使用原始命令；僅當兩個 `argv[0]` 經檔案系統證實是同一映像，
 /// 才以原 token 計算 OS 觀測 fingerprint，其他 token 與 port 規則保持原狀。
 pub fn observed_argv_fingerprint<P: ProjectPaths + ?Sized>(
     paths: &P,
@@ -78,7 +78,7 @@ pub fn observed_argv_fingerprint<P: ProjectPaths + ?Sized>(
     }
 }
 
-/// Herdr 啟動候選的其他 token 必須逐項相等；只有 argv[0] 可由 canonical
+/// Herdr 啟動候選的其他 token 必須逐項相等；只有 `argv[0]` 可由 canonical
 /// 映像身分證明等價，不套用 fingerprint 的 port 正規化放寬啟動驗證。
 pub fn exact_argv_with_resolved_executable<P: ProjectPaths + ?Sized>(
     paths: &P,
