@@ -38,3 +38,19 @@ jobs:
       - name: Test
         timeout-minutes: 15
         run: cargo test --workspace
+
+  # 與作業系統無關的靜態檢查只在 Linux 跑一次，避免隨 OS matrix 重複計費。
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: Install lint tools
+        uses: taiki-e/install-action@v2
+        with:
+          # 固定版本避免字典或規則更新造成無關失敗；升級時同步更新 README 的安裝指令。
+          tool: typos@1.52.2,cargo-deny@0.21.0,cargo-machete@0.10.1
+      - name: Lint
+        run: sh scripts/check.sh lint
