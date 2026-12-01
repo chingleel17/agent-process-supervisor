@@ -1,2 +1,5 @@
 # Skill 範本以 include 內嵌並逐位元組比對，固定 LF 避免 Windows autocrlf 造成測試失敗。
 crates/cli/assets/** text eol=lf
+# Shell 腳本與 git hook 由 sh 執行，CRLF 會導致執行失敗。
+*.sh text eol=lf
+.githooks/* text eol=lf

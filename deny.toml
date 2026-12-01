@@ -1,0 +1,24 @@
+# cargo-deny 設定，未列出的項目採用工具預設值。
+# 說明：https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+# 安全通報（RustSec）採預設：有漏洞或已撤回的版本一律失敗。
+
+[licenses]
+# 只允許目前相依套件實際使用、且可相容於商用的授權；新增授權前請先確認條款。
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib"]
+
+[licenses.private]
+# 工作區 crate 皆設為 publish = false，不檢查自身授權。
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# 工作區內以 path 互相引用屬正常情況。
+allow-wildcard-paths = true
+
+[sources]
+# 只允許 crates.io，避免引入未知來源的套件。
+unknown-registry = "deny"
+unknown-git = "deny"

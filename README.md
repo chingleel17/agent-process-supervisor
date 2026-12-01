@@ -44,6 +44,26 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+### 品質檢查
+
+`scripts/check.sh` 是本機、git hook 與 CI lint job 共用的檢查入口（Windows 請在 Git Bash 執行）：
+
+```text
+sh scripts/check.sh        # 完整檢查：fmt、Clippy、測試、文件、拼字、相依套件
+sh scripts/check.sh fast   # 僅 fmt 與 Clippy
+sh scripts/check.sh lint   # 僅 cargo doc、typos、cargo-deny、cargo-machete
+```
+
+`lint` 需要額外工具，首次請安裝與 CI 相同的版本：`cargo install --locked typos-cli@1.52.2 cargo-deny@0.21.0 cargo-machete@0.10.1`。
+
+clone 後啟用 pre-commit hook，提交前會自動執行 `fast` 檢查：
+
+```text
+git config core.hooksPath .githooks
+```
+
+CI 在 push 與 PR 時於 Windows／Linux 執行建置、fmt、Clippy 與測試，並另以 Linux 執行 `lint`。本機 Clippy 只檢查目前平台的程式碼，其他平台專屬程式碼由 CI 把關。
+
 建置後，`agent-proc` 與 `agent-proc-fixture` 會位於 `target/debug/`（Windows 的執行檔副檔名為 `.exe`）。安裝測試使用隔離的 home／state／project，不會寫入真實全域 Skill。
 
 ## 基本命令與進度
