@@ -106,6 +106,17 @@ impl WindowsObserver {
     }
 
     pub fn observe(&self, pid: u32) -> ProcessEvidence {
+        self.observe_with_listeners(pid, true)
+    }
+
+    fn observe_with_listeners(&self, pid: u32, include_listeners: bool) -> ProcessEvidence {
+        let listeners = || {
+            if include_listeners {
+                listeners_for_pid(pid)
+            } else {
+                Evidence::Missing(MissingReason::Unsupported)
+            }
+        };
         let missing = |reason: MissingReason| ProcessEvidence {
             pid: Evidence::Present(pid),
             start_time: Evidence::Missing(reason.clone()),
@@ -123,7 +134,7 @@ impl WindowsObserver {
         if handle.is_null() {
             // 即使讀取程序被拒絕，TCP 表可能仍可盤點；欄位分開處理。
             let mut result = missing(reason(io::Error::last_os_error()));
-            result.listeners = listeners_for_pid(pid);
+            result.listeners = listeners();
             return result;
         }
         let handle = ProcessHandle(handle);
@@ -168,7 +179,7 @@ impl WindowsObserver {
             start_time,
             argv,
             cwd,
-            listeners: listeners_for_pid(pid),
+            listeners: listeners(),
         }
     }
 }
@@ -179,7 +190,7 @@ impl ProcessObserver for WindowsObserver {
         domain: &ExecutionDomain,
         pid: u32,
     ) -> Result<Option<ProcessIdentity>, CoreError> {
-        Ok(match self.observe(pid).start_time {
+        Ok(match self.observe_with_listeners(pid, false).start_time {
             Evidence::Present(start_time) => Some(ProcessIdentity {
                 domain: domain.clone(),
                 pid,
@@ -191,6 +202,10 @@ impl ProcessObserver for WindowsObserver {
 
     fn observe(&self, _domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
         WindowsObserver::observe(self, pid)
+    }
+
+    fn observe_process(&self, _domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+        self.observe_with_listeners(pid, false)
     }
 }
 

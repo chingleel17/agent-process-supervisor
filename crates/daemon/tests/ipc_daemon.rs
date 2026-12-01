@@ -308,6 +308,121 @@ fn fixture_binary() -> PathBuf {
     ))
 }
 
+#[test]
+fn discover_is_project_scoped_and_does_not_register_or_change_external_services() {
+    use std::process::{Child, Stdio};
+
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut area = TestArea::new();
+    let project = area.root.join("project-a");
+    let other = area.root.join("project-a-other");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other).unwrap();
+    area.start();
+    let binary = fixture_binary();
+    let args = [
+        "--",
+        "--token=fixture-marker-a",
+        "--password",
+        "fixture-marker-b",
+    ];
+    let spawn = |cwd: &Path| {
+        Fixture(
+            Command::new(&binary)
+                .args(args)
+                .current_dir(cwd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut external = spawn(&project);
+    let mut unrelated = spawn(&other);
+    let discover = || {
+        let (ok, document) = cli(
+            &area,
+            &other,
+            &["discover", "--project", "../project-a", "--json"],
+        );
+        assert!(ok, "{document}");
+        document
+    };
+    let list = || cli(&area, &project, &["list", "--all", "--json"]).1;
+    let before = list();
+    assert_eq!(before["scopes"], serde_json::json!([]));
+    let found = discover();
+    let candidates = found["candidates"].as_array().unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|item| item["pid"] == external.0.id())
+        .unwrap();
+    assert_eq!(candidate["ownership"], "OBSERVED");
+    assert_eq!(candidate["stoppable"], false);
+    assert!(candidate["argv"].to_string().contains("--token=***"));
+    assert!(
+        candidates
+            .iter()
+            .all(|item| item["pid"] != unrelated.0.id())
+    );
+    assert!(!found.to_string().contains("fixture-marker-"));
+    assert_eq!(list(), before);
+
+    let executable = binary.to_str().unwrap();
+    let mut ensure = vec![
+        "ensure",
+        "manual",
+        "--surface",
+        "managed",
+        "--json",
+        "--",
+        executable,
+    ];
+    ensure.extend(args);
+    let (ok, reused) = cli(&area, &project, &ensure);
+    assert!(ok, "{reused}");
+    assert_eq!(reused["result"], "REUSED_EXISTING");
+    let registered = list();
+    assert_eq!(registered["scopes"][0]["ownership"], "OBSERVED");
+    assert_eq!(registered["scopes"][0]["stoppable"], false);
+    discover();
+    assert_eq!(list(), registered);
+    assert!(external.0.try_wait().unwrap().is_none());
+    assert!(unrelated.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn surfaces_reports_missing_herdr_on_the_callers_endpoint() {
+    let mut area = TestArea::new();
+    area.start();
+    let (ok, document) = cli(&area, &area.root, &["surfaces", "--json"]);
+    assert!(ok, "{document}");
+    let surfaces = document["surfaces"].as_array().unwrap();
+    assert_eq!(surfaces.len(), 2);
+    assert_eq!(surfaces[0]["kind"], "MANAGED");
+    assert_eq!(surfaces[0]["available"], true);
+    assert_eq!(surfaces[1]["kind"], "HERDR");
+    assert_eq!(surfaces[1]["available"], false);
+    assert!(
+        surfaces[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("endpoint_not_found")
+    );
+    assert!(
+        !document
+            .to_string()
+            .contains(&missing_herdr_endpoint(&area))
+    );
+}
+
 #[cfg(windows)]
 fn windows_bare_command_roundtrip(batch: bool) {
     let fixture = fixture_binary();

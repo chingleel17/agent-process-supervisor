@@ -42,7 +42,7 @@
   - 原驗證只在 coordinator 層成立；真實 daemon 逐連線同步處理，慢 ensure 期間其他 client 2 秒後即因 pipe 忙碌失敗。已改為逐連線執行緒（Windows 先建立下一個 pipe instance 再交接），`list --refresh` 遇到操作中的鍵保留現況不等待；停止監督先回應，拒絕新業務請求（DAEMON_STOPPING），收尾進行中請求（上限 30 秒）後才離開。Windows 真實 IPC 回歸測試涵蓋：慢請求不阻塞其他 client、慢 ensure 期間他鍵 ensure／list／status 有界完成、5 個不同鍵同時 ensure 各自啟動且可完整停止、同鍵 10 個並行 CLI ensure 只一個 STARTED、stop／ensure 同鍵競態有界且至多一個存活服務、慢 ensure 進行中 `daemon stop` 等待收尾且服務保留。並行後發現 Windows spawn 以 bInheritHandles 建立子程序，會讓服務繼承其他 scope 的 Job／日誌 handle，已序列化 spawn 並以 backend 回歸測試證明。`cargo test` 的外層 Job 禁止 breakaway，自動化測試的邊界品質改與同環境依序啟動比較；可脫離環境下 5 個並行 ensure 皆 VERIFIED 為人工驗證。Unix accept 迴圈的同等修改尚未在 POSIX 編譯或執行。
 - [x] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
 - [x] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
-- [ ] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
+- [x] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
 - [x] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
 - [ ] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞
   - 已有 Windows 真實 daemon 證據：並行去重、不同專案隔離、慢啟動不阻塞（`crates/daemon/tests/ipc_daemon.rs`）。其餘案例尚未逐項核對真實 daemon 證據，POSIX 未執行。

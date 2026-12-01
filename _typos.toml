@@ -1,0 +1,4 @@
+# typos 設定：僅登錄確認無誤的專有名詞，不放寬整體規則。
+[default.extend-words]
+# Rust TUI 套件名稱。
+ratatui = "ratatui"

@@ -53,7 +53,7 @@ pub trait ProjectPaths {
     }
 }
 
-/// fingerprint 仍使用原始命令；僅當兩個 argv[0] 經檔案系統證實是同一映像，
+/// fingerprint 仍使用原始命令；僅當兩個 `argv[0]` 經檔案系統證實是同一映像，
 /// 才以原 token 計算 OS 觀測 fingerprint，其他 token 與 port 規則保持原狀。
 pub fn observed_argv_fingerprint<P: ProjectPaths + ?Sized>(
     paths: &P,
@@ -78,7 +78,7 @@ pub fn observed_argv_fingerprint<P: ProjectPaths + ?Sized>(
     }
 }
 
-/// Herdr 啟動候選的其他 token 必須逐項相等；只有 argv[0] 可由 canonical
+/// Herdr 啟動候選的其他 token 必須逐項相等；只有 `argv[0]` 可由 canonical
 /// 映像身分證明等價，不套用 fingerprint 的 port 正規化放寬啟動驗證。
 pub fn exact_argv_with_resolved_executable<P: ProjectPaths + ?Sized>(
     paths: &P,
@@ -105,6 +105,7 @@ pub enum MatchCriterion {
     ProjectCwd,
     ArgvFingerprint,
     ProcessIdentity,
+    CommandArgv,
 }
 
 /// 保留原始缺失原因與 canonical 路徑，供 inspect 呈現比對依據。
@@ -207,13 +208,37 @@ impl<
             });
         }
 
+        let candidates =
+            self.classify(key, Path::new(&key.project.0), Some(argv), windows, extra)?;
+        Ok(DiscoveryResult::Candidates { candidates })
+    }
+
+    /// 專案盤點不比對服務鍵或命令 fingerprint，也不登記候選。
+    pub fn project_candidates(
+        &self,
+        key: &ServiceKey,
+        project_root: &Path,
+        extra: Vec<ProcessCandidate>,
+    ) -> Result<Vec<ClassifiedCandidate>, CoreError> {
+        self.classify(key, project_root, None, cfg!(windows), extra)
+    }
+
+    fn classify(
+        &self,
+        key: &ServiceKey,
+        project_root: &Path,
+        requested_argv: Option<&[String]>,
+        windows: bool,
+        extra: Vec<ProcessCandidate>,
+    ) -> Result<Vec<ClassifiedCandidate>, CoreError> {
         let project = self
             .paths
-            .canonicalize(Path::new(&key.project.0))
+            .canonicalize(project_root)
             .map_err(|error| CoreError {
                 code: ErrorCode::InvalidRequest,
                 message: format!("無法解析專案路徑：{error:?}"),
             })?;
+        let argv = requested_argv.unwrap_or_default();
         let expected = (!argv.is_empty()).then(|| fingerprint_argv(argv, windows));
         let mut candidates = Vec::new();
         for candidate in self.enumerator.enumerate(key)?.into_iter().chain(extra) {
@@ -221,7 +246,12 @@ impl<
             if candidate.domain != key.domain {
                 continue;
             }
-            let process = self.observer.observe(&candidate.domain, candidate.pid);
+            let process = if requested_argv.is_none() {
+                self.observer
+                    .observe_process(&candidate.domain, candidate.pid)
+            } else {
+                self.observer.observe(&candidate.domain, candidate.pid)
+            };
             let canonical_cwd = match &process.cwd {
                 Evidence::Present(cwd) => match self.paths.canonicalize(Path::new(cwd)) {
                     Ok(path) => match path.into_os_string().into_string() {
@@ -239,6 +269,13 @@ impl<
             if matches!(&canonical_cwd, Evidence::Present(_)) && !within_project {
                 continue;
             }
+            // 無關聯證據的全機程序不出現在專案查詢；Herdr 候選已依 workspace 篩選。
+            if requested_argv.is_none()
+                && !within_project
+                && candidate.source != CandidateSource::Herdr
+            {
+                continue;
+            }
             let argv_fingerprint = match &process.argv {
                 Evidence::Present(args) if !args.is_empty() => {
                     Evidence::Present(argv.first().map_or_else(
@@ -252,22 +289,32 @@ impl<
                 Evidence::Missing(reason) => Evidence::Missing(reason.clone()),
             };
             let command_matches = matches!((&expected, &argv_fingerprint), (Some(expected), Evidence::Present(actual)) if expected == actual);
-            let identity = match self.observer.inspect(&candidate.domain, candidate.pid)? {
-                Some(identity) => Evidence::Present(identity),
-                None => Evidence::Missing(MissingReason::Unavailable("無法核對程序身分".into())),
+            let identity = match self.observer.inspect(&candidate.domain, candidate.pid) {
+                Ok(Some(identity)) => Evidence::Present(identity),
+                Ok(None) => {
+                    Evidence::Missing(MissingReason::Unavailable("無法核對程序身分".into()))
+                }
+                Err(error) if requested_argv.is_none() => {
+                    Evidence::Missing(MissingReason::Unavailable(error.message))
+                }
+                Err(error) => return Err(error),
             };
             let identity_matches = matches!(
                 (&identity, &process.pid, &process.start_time),
                 (Evidence::Present(identity), Evidence::Present(pid), Evidence::Present(start_time))
                     if identity.domain == key.domain && identity.pid == candidate.pid && *pid == candidate.pid && identity.start_time == *start_time
             );
-            let observed = within_project && command_matches && identity_matches;
+            let observed_argv = requested_argv.is_none()
+                && matches!(&process.argv, Evidence::Present(args) if args.first().is_some_and(|program| !program.is_empty()));
+            let observed = within_project && (command_matches || observed_argv) && identity_matches;
             let mut matched_by = Vec::new();
             if within_project {
                 matched_by.push(MatchCriterion::ProjectCwd);
             }
             if command_matches {
                 matched_by.push(MatchCriterion::ArgvFingerprint);
+            } else if observed_argv {
+                matched_by.push(MatchCriterion::CommandArgv);
             }
             if identity_matches {
                 matched_by.push(MatchCriterion::ProcessIdentity);
@@ -351,7 +398,7 @@ impl<
         }
         // 同專案、同命令的完整匹配先於僅有線索的外部候選。
         unique.sort_by_key(|candidate| !candidate.reusable());
-        Ok(DiscoveryResult::Candidates { candidates: unique })
+        Ok(unique)
     }
 }
 
@@ -748,6 +795,49 @@ mod tests {
         assert_eq!(
             items[2].evidence.argv_fingerprint,
             Evidence::Missing(MissingReason::Unsupported)
+        );
+    }
+
+    #[test]
+    fn project_inventory_keeps_incomplete_project_evidence_but_excludes_unrelated_processes() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cwd = Evidence::Present(project.to_string_lossy().into_owned());
+        let (observer, enumerator) = setup(vec![
+            (
+                candidate(30, "local", 5173),
+                evidence(30, cwd, Evidence::Missing(MissingReason::AccessDenied)),
+            ),
+            (
+                candidate(31, "local", 5173),
+                evidence(
+                    31,
+                    Evidence::Missing(MissingReason::AccessDenied),
+                    Evidence::Present(args()),
+                ),
+            ),
+        ]);
+        let scoped_herdr = ProcessCandidate {
+            source: CandidateSource::Herdr,
+            ..candidate(31, "local", 5173)
+        };
+        let paths = paths();
+        let registry = FakeRegistry { scope: None };
+        let discovery = Discovery::new(&registry, &observer, &enumerator, &paths);
+        let key = key(project, "local");
+        let candidates = discovery.project_candidates(&key, project, vec![]).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].candidate.pid, 30);
+        assert_eq!(candidates[0].ownership, Ownership::Suspected);
+        assert!(!candidates[0].stoppable());
+        let candidates = discovery
+            .project_candidates(&key, project, vec![scoped_herdr])
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[1].candidate.pid, 31);
+        assert_eq!(candidates[1].ownership, Ownership::Suspected);
+        assert_eq!(
+            candidates[1].evidence.canonical_cwd,
+            Evidence::Missing(MissingReason::AccessDenied)
         );
     }
 

@@ -10,3 +10,9 @@
 - 提交前確認目前分支、`git status`、實際 diff 與近期 commit；只納入本次相關檔案，不提交 `.env`、金鑰或其他機密。
 - 只有使用者明確要求時才 commit、push 或合併；允許繼續開發不等於授權自動提交或推送。
 - 不為套用此流程重寫既有 `main` 歷史，也不自行丟棄、覆蓋或暫存使用者尚未完成的工作。
+
+## 品質檢查
+
+- 實作完成時與每次提交前，都必須執行 `sh scripts/check.sh`（Windows 請用 Git Bash）並全部通過，才能回報完成或提交；失敗時先修正再重跑，不得略過或放寬規則。
+- 提交前確認已啟用 pre-commit hook（`git config core.hooksPath` 應為 `.githooks`）；禁止使用 `--no-verify` 跳過 hook。
+- 不得為了讓檢查通過而加入 `#[allow(...)]`、放寬 `deny.toml`／`_typos.toml` 或刪除測試；確有必要時需註明原因並告知使用者。

@@ -1,6 +1,6 @@
 //! ServiceKey 為單位的啟動協調與唯讀查詢。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -17,23 +17,25 @@ use agent_proc_core::discovery::{
 use agent_proc_core::error::{CoreError, ErrorCode};
 use agent_proc_core::evidence::{Evidence, MissingReason};
 use agent_proc_core::fingerprint::fingerprint_argv;
+use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
-    EnsureRequest, InspectRequest, LaunchMode, ListRequest, LogSource, LogsRequest, ProcessMember,
-    Request, RequestHandler, ResolvePendingRequest, ResolvePendingResponse, Response, ScopeDetail,
-    ScopeTarget, SurfacePreference,
+    DiscoverRequest, DiscoveredProcess, EnsureRequest, InspectRequest, LaunchMode, ListRequest,
+    LogSource, LogsRequest, ProcessMember, Request, RequestHandler, ResolvePendingRequest,
+    ResolvePendingResponse, Response, ScopeDetail, ScopeTarget, SurfacePreference, SurfaceReport,
+    SurfacesRequest,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::redact::{redact_argv, redact_text};
-use agent_proc_core::surface::{SurfaceKind, SurfaceReference, SurfaceSpawn};
+use agent_proc_core::surface::{HostSurfaceProvider, SurfaceKind, SurfaceReference, SurfaceSpawn};
 use agent_proc_core::traits::{ProcessBackend, ProcessObserver, Registry, SpawnRequest};
 use agent_proc_core::types::{
     BoundaryQuality, BoundaryReference, EnsureResponse, EnsureResult, ExecutionDomain,
     HerdrPending, HerdrPendingPhase, OwnerStatus, Ownership, ProcessIdentity, ProcessStatus,
-    Readiness, ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
+    ProjectId, Readiness, ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
     SurfaceStatus,
 };
 
-use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES};
+use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ManagedSurface};
 use crate::placement::{HerdrLaunchContext, Placement, PlacementEngine};
 use agent_proc_surface_herdr::{
     ForegroundProcess, HERDR_IDENTITY_CONFIRM_TIMEOUT, HERDR_LAUNCH_TIMEOUT, LaunchError,
@@ -1587,6 +1589,135 @@ impl Coordinator {
         .ok_or_else(|| error(ErrorCode::InvalidRequest, "找不到指定 scope"))
     }
 
+    fn discover_project(&self, request: &DiscoverRequest) -> Result<Response, CoreError> {
+        let root = Path::new(&request.project_root);
+        if !root.is_absolute() {
+            return Err(error(ErrorCode::InvalidRequest, "探索須指定絕對專案路徑"));
+        }
+        let project = ProjectResolver::new(OsProjectFileSystem).resolve(Some(root), None)?;
+        let key = ServiceKey {
+            project: project.project_id,
+            domain: ExecutionDomain("local".into()),
+            service_name: String::new(),
+        };
+        let extra = self.placement.discover_project(
+            &request.herdr_target,
+            &key,
+            &project.project_root.to_string_lossy(),
+        );
+        let discovery = Discovery::new(
+            self.registry.as_ref(),
+            self.observer.as_ref(),
+            self.enumerator.as_ref(),
+            self.paths.as_ref(),
+        );
+        let matches = discovery.project_candidates(&key, &project.project_root, extra)?;
+        let managed = if matches.is_empty() {
+            HashSet::new()
+        } else {
+            self.managed_identities(&key.domain)?
+        };
+        let project = ProjectId(redact_text(&key.project.0));
+        // 預留 IPC 封套及專案欄位的空間；過大的候選略過並明示結果不完整。
+        let mut remaining = (crate::ipc::MAX_FRAME / 2).saturating_sub(project.0.len());
+        let mut candidates = Vec::new();
+        let mut truncated = false;
+        for item in matches {
+            if matches!(item.evidence.process.start_time, Evidence::Present(time)
+                if managed.contains(&(item.candidate.pid, time)))
+            {
+                continue;
+            }
+            let candidate = DiscoveredProcess {
+                pid: item.candidate.pid,
+                ownership: item.ownership,
+                stoppable: item.stoppable(),
+                cwd: redact_evidence(item.evidence.canonical_cwd, |cwd| redact_text(&cwd)),
+                argv: redact_evidence(item.evidence.process.argv, |argv| redact_argv(&argv)),
+                identity: redact_evidence(item.evidence.identity, |identity| identity),
+                sources: item.sources,
+                matched_by: item.matched_by,
+            };
+            let size = serde_json::to_vec(&candidate).expect("候選可序列化").len() + 1;
+            if let Some(left) = remaining.checked_sub(size) {
+                remaining = left;
+                candidates.push(candidate);
+            } else {
+                truncated = true;
+            }
+        }
+        Ok(Response::Discover {
+            project,
+            candidates,
+            truncated,
+        })
+    }
+
+    fn managed_identities(
+        &self,
+        domain: &ExecutionDomain,
+    ) -> Result<HashSet<(u32, u64)>, CoreError> {
+        let mut identities = HashSet::new();
+        // 程序 cwd 可與登記的專案不同；以身分排除已受管的程序，不以 PID 單獨判斷。
+        for summary in self.registry.list(None)? {
+            if &summary.service_key.domain != domain
+                || !matches!(
+                    summary.ownership,
+                    Ownership::Managed | Ownership::Descendant
+                )
+                || matches!(
+                    summary.process_status,
+                    ProcessStatus::Stopped | ProcessStatus::Failed
+                )
+            {
+                continue;
+            }
+            let Some(record) = self.registry.find(&summary.scope_id)? else {
+                continue;
+            };
+            let Some((pid, start_time)) = self
+                .registry
+                .get_launch(&summary.scope_id)?
+                .and_then(|launch| launch.root_pid)
+                .zip(record.pid_start_time)
+            else {
+                continue;
+            };
+            identities.insert((pid, start_time));
+            if let Some(boundary) = &record.summary.boundary_reference {
+                let root = ProcessIdentity {
+                    domain: domain.clone(),
+                    pid,
+                    start_time,
+                };
+                if let Ok(members) = self.backend.members(boundary, &root) {
+                    identities.extend(
+                        members
+                            .into_iter()
+                            .filter(|member| &member.domain == domain)
+                            .map(|member| (member.pid, member.start_time)),
+                    );
+                }
+            }
+        }
+        Ok(identities)
+    }
+
+    fn surfaces(&self, request: &SurfacesRequest) -> Result<Response, CoreError> {
+        let managed = ManagedSurface::new(self.backend.clone()).availability()?;
+        let herdr = self.placement.herdr_availability(&request.herdr_target);
+        Ok(Response::Surfaces {
+            surfaces: [(SurfaceKind::Managed, managed), (SurfaceKind::Herdr, herdr)]
+                .into_iter()
+                .map(|(kind, availability)| SurfaceReport {
+                    kind,
+                    available: availability.available,
+                    reason: availability.reason.map(|reason| redact_text(&reason)),
+                })
+                .collect(),
+        })
+    }
+
     fn list(&self, request: &ListRequest) -> Result<Response, CoreError> {
         let mut scopes = self.registry.list(request.project.as_ref())?;
         if request.refresh {
@@ -2150,6 +2281,8 @@ impl RequestHandler for Coordinator {
         let result = match request {
             Request::Ensure(request) => self.ensure(&request),
             Request::List(request) => self.list(&request),
+            Request::Discover(request) => self.discover_project(&request),
+            Request::Surfaces(request) => self.surfaces(&request),
             Request::Inspect(request) => self.inspect(&request),
             Request::Logs(request) => self.logs(&request),
             Request::Stop(request) => self.stop(&request),
@@ -2162,6 +2295,16 @@ impl RequestHandler for Coordinator {
             Ok(response) => response,
             Err(cause) => Response::error(cause.code, redact_text(&cause.message)),
         }
+    }
+}
+
+fn redact_evidence<T>(evidence: Evidence<T>, redact: impl FnOnce(T) -> T) -> Evidence<T> {
+    match evidence {
+        Evidence::Present(value) => Evidence::Present(redact(value)),
+        Evidence::Missing(MissingReason::Unavailable(reason)) => {
+            Evidence::Missing(MissingReason::Unavailable(redact_text(&reason)))
+        }
+        missing => missing,
     }
 }
 
