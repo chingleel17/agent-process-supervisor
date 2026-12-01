@@ -9,13 +9,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_proc_core::error::ErrorCode;
+use agent_proc_core::evidence::Evidence;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
     CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
-    EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest, LogSource, LogsRequest,
-    Request, RequestHandler, ResolvePendingRequest, Response, ScopeTarget, StopRequest,
-    SurfacePreference,
+    DiscoverRequest, EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest,
+    LogSource, LogsRequest, Request, RequestHandler, ResolvePendingRequest, Response, ScopeTarget,
+    StopRequest, SurfacePreference, SurfacesRequest,
 };
+use agent_proc_core::redact::redact_text;
 use agent_proc_core::types::{ExecutionDomain, Ownership, ProcessStatus, ScopeId, ScopeSummary};
 use agent_proc_daemon::ipc::{self, Endpoint};
 use agent_proc_daemon::server::{BindResult, Listener};
@@ -109,6 +111,10 @@ enum Action {
         refresh: bool,
         history: bool,
     },
+    Discover {
+        project: String,
+    },
+    Surfaces,
     Inspect {
         scope: String,
         project: Option<String>,
@@ -191,6 +197,44 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 scope_id: scope_id.clone(),
             },
             json_output: args[3..].iter().any(|arg| arg == "--json"),
+        });
+    }
+    if matches!(command.as_str(), "discover" | "surfaces") {
+        if matches!(&args[1..], [help] if help == "--help" || help == "-h") {
+            return Ok(Parsed {
+                action: Action::Help,
+                json_output: false,
+            });
+        }
+        let mut project = None;
+        let mut json_output = false;
+        let mut options = args[1..].iter();
+        while let Some(option) = options.next() {
+            match option.as_str() {
+                "--json" if !json_output => json_output = true,
+                "--project" if command == "discover" && project.is_none() => {
+                    project = Some(
+                        options
+                            .next()
+                            .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                            .ok_or_else(|| CliError::invalid("--project 缺少路徑"))?
+                            .clone(),
+                    );
+                }
+                _ => return Err(CliError::invalid("此命令不支援所指定的選項")),
+            }
+        }
+        let action = if command == "discover" {
+            Action::Discover {
+                project: project
+                    .ok_or_else(|| CliError::invalid("discover 需要 --project <path>"))?,
+            }
+        } else {
+            Action::Surfaces
+        };
+        return Ok(Parsed {
+            action,
+            json_output,
         });
     }
     let (options, argv) = if let Some(index) = args.iter().position(|arg| arg == "--") {
@@ -487,6 +531,14 @@ fn herdr_target(
     }
 }
 
+fn caller_herdr_target(explicit: Option<String>) -> HerdrTarget {
+    herdr_target(
+        explicit,
+        std::env::var("HERDR_SOCKET_PATH").ok(),
+        std::env::var("HERDR_SESSION").ok(),
+    )
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("init") {
@@ -515,19 +567,15 @@ fn main() {
     match parse(&args).and_then(execute) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
+            let message = redact_text(&error.message);
             if json_output {
                 println!(
                     "{}",
-                    json!({"error": {"code": error.code, "message": error.message,
+                    json!({"error": {"code": error.code, "message": message,
                     "existing": error.existing}})
                 );
             } else {
-                let _ = writeln!(
-                    io::stderr(),
-                    "agent-proc [{}]: {}",
-                    error.code,
-                    error.message
-                );
+                let _ = writeln!(io::stderr(), "agent-proc [{}]: {}", error.code, message);
             }
             std::process::exit(1);
         }
@@ -541,6 +589,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             println!(
                 "ensure／start 可加 --foreground／-f 持續顯示日誌並在中斷時停止服務；不可與 --json 併用，Agent 與腳本不應使用。"
             );
+            println!("唯讀診斷：discover --project <path> [--json]；surfaces [--json]");
             println!(
                 "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list [--project <path> | --all] [--history] [--refresh] [--json]；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
@@ -679,11 +728,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                         create_workspace,
                         session_id: session,
                         ci: std::env::var_os("CI").is_some(),
-                        herdr_target: herdr_target(
-                            herdr_session,
-                            std::env::var("HERDR_SOCKET_PATH").ok(),
-                            std::env::var("HERDR_SESSION").ok(),
-                        ),
+                        herdr_target: caller_herdr_target(herdr_session),
                         mode,
                         readiness_timeout_ms: DEFAULT_READINESS_TIMEOUT_MS,
                     }))
@@ -704,6 +749,16 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                         )
                     },
                     refresh,
+                }),
+                Action::Discover { project } => {
+                    let resolved = resolver.resolve(Some(Path::new(&project)), None)?;
+                    Request::Discover(DiscoverRequest {
+                        project_root: resolved.project_root.to_string_lossy().into_owned(),
+                        herdr_target: caller_herdr_target(None),
+                    })
+                }
+                Action::Surfaces => Request::Surfaces(SurfacesRequest {
+                    herdr_target: caller_herdr_target(None),
                 }),
                 Action::Inspect {
                     scope,
@@ -1047,6 +1102,60 @@ fn render(
             }
             Ok(0)
         }
+        Response::Discover {
+            project,
+            candidates,
+            truncated,
+        } => {
+            if json_output {
+                println!(
+                    "{}",
+                    json!({"project": project, "candidates": candidates, "truncated": truncated})
+                );
+            } else {
+                println!(
+                    "專案 {}：{} 個外部候選（僅供觀測）",
+                    terminal_text(&project.0),
+                    candidates.len()
+                );
+                for candidate in candidates {
+                    let command = match candidate.argv {
+                        Evidence::Present(argv) => terminal_text(&argv.join(" ")),
+                        Evidence::Missing(_) => "命令證據不足".into(),
+                    };
+                    println!(
+                        "PID {}  {}  不可停止  {}",
+                        candidate.pid,
+                        enum_name(&candidate.ownership),
+                        command
+                    );
+                }
+                if truncated {
+                    println!("候選資料超出輸出上限，清單不完整");
+                }
+            }
+            Ok(0)
+        }
+        Response::Surfaces { surfaces } => {
+            if json_output {
+                println!("{}", json!({"surfaces": surfaces}));
+            } else {
+                for surface in surfaces {
+                    let kind = enum_name(&surface.kind).to_ascii_lowercase();
+                    let status = if surface.available {
+                        "可用"
+                    } else {
+                        "不可用"
+                    };
+                    if let Some(reason) = surface.reason {
+                        println!("{kind}：{status}（{}）", terminal_text(&reason));
+                    } else {
+                        println!("{kind}：{status}");
+                    }
+                }
+            }
+            Ok(0)
+        }
         Response::Inspect(detail) => {
             if json_output {
                 println!("{}", serde_json::to_string(&detail).expect("回應可序列化"));
@@ -1112,6 +1221,18 @@ fn render(
         }
         _ => Err(CliError::invalid("daemon 回傳非預期回應")),
     }
+}
+
+fn terminal_text(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            result.extend(ch.escape_default());
+        } else {
+            result.push(ch);
+        }
+    }
+    result
 }
 
 fn write_ensure(
@@ -1405,7 +1526,7 @@ fn start(endpoint: &Endpoint) -> io::Result<u32> {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{error}；請先執行 agent-proc daemon stop 停止不相容的 daemon（只停止監督，服務保留）"
+                    "{error}；請用與執行中 daemon 相容的 agent-proc 執行 daemon stop（只停止監督，服務保留）"
                 ),
             )
         } else {

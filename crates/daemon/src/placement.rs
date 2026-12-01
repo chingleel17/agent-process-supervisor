@@ -37,8 +37,17 @@ pub trait HerdrPlacementProvider: HostSurfaceProvider + Send + Sync {
     /// 候選由本次 client 的 target 決定，絕不以 daemon 環境補足。
     fn discover(
         &self,
-        _: &EnsureRequest,
+        request: &EnsureRequest,
+        key: &ServiceKey,
+    ) -> Result<Vec<ProcessCandidate>, CoreError> {
+        self.discover_project(&request.herdr_target, key, &request.cwd)
+    }
+
+    fn discover_project(
+        &self,
+        _: &HerdrTarget,
         _: &ServiceKey,
+        _: &str,
     ) -> Result<Vec<ProcessCandidate>, CoreError> {
         Ok(Vec::new())
     }
@@ -106,31 +115,52 @@ impl PlacementEngine {
                 kind: SurfaceKind::Managed,
                 fallback_reason: Some(CI_FALLBACK.into()),
             }),
-            preference => match self.herdr.availability_for(&request.herdr_target) {
-                Ok(true) => Ok(Placement {
-                    kind: SurfaceKind::Herdr,
-                    fallback_reason: None,
-                }),
-                result => {
-                    let reason = match result {
-                        Ok(false) => PROVIDER_NOT_READY,
-                        Err(error) => error.reason(),
-                        Ok(true) => unreachable!(),
-                    };
-                    if preference == SurfacePreference::Herdr {
-                        Err(CoreError {
-                            code: ErrorCode::SurfaceUnavailable,
-                            message: reason.into(),
-                        })
-                    } else {
-                        Ok(Placement {
-                            kind: SurfaceKind::Managed,
-                            fallback_reason: Some(reason.into()),
-                        })
-                    }
+            preference => {
+                let availability = self.herdr_availability(&request.herdr_target);
+                if availability.available {
+                    return Ok(Placement {
+                        kind: SurfaceKind::Herdr,
+                        fallback_reason: None,
+                    });
                 }
-            },
+                if preference == SurfacePreference::Herdr {
+                    Err(CoreError {
+                        code: ErrorCode::SurfaceUnavailable,
+                        message: availability
+                            .reason
+                            .unwrap_or_else(|| PROVIDER_NOT_READY.into()),
+                    })
+                } else {
+                    Ok(Placement {
+                        kind: SurfaceKind::Managed,
+                        fallback_reason: availability.reason,
+                    })
+                }
+            }
         }
+    }
+
+    pub fn herdr_availability(&self, target: &HerdrTarget) -> SurfaceAvailability {
+        let reason = match self.herdr.availability_for(target) {
+            Ok(true) => None,
+            Ok(false) => Some(PROVIDER_NOT_READY.into()),
+            Err(error) => Some(error.reason().into()),
+        };
+        SurfaceAvailability {
+            available: reason.is_none(),
+            reason,
+        }
+    }
+
+    pub fn discover_project(
+        &self,
+        target: &HerdrTarget,
+        key: &ServiceKey,
+        root: &str,
+    ) -> Vec<ProcessCandidate> {
+        self.herdr
+            .discover_project(target, key, root)
+            .unwrap_or_default()
     }
 
     pub fn spawn_herdr(&self, request: &SpawnRequest) -> Result<SurfaceSpawn, CoreError> {

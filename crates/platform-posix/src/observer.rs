@@ -9,7 +9,7 @@ pub struct PosixObserver;
 
 impl PosixObserver {
     pub fn observe(&self, pid: u32) -> ProcessEvidence {
-        platform::observe(pid)
+        platform::observe(pid, true)
     }
 }
 
@@ -19,7 +19,7 @@ impl ProcessObserver for PosixObserver {
         domain: &ExecutionDomain,
         pid: u32,
     ) -> Result<Option<ProcessIdentity>, CoreError> {
-        Ok(match self.observe(pid).start_time {
+        Ok(match platform::start_time(pid) {
             Evidence::Present(start_time) => Some(ProcessIdentity {
                 domain: domain.clone(),
                 pid,
@@ -31,6 +31,36 @@ impl ProcessObserver for PosixObserver {
 
     fn observe(&self, _domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
         PosixObserver::observe(self, pid)
+    }
+
+    fn observe_process(&self, _domain: &ExecutionDomain, pid: u32) -> ProcessEvidence {
+        platform::observe(pid, false)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_keeps_identity_without_collecting_live_listeners() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let pid = std::process::id();
+        let domain = ExecutionDomain("local".into());
+        let full = PosixObserver.observe(pid);
+        assert!(
+            matches!(full.listeners, Evidence::Present(ref items) if items.iter().any(|item| item.address == address))
+        );
+        let brief = PosixObserver.observe_process(&domain, pid);
+        assert_eq!(
+            brief.listeners,
+            Evidence::Missing(MissingReason::Unsupported)
+        );
+        assert_eq!(brief.argv, full.argv);
+        assert_eq!(brief.cwd, full.cwd);
+        let identity = PosixObserver.inspect(&domain, pid).unwrap().unwrap();
+        assert_eq!(brief.start_time, Evidence::Present(identity.start_time));
     }
 }
 
@@ -69,7 +99,7 @@ mod platform {
             )
     }
 
-    fn start_time(pid: u32) -> Evidence<u64> {
+    pub(super) fn start_time(pid: u32) -> Evidence<u64> {
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => parse_start_time(&stat),
             Err(error) => Evidence::Missing(reason(error)),
@@ -164,7 +194,7 @@ mod platform {
         Evidence::Present(found)
     }
 
-    pub fn observe(pid: u32) -> ProcessEvidence {
+    pub fn observe(pid: u32, include_listeners: bool) -> ProcessEvidence {
         ProcessEvidence {
             pid: Evidence::Present(pid),
             start_time: start_time(pid),
@@ -173,7 +203,11 @@ mod platform {
                 Ok(path) => Evidence::Present(path.to_string_lossy().into_owned()),
                 Err(error) => Evidence::Missing(reason(error)),
             },
-            listeners: listeners(pid),
+            listeners: if include_listeners {
+                listeners(pid)
+            } else {
+                Evidence::Missing(MissingReason::Unsupported)
+            },
         }
     }
 
@@ -594,11 +628,15 @@ mod platform {
             )
     }
 
-    pub fn observe(pid: u32) -> ProcessEvidence {
-        let start_time = match read_info(pid, PROC_PIDTBSDINFO, PROC_BSDINFO_SIZE) {
+    pub(super) fn start_time(pid: u32) -> Evidence<u64> {
+        match read_info(pid, PROC_PIDTBSDINFO, PROC_BSDINFO_SIZE) {
             Ok(info) => bsd_start_time(&info),
             Err(why) => Evidence::Missing(why),
-        };
+        }
+    }
+
+    pub fn observe(pid: u32, include_listeners: bool) -> ProcessEvidence {
+        let start_time = start_time(pid);
         // proc_vnodepathinfo.pvi_cdir.vip_path：offset 152，MAXPATHLEN 1024。
         let cwd = match read_info(pid, 9, 2352) {
             Ok(info) => {
@@ -621,10 +659,14 @@ mod platform {
             cwd,
             argv: c_int::try_from(pid)
                 .map_or_else(|_| Evidence::Missing(MissingReason::ProcessExited), argv),
-            listeners: c_int::try_from(pid).map_or_else(
-                |_| Evidence::Missing(MissingReason::ProcessExited),
-                listeners,
-            ),
+            listeners: if include_listeners {
+                c_int::try_from(pid).map_or_else(
+                    |_| Evidence::Missing(MissingReason::ProcessExited),
+                    listeners,
+                )
+            } else {
+                Evidence::Missing(MissingReason::Unsupported)
+            },
         }
     }
 
@@ -653,7 +695,7 @@ mod platform {
             let pid = child.id();
             child.wait().unwrap();
             assert_eq!(
-                observe(pid).start_time,
+                start_time(pid),
                 Evidence::Missing(MissingReason::ProcessExited)
             );
         }
@@ -712,7 +754,11 @@ mod platform {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
-    pub fn observe(pid: u32) -> ProcessEvidence {
+    pub(super) fn start_time(_: u32) -> Evidence<u64> {
+        Evidence::Missing(MissingReason::Unsupported)
+    }
+
+    pub fn observe(pid: u32, _: bool) -> ProcessEvidence {
         ProcessEvidence {
             pid: Evidence::Present(pid),
             start_time: Evidence::Missing(MissingReason::Unsupported),

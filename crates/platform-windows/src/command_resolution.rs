@@ -30,8 +30,8 @@ pub(crate) struct PreparedCommand {
 /// 裸名稱依 PATHEXT 順序搜尋 .com/.exe/.cmd/.bat。
 /// Rust 1.99.0 的 Command.env("PATH") 另會優先使用子程序 PATH；目前 SpawnRequest
 /// 沒有個別子程序環境覆寫，CreateProcessW 繼承 daemon 環境，故以 daemon 的 PATH 為準。
-/// 依據：https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/process/windows.rs#L180-L203
-/// 依據：https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/process/windows.rs#L350-L477
+/// 依據：<https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/process/windows.rs#L180-L203>
+/// 依據：<https://github.com/rust-lang/rust/blob/b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/std/src/sys/process/windows.rs#L350-L477>
 pub fn executable_path(program: &str) -> Option<PathBuf> {
     let (path, kind) = resolve(program).ok()?;
     (kind == Kind::Executable).then_some(path)
