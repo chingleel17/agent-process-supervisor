@@ -967,6 +967,7 @@ mod tests {
             port_drifted: false,
             started_by_session_id: None,
             last_verified: None,
+            log_size_warning: None,
             readiness_reason: None,
         };
         let (observer, enumerator) = setup(vec![]);

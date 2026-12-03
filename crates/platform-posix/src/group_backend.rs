@@ -6,12 +6,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use agent_proc_core::evidence::Evidence;
 use agent_proc_core::traits::{ProcessBackend, SpawnRequest, SpawnedProcess};
@@ -23,6 +23,21 @@ use crate::observer::PosixObserver;
 #[cfg(target_os = "linux")]
 #[path = "linux_backend.rs"]
 mod linux;
+
+/// 包含建立時間，避免檔案系統重用 inode 時把替代檔誤認為原日誌。
+pub fn log_file_identity(file: &File) -> io::Result<String> {
+    let metadata = file.metadata()?;
+    let birth = metadata
+        .created()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    Ok(format!(
+        "unix:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        birth.as_nanos()
+    ))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Member {
@@ -445,6 +460,10 @@ impl ProcessBackend for PosixBackend {
             .mode(0o600)
             .open(&request.log_path)
             .map_err(|cause| system_error("建立專屬日誌失敗", cause))?;
+        // stdout、stderr 與繼承它們的後代共用同一開檔描述；最後一個關閉時才釋放鎖。
+        log.try_lock()
+            .map_err(|cause| system_error("無法保護執行中的日誌", cause.into()))?;
+        let log_file_id = log_file_identity(&log).ok();
         let command = command_for(request, program, args, &log)?;
 
         #[cfg(target_os = "linux")]
@@ -541,6 +560,7 @@ impl ProcessBackend for PosixBackend {
             identity,
             boundary,
             boundary_quality: quality,
+            log_file_id,
         })
     }
 

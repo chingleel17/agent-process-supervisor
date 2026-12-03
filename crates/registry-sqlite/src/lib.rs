@@ -13,7 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_V5: &str = "ALTER TABLE scope_launch ADD COLUMN log_file_id TEXT;";
 
 const SCHEMA_V1: &str = "
     CREATE TABLE project (
@@ -327,7 +328,7 @@ impl Registry for SqliteRegistry {
         let connection = self.connection()?;
         let row: Option<RawLaunch> = connection
             .query_row(
-                "SELECT argv_redacted_json, cwd, log_path, root_pid, surface_json
+                "SELECT argv_redacted_json, cwd, log_path, root_pid, surface_json, log_file_id
                  FROM scope_launch WHERE scope_id = ?1",
                 [&scope_id.0],
                 |row| {
@@ -337,17 +338,19 @@ impl Registry for SqliteRegistry {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
             .optional()
             .map_err(database_error)?;
-        row.map(|(argv, cwd, log_path, root_pid, surface)| {
+        row.map(|(argv, cwd, log_path, root_pid, surface, log_file_id)| {
             Ok(ScopeLaunch {
                 scope_id: scope_id.clone(),
                 argv_redacted: serde_json::from_str(&argv).map_err(json_error)?,
                 cwd,
                 log_path,
+                log_file_id,
                 root_pid,
                 surface: serde_json::from_str(&surface).map_err(json_error)?,
             })
@@ -605,6 +608,9 @@ fn migrate(connection: &mut Connection) -> Result<(), CoreError> {
     if version < 4 {
         tx.execute_batch(SCHEMA_V4).map_err(database_error)?;
     }
+    if version < 5 {
+        tx.execute_batch(SCHEMA_V5).map_err(database_error)?;
+    }
     tx.execute(
         "UPDATE schema_version SET version = ?1 WHERE singleton = 1",
         [SCHEMA_VERSION],
@@ -699,12 +705,12 @@ fn save_launch(tx: &Transaction<'_>, launch: &ScopeLaunch) -> Result<(), CoreErr
     let argv = serde_json::to_string(&launch.argv_redacted).map_err(json_error)?;
     let surface = serde_json::to_string(&launch.surface).map_err(json_error)?;
     tx.execute(
-        "INSERT INTO scope_launch(scope_id, argv_redacted_json, cwd, log_path, root_pid, surface_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO scope_launch(scope_id, argv_redacted_json, cwd, log_path, root_pid, surface_json, log_file_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(scope_id) DO UPDATE SET argv_redacted_json = excluded.argv_redacted_json,
              cwd = excluded.cwd, log_path = excluded.log_path, root_pid = excluded.root_pid,
-             surface_json = excluded.surface_json",
-        params![launch.scope_id.0, argv, launch.cwd, launch.log_path, launch.root_pid, surface],
+             surface_json = excluded.surface_json, log_file_id = excluded.log_file_id",
+        params![launch.scope_id.0, argv, launch.cwd, launch.log_path, launch.root_pid, surface, launch.log_file_id],
     ).map_err(database_error)?;
     Ok(())
 }
@@ -732,7 +738,14 @@ type RawScope = (
     bool,
 );
 
-type RawLaunch = (String, String, Option<String>, Option<u32>, String);
+type RawLaunch = (
+    String,
+    String,
+    Option<String>,
+    Option<u32>,
+    String,
+    Option<String>,
+);
 
 fn load_record<const N: usize>(
     connection: &Connection,
@@ -822,6 +835,7 @@ fn decode_record(raw: RawScope) -> Result<ScopeRecord, CoreError> {
             port_drifted: drifted,
             started_by_session_id: session,
             last_verified,
+            log_size_warning: None,
         },
         argv_fingerprint,
         pid_start_time: start_time
@@ -899,7 +913,7 @@ mod tests {
             "SELECT (SELECT version FROM schema_version), phase, surface_json FROM herdr_pending", [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(phase, "legacy_unverified");
         assert_eq!(
             serde_json::from_str::<agent_proc_core::surface::SurfaceReference>(&surface)
@@ -947,7 +961,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(fingerprint, "hash");
         assert!(boot_id.is_none());
         migrate(&mut connection).unwrap();
@@ -1037,7 +1051,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
         );
-        assert_eq!(version, 4);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(record.argv_fingerprint, "hash");
         assert_eq!(
             record.summary.readiness,

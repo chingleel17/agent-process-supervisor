@@ -63,6 +63,7 @@ fn scope(id: &str, project: &str, name: &str) -> ScopeSummary {
         port_drifted: true,
         started_by_session_id: Some("session-a".to_owned()),
         last_verified: Some("2026-11-12T00:00:00Z".to_owned()),
+        log_size_warning: None,
         readiness_reason: None,
     }
 }
@@ -96,6 +97,7 @@ fn pending_fixture(id: &str) -> (ScopeRecord, ScopeLaunch, HerdrPending) {
         argv_redacted: vec!["service".into()],
         cwd: "project-a".into(),
         log_path: None,
+        log_file_id: None,
         root_pid: None,
         surface: surface.clone(),
     };
@@ -581,6 +583,7 @@ fn launch_round_trips_updates_and_returns_none_when_missing() {
         argv_redacted: vec!["server".into(), "--token=[REDACTED]".into()],
         cwd: "C:/workspace/project-a".into(),
         log_path: Some("C:/state/logs/first.log".into()),
+        log_file_id: Some("owned-file".into()),
         root_pid: Some(456),
         surface: SurfaceReference {
             kind: SurfaceKind::Herdr,
@@ -640,6 +643,7 @@ fn version_three_launch_reference_reads_old_and_new_surface_json() {
         argv_redacted: vec!["node".into()],
         cwd: "C:/project".into(),
         log_path: None,
+        log_file_id: None,
         root_pid: None,
         surface: SurfaceReference::default(),
     };
@@ -664,7 +668,7 @@ fn version_three_launch_reference_reads_old_and_new_surface_json() {
             .query_row("SELECT version FROM schema_version", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
 }
 

@@ -166,6 +166,15 @@ pub struct ScopeSummary {
     pub port_drifted: bool,
     pub started_by_session_id: Option<String>,
     pub last_verified: Option<String>,
+    /// 只由 daemon 的 list 查詢即時填入；不儲存於 registry。
+    #[serde(default)]
+    pub log_size_warning: Option<LogSizeWarning>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSizeWarning {
+    pub size_bytes: u64,
+    pub threshold_bytes: u64,
 }
 
 impl ScopeSummary {
@@ -187,7 +196,10 @@ impl ScopeSummary {
 
 impl Serialize for ScopeSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ScopeSummary", 20)?;
+        let mut state = serializer.serialize_struct(
+            "ScopeSummary",
+            20 + usize::from(self.log_size_warning.is_some()),
+        )?;
         state.serialize_field("scope_id", &self.scope_id)?;
         state.serialize_field("service_key", &self.service_key)?;
         state.serialize_field("execution_domain", &self.service_key.domain)?;
@@ -207,6 +219,9 @@ impl Serialize for ScopeSummary {
         state.serialize_field("port_drifted", &self.port_drifted)?;
         state.serialize_field("started_by_session_id", &self.started_by_session_id)?;
         state.serialize_field("last_verified", &self.last_verified)?;
+        if let Some(warning) = self.log_size_warning {
+            state.serialize_field("log_size_warning", &warning)?;
+        }
         state.end()
     }
 }
@@ -246,6 +261,8 @@ pub struct ScopeLaunch {
     pub argv_redacted: Vec<String>,
     pub cwd: String,
     pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file_id: Option<String>,
     pub root_pid: Option<u32>,
     pub surface: crate::surface::SurfaceReference,
 }
