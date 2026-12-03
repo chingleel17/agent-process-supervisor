@@ -220,6 +220,14 @@ pub enum EnsureResult {
     PortConflict,
 }
 
+/// 當次監聽埠盤點的結果，不構成程序身分或停止授權。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortConflictEvidence {
+    pub execution_domain: ExecutionDomain,
+    pub port: u16,
+    pub listener_pid: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnsureResponse {
     pub result: EnsureResult,
@@ -229,6 +237,8 @@ pub struct EnsureResponse {
     pub readiness_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_conflict: Option<PortConflictEvidence>,
 }
 
 /// 完整 scope 資料；`ScopeSummary` 之外的欄位供程序身分驗證使用。

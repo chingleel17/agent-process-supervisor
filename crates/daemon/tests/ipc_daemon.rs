@@ -1,6 +1,8 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -9,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_proc_core::protocol::{
     CallerSource, LogsRequest, Request, RequestHandler, Response, ScopeTarget, StopRequest,
 };
-use agent_proc_core::traits::ProcessObserver;
+use agent_proc_core::traits::{ProcessObserver, Registry};
 use agent_proc_core::types::{ExecutionDomain, ScopeId};
 use agent_proc_daemon::ipc::{self, Endpoint, Message};
 use agent_proc_daemon::server::{BindResult, Listener};
@@ -308,18 +310,36 @@ fn fixture_binary() -> PathBuf {
     ))
 }
 
+struct ExternalFixture(Child);
+
+impl Drop for ExternalFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 以 fixture 的第一行確認啟動已完成，並取得實際綁定的埠。
+fn start_external(fixture: &Path, project: &Path, args: &[&str]) -> (ExternalFixture, Value) {
+    let mut child = ExternalFixture(
+        Command::new(fixture)
+            .args(args)
+            .current_dir(project)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let started: Value = serde_json::from_str(&line).expect("fixture 應輸出啟動資訊");
+    assert_eq!(started["pid"], child.0.id());
+    (child, started)
+}
+
 #[test]
 fn discover_is_project_scoped_and_does_not_register_or_change_external_services() {
-    use std::process::{Child, Stdio};
-
-    struct Fixture(Child);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let mut area = TestArea::new();
     let project = area.root.join("project-a");
     let other = area.root.join("project-a-other");
@@ -328,24 +348,15 @@ fn discover_is_project_scoped_and_does_not_register_or_change_external_services(
     area.start();
     let binary = fixture_binary();
     let args = [
+        "--exit-after-secs",
+        "60",
         "--",
         "--token=fixture-marker-a",
         "--password",
         "fixture-marker-b",
     ];
-    let spawn = |cwd: &Path| {
-        Fixture(
-            Command::new(&binary)
-                .args(args)
-                .current_dir(cwd)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
-    };
-    let mut external = spawn(&project);
-    let mut unrelated = spawn(&other);
+    let (mut external, _) = start_external(&binary, &project, &args);
+    let (mut unrelated, _) = start_external(&binary, &other, &args);
     let discover = || {
         let (ok, document) = cli(
             &area,
@@ -392,10 +403,307 @@ fn discover_is_project_scoped_and_does_not_register_or_change_external_services(
     let registered = list();
     assert_eq!(registered["scopes"][0]["ownership"], "OBSERVED");
     assert_eq!(registered["scopes"][0]["stoppable"], false);
+    let scope = reused["scope_id"].as_str().unwrap();
+    let (ok, denied) = cli(&area, &project, &["stop", scope, "--json"]);
+    assert!(!ok, "{denied}");
+    assert_eq!(denied["error"]["code"], "POLICY_DENIED", "{denied}");
+    assert_eq!(denied["cleanup"]["attempts"], 0, "{denied}");
     discover();
     assert_eq!(list(), registered);
     assert!(external.0.try_wait().unwrap().is_none());
     assert!(unrelated.0.try_wait().unwrap().is_none());
+}
+
+fn ensure_fixture(
+    area: &TestArea,
+    project: &Path,
+    fixture: &Path,
+    name: &str,
+    port: Option<&str>,
+    fixture_args: &[&str],
+) -> (bool, Value) {
+    let mut args = vec!["ensure", name, "--surface", "managed", "--json"];
+    if let Some(port) = port {
+        args.extend(["--port", port]);
+    }
+    args.extend(["--", fixture.to_str().unwrap()]);
+    args.extend_from_slice(fixture_args);
+    cli(area, project, &args)
+}
+
+fn scope_history(area: &TestArea, project: &Path) -> Vec<Value> {
+    let (ok, history) = cli(area, project, &["list", "--history", "--json"]);
+    assert!(ok, "{history}");
+    history["scopes"].as_array().unwrap().clone()
+}
+
+#[test]
+fn fixture_acceptance_reuses_a_drifted_listener_after_declared_port_is_released() {
+    assert_drifted_listener_is_reused(false);
+}
+
+#[test]
+fn fixture_acceptance_reuses_a_drifted_listener_while_declared_port_is_occupied() {
+    assert_drifted_listener_is_reused(true);
+}
+
+fn assert_drifted_listener_is_reused(keep_blocker: bool) {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let declared = blocker.local_addr().unwrap().port();
+    let port = declared.to_string();
+    let args = ["--port", &port, "--drift", "--exit-after-secs", "60"];
+    let (mut external, started) = start_external(&fixture, &area.root, &args);
+    let actual = started["actual_port"].as_u64().unwrap();
+    assert!((u64::from(declared) + 1..=u64::from(declared) + 10).contains(&actual));
+    let _blocker = keep_blocker.then_some(blocker);
+
+    let mut scope_id = None;
+    for _ in 0..2 {
+        let (ok, reused) = ensure_fixture(&area, &area.root, &fixture, "web", Some(&port), &args);
+        assert!(ok, "{reused}");
+        assert_eq!(reused["result"], "REUSED_EXISTING", "{reused}");
+        assert_eq!(reused["ownership"], "OBSERVED");
+        assert_eq!(reused["started_new_process"], false);
+        assert_eq!(reused["declared_port"], declared);
+        assert_eq!(reused["actual_port"], actual);
+        assert_eq!(reused["port_drifted"], true);
+        assert_eq!(reused["readiness"], "READY");
+        assert_eq!(
+            root_identity(&area, &area.root, &reused).0,
+            u64::from(external.0.id())
+        );
+        if let Some(previous) = scope_id.replace(reused["scope_id"].clone()) {
+            assert_eq!(reused["scope_id"], previous);
+        }
+    }
+    assert_eq!(scope_history(&area, &area.root).len(), 1);
+    assert!(external.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn fixture_acceptance_detects_external_exit_and_does_not_reuse_port_takeover() {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let project = area.root.join("project");
+    let other_project = area.root.join("other");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other_project).unwrap();
+    let port = free_port();
+    let args = ["--port", &port];
+    let (mut original, _) = start_external(&fixture, &project, &args);
+    let ensure = || ensure_fixture(&area, &project, &fixture, "web", Some(&port), &args);
+    let (ok, reused) = ensure();
+    assert!(ok, "{reused}");
+    assert_eq!(reused["result"], "REUSED_EXISTING", "{reused}");
+    let scope = reused["scope_id"].as_str().unwrap();
+    original.0.kill().unwrap();
+    original.0.wait().unwrap();
+
+    let takeover_args = ["--port", &port, "--", "takeover"];
+    let (mut takeover, _) = start_external(&fixture, &other_project, &takeover_args);
+    let (ok, conflict) = ensure();
+    assert!(ok, "{conflict}");
+    assert_eq!(conflict["result"], "PORT_CONFLICT", "{conflict}");
+    assert_eq!(conflict["started_new_process"], false);
+    assert_eq!(conflict["declared_port"], port.parse::<u16>().unwrap());
+    assert_eq!(
+        conflict["port_conflict"],
+        serde_json::json!({
+            "execution_domain": reused["execution_domain"],
+            "port": port.parse::<u16>().unwrap(),
+            "listener_pid": takeover.0.id(),
+        })
+    );
+    let (ok, stopped) = cli(&area, &project, &["inspect", scope, "--json"]);
+    assert!(ok, "{stopped}");
+    assert_eq!(stopped["process_status"], "STOPPED", "{stopped}");
+    assert!(stopped["actual_port"].is_null());
+    assert_eq!(scope_history(&area, &project).len(), 1);
+    assert!(takeover.0.try_wait().unwrap().is_none());
+
+    drop(takeover);
+    let (ok, restarted) = ensure();
+    assert!(ok, "{restarted}");
+    let _owned = OwnedPids(vec![root_identity(&area, &project, &restarted)]);
+    assert_eq!(restarted["result"], "STARTED", "{restarted}");
+    assert!(restarted.get("port_conflict").is_none());
+    assert_eq!(restarted["started_new_process"], true);
+    assert_ne!(restarted["scope_id"], reused["scope_id"]);
+    assert_eq!(scope_history(&area, &project).len(), 2);
+}
+
+#[test]
+fn fixture_acceptance_does_not_reuse_stale_scope_when_pid_has_new_start_time() {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let args = ["--exit-after-secs", "60"];
+    let (mut original, _) = start_external(&fixture, &area.root, &args);
+    let (ok, first) = ensure_fixture(&area, &area.root, &fixture, "web", None, &args);
+    assert!(ok, "{first}");
+    assert_eq!(first["result"], "REUSED_EXISTING");
+    let id = ScopeId(first["scope_id"].as_str().unwrap().into());
+    original.0.kill().unwrap();
+    original.0.wait().unwrap();
+    let (mut successor, _) = start_external(&fixture, &area.root, &args);
+
+    let stop = area.invoke("stop", &area.root);
+    assert!(stop.status.success(), "{stop:?}");
+    {
+        // 模擬 PID 重用：保留舊建立時間，將隔離資料庫中的 PID 改為新程序；
+        // 兩個 fixture 的 argv 與 cwd 相同，由真實 OS observer 核對建立時間。
+        let paths = agent_proc_daemon::platform::StatePaths::new(&area.endpoint.state_dir);
+        let registry = agent_proc_daemon::platform::open_registry(&paths).unwrap();
+        let record = registry.find(&id).unwrap().unwrap();
+        let mut launch = registry.get_launch(&id).unwrap().unwrap();
+        assert_eq!(launch.root_pid, Some(original.0.id()));
+        let successor_identity = agent_proc_daemon::platform::default_observer()
+            .inspect(&ExecutionDomain("local".into()), successor.0.id())
+            .unwrap()
+            .unwrap();
+        assert_ne!(record.pid_start_time, Some(successor_identity.start_time));
+        launch.root_pid = Some(successor.0.id());
+        registry.save_launch(&launch).unwrap();
+    }
+    area.start();
+    let (ok, old) = cli(
+        &area,
+        &area.root,
+        &["inspect", &id.0, "--refresh", "--json"],
+    );
+    assert!(ok, "{old}");
+    assert_eq!(old["process_status"], "STOPPED", "{old}");
+    let (ok, new) = ensure_fixture(&area, &area.root, &fixture, "web", None, &args);
+    assert!(ok, "{new}");
+    assert_eq!(new["result"], "REUSED_EXISTING");
+    assert_eq!(new["started_new_process"], false);
+    assert_ne!(new["scope_id"], first["scope_id"]);
+    assert_eq!(
+        root_identity(&area, &area.root, &new).0,
+        u64::from(successor.0.id())
+    );
+    assert_eq!(scope_history(&area, &area.root).len(), 2);
+    assert!(successor.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn fixture_acceptance_rejects_different_command_for_same_service_key() {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let args = ["--exit-after-secs", "60", "--", "serve"];
+    let (mut external, _) = start_external(&fixture, &area.root, &args);
+    let (ok, first) = ensure_fixture(&area, &area.root, &fixture, "web", None, &args);
+    assert!(ok, "{first}");
+    assert_eq!(first["result"], "REUSED_EXISTING");
+    let (ok, conflict) = ensure_fixture(
+        &area,
+        &area.root,
+        &fixture,
+        "web",
+        None,
+        &[
+            "--exit-after-secs",
+            "60",
+            "--",
+            "preview",
+            "--token=fixture-marker-a",
+            "--password",
+            "fixture-marker-b",
+        ],
+    );
+    assert!(!ok, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "SERVICE_CONFLICT");
+    assert_eq!(conflict["error"]["existing"]["scope_id"], first["scope_id"]);
+    let requested = &conflict["error"]["requested"];
+    assert_eq!(requested["mode"], "ensure");
+    assert!(requested["declared_port"].is_null());
+    assert_eq!(
+        requested["argv_redacted"],
+        serde_json::json!([
+            fixture.to_str().unwrap(),
+            "--exit-after-secs",
+            "60",
+            "--",
+            "preview",
+            "--token=***",
+            "--password",
+            "***"
+        ])
+    );
+    assert!(!conflict.to_string().contains("fixture-marker-"));
+    assert_eq!(scope_history(&area, &area.root).len(), 1);
+    assert!(external.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn fixture_acceptance_refuses_suspected_service_without_full_identity() {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let cwd = area.root.join("candidate");
+    fs::create_dir(&cwd).unwrap();
+    let args = ["--exit-after-secs", "60", "--", "external"];
+    let (mut external, _) = start_external(&fixture, &cwd, &args);
+    #[cfg(unix)]
+    let (name, request_args) = {
+        // 仍有相同 argv，但作業系統無法再提供可解析的 cwd。
+        fs::remove_dir(&cwd).unwrap();
+        ("web", args)
+    };
+    #[cfg(windows)]
+    let (name, request_args) = (
+        // 同專案內有同名候選，但缺少相符的命令證據。
+        fixture.file_name().unwrap().to_str().unwrap(),
+        ["--exit-after-secs", "60", "--", "requested"],
+    );
+    #[cfg(unix)]
+    let project = &area.root;
+    #[cfg(windows)]
+    let project = &cwd;
+    let (ok, rejected) = ensure_fixture(&area, project, &fixture, name, None, &request_args);
+    assert!(!ok, "{rejected}");
+    assert_eq!(
+        rejected["error"]["code"], "IDENTITY_UNVERIFIED",
+        "{rejected}"
+    );
+    assert!(scope_history(&area, project).is_empty());
+    assert!(external.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn fixture_acceptance_reuses_unhealthy_service_without_restarting_it() {
+    let mut area = TestArea::new();
+    area.start();
+    let fixture = fixture_binary();
+    let port = free_port();
+    let args = [
+        "--port",
+        &port,
+        "--readiness-fail",
+        "--continuous-output",
+        "--exit-after-secs",
+        "60",
+    ];
+    let ensure = || ensure_fixture(&area, &area.root, &fixture, "web", Some(&port), &args);
+    let (ok, first) = ensure();
+    assert!(ok, "{first}");
+    let identity = root_identity(&area, &area.root, &first);
+    let _owned = OwnedPids(vec![identity]);
+    assert_eq!(first["result"], "STARTED", "{first}");
+    let (ok, reused) = ensure();
+    assert!(ok, "{reused}");
+    assert_eq!(reused["result"], "REUSED_UNHEALTHY", "{reused}");
+    assert_eq!(reused["readiness"], "UNHEALTHY");
+    assert_eq!(reused["started_new_process"], false);
+    assert_eq!(reused["scope_id"], first["scope_id"]);
+    assert_eq!(root_identity(&area, &area.root, &reused), identity);
+    assert_eq!(scope_history(&area, &area.root).len(), 1);
+    assert!(alive(identity));
 }
 
 #[test]

@@ -19,10 +19,10 @@ use agent_proc_core::evidence::{Evidence, MissingReason};
 use agent_proc_core::fingerprint::fingerprint_argv;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
-    DiscoverRequest, DiscoveredProcess, EnsureRequest, InspectRequest, LaunchMode, ListRequest,
-    LogSource, LogsRequest, ProcessMember, Request, RequestHandler, ResolvePendingRequest,
-    ResolvePendingResponse, Response, ScopeDetail, ScopeTarget, SurfacePreference, SurfaceReport,
-    SurfacesRequest,
+    DiscoverRequest, DiscoveredProcess, EnsureRequest, InspectRequest, LaunchMode,
+    LaunchRequestSummary, ListRequest, LogSource, LogsRequest, ProcessMember, Request,
+    RequestHandler, ResolvePendingRequest, ResolvePendingResponse, Response, ScopeDetail,
+    ScopeTarget, SurfacePreference, SurfaceReport, SurfacesRequest,
 };
 use agent_proc_core::readiness::{ReadinessBasis, ReadinessResult};
 use agent_proc_core::redact::{redact_argv, redact_text};
@@ -30,9 +30,9 @@ use agent_proc_core::surface::{HostSurfaceProvider, SurfaceKind, SurfaceReferenc
 use agent_proc_core::traits::{ProcessBackend, ProcessObserver, Registry, SpawnRequest};
 use agent_proc_core::types::{
     BoundaryQuality, BoundaryReference, EnsureResponse, EnsureResult, ExecutionDomain,
-    HerdrPending, HerdrPendingPhase, OwnerStatus, Ownership, ProcessIdentity, ProcessStatus,
-    ProjectId, Readiness, ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord, ScopeSummary, ServiceKey,
-    SurfaceStatus,
+    HerdrPending, HerdrPendingPhase, OwnerStatus, Ownership, PortConflictEvidence, ProcessIdentity,
+    ProcessStatus, ProjectId, Readiness, ScopeEvent, ScopeId, ScopeLaunch, ScopeRecord,
+    ScopeSummary, ServiceKey, SurfaceStatus,
 };
 
 use crate::managed_surface::{MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ManagedSurface};
@@ -104,6 +104,37 @@ struct BackgroundWorker {
     cancel: Arc<AtomicBool>,
     wake: mpsc::Sender<()>,
     handle: thread::JoinHandle<()>,
+}
+
+enum ReuseOutcome {
+    Existing,
+    Unhealthy,
+    PortConflict { port: u16, listener_pid: u32 },
+}
+
+impl ReuseOutcome {
+    fn response(self, scope: ScopeSummary) -> Response {
+        let (result, port_conflict) = match self {
+            Self::Existing => (EnsureResult::ReusedExisting, None),
+            Self::Unhealthy => (EnsureResult::ReusedUnhealthy, None),
+            Self::PortConflict { port, listener_pid } => (
+                EnsureResult::PortConflict,
+                Some(PortConflictEvidence {
+                    execution_domain: scope.service_key.domain.clone(),
+                    port,
+                    listener_pid,
+                }),
+            ),
+        };
+        Response::Ensure(Box::new(EnsureResponse {
+            result,
+            scope,
+            started_new_process: false,
+            readiness_pending: false,
+            surface_fallback_reason: None,
+            port_conflict,
+        }))
+    }
 }
 
 /// 僅接受十進位 0..=3600；無效設定不啟動 daemon。
@@ -337,13 +368,13 @@ impl Coordinator {
                 let (alive, _) = self.verify(&mut record)?;
                 if alive {
                     if request.mode == LaunchMode::Start || record.argv_fingerprint != fingerprint {
-                        return Ok(conflict(record.summary));
+                        return Ok(conflict(record.summary, request));
                     }
                     let mut scope = record.summary;
                     let result = self.check_readiness(&mut scope, false, Duration::ZERO)?;
                     self.registry.save(&scope)?;
                     self.event(&scope.scope_id, "reused", "身分已重新驗證")?;
-                    return Ok(ensured(scope, result, false, false));
+                    return Ok(result.response(scope));
                 }
                 self.registry.save(&record.summary)?;
                 if record.summary.process_status == ProcessStatus::Unknown {
@@ -384,15 +415,12 @@ impl Coordinator {
         }
 
         if let Some(port) = request.declared_port
-            && matches!(
-                self.ports.owner(&key.domain, port)?,
-                Evidence::Present(Some(_))
-            )
+            && let Evidence::Present(Some(listener_pid)) = self.ports.owner(&key.domain, port)?
         {
             let mut scope = self.new_summary(key, request, Ownership::Suspected);
             scope.process_status = ProcessStatus::Unknown;
             scope.declared_port = Some(port);
-            return Ok(ensured(scope, EnsureResult::PortConflict, false, false));
+            return Ok(ReuseOutcome::PortConflict { port, listener_pid }.response(scope));
         }
 
         let placement = match explicit_herdr {
@@ -449,7 +477,7 @@ impl Coordinator {
             .lock()
             .map_err(lock_error)?
             .insert(scope.scope_id.clone(), candidate.matched_by.clone());
-        Ok(ensured(scope, result, false, false))
+        Ok(result.response(scope))
     }
 
     fn spawn(
@@ -732,12 +760,14 @@ impl Coordinator {
             });
         }
         readiness?;
-        let pending = scope.readiness == Readiness::Pending;
-        let mut response = ensured(scope, EnsureResult::Started, true, pending);
-        if let Response::Ensure(ref mut result) = response {
-            result.surface_fallback_reason = placement.fallback_reason;
-        }
-        Ok(response)
+        Ok(Response::Ensure(Box::new(EnsureResponse {
+            result: EnsureResult::Started,
+            readiness_pending: scope.readiness == Readiness::Pending,
+            scope,
+            started_new_process: true,
+            surface_fallback_reason: placement.fallback_reason,
+            port_conflict: None,
+        })))
     }
 
     fn herdr_reference(
@@ -1233,7 +1263,7 @@ impl Coordinator {
         scope: &mut ScopeSummary,
         wait: bool,
         timeout: Duration,
-    ) -> Result<EnsureResult, CoreError> {
+    ) -> Result<ReuseOutcome, CoreError> {
         if scope.host_surface == "herdr" {
             return self.check_herdr_readiness(scope, wait, timeout);
         }
@@ -1243,70 +1273,88 @@ impl Coordinator {
                 .lock()
                 .map_err(lock_error)?
                 .insert(scope.scope_id.clone(), ReadinessResult::unknown());
-            return Ok(EnsureResult::ReusedExisting);
+            return Ok(ReuseOutcome::Existing);
         };
         let started = Instant::now();
         let record = self.registry.find(&scope.scope_id)?;
         let launch = self.registry.get_launch(&scope.scope_id)?;
         let identity = launch
+            .as_ref()
             .and_then(|launch| launch.root_pid)
-            .zip(record.and_then(|record| record.pid_start_time))
+            .zip(record.as_ref().and_then(|record| record.pid_start_time))
             .map(|(pid, start_time)| ProcessIdentity {
                 domain: scope.service_key.domain.clone(),
                 pid,
                 start_time,
             });
-        loop {
-            let members = match (scope.boundary_reference.as_ref(), identity.as_ref()) {
-                (Some(boundary), Some(identity))
-                    if scope.ownership == Ownership::Managed && scope.host_surface == "managed" =>
+        let verified_members = |scope: &ScopeSummary| {
+            if scope.ownership == Ownership::Observed {
+                if let (Some(identity), Some(record), Some(launch)) = (&identity, &record, &launch)
+                    && self.verify_observed(
+                        &scope.service_key,
+                        &record.argv_fingerprint,
+                        identity,
+                        launch.argv_redacted.first().map(String::as_str),
+                    )
+                    && self
+                        .observer
+                        .inspect(&identity.domain, identity.pid)?
+                        .as_ref()
+                        == Some(identity)
                 {
-                    self.backend.members(boundary, identity)?
+                    return Ok(vec![identity.clone()]);
                 }
-                (_, Some(identity)) => vec![identity.clone()],
-                _ => Vec::new(),
-            };
+                return Err(error(
+                    ErrorCode::IdentityUnverified,
+                    "外部服務程序身分無法重新確認",
+                ));
+            }
+            if let (Some(boundary), Some(identity)) = (&scope.boundary_reference, &identity) {
+                return self.backend.members(boundary, identity);
+            }
+            Ok(Vec::new())
+        };
+        loop {
+            let members = verified_members(scope)?;
             let mut found = None;
-            let mut unknown = None;
-            let mut foreign_declared = false;
+            let mut unknown_declared = false;
+            let mut foreign_declared = None;
             for port in declared..=declared.saturating_add(10) {
                 match self.ports.owner(&scope.service_key.domain, port)? {
-                    Evidence::Present(Some(pid))
-                        if members.iter().any(|member| member.pid == pid) =>
-                    {
-                        found = Some(port);
-                        break;
+                    Evidence::Present(Some(pid)) => {
+                        if let Some(member) = members.iter().find(|member| member.pid == pid) {
+                            found = Some((port, member));
+                            break;
+                        }
+                        if port == declared {
+                            foreign_declared = Some(pid);
+                        }
                     }
-                    Evidence::Present(Some(_)) if port == declared => foreign_declared = true,
-                    Evidence::Missing(_) if port == declared => unknown = Some(port),
+                    Evidence::Missing(_) if port == declared => unknown_declared = true,
                     _ => {}
                 }
             }
-            if foreign_declared {
-                scope.readiness = Readiness::Pending;
-                scope.actual_port = None;
-                scope.port_drifted = false;
-                self.readiness.lock().map_err(lock_error)?.insert(
-                    scope.scope_id.clone(),
-                    ReadinessResult {
-                        readiness: Readiness::Pending,
-                        basis: ReadinessBasis::None,
-                        http_status: None,
-                    },
-                );
-                return Ok(EnsureResult::PortConflict);
-            }
-            let port = found.or(unknown);
-            if let Some(port) = port {
-                if found.is_none() {
+            // 缺少歸屬時，只有身分已驗證的受管理服務可退回宣告埠探測。
+            let can_probe_declared =
+                unknown_declared && scope.ownership == Ownership::Managed && !members.is_empty();
+            let selected = found
+                .map(|(port, member)| (port, Some(member)))
+                .or(can_probe_declared.then_some((declared, None)));
+            let mut readiness = ReadinessResult {
+                readiness: Readiness::Pending,
+                basis: ReadinessBasis::None,
+                http_status: None,
+            };
+            scope.actual_port = None;
+            scope.port_drifted = false;
+            if let Some((port, member)) = selected {
+                if member.is_none() {
                     self.event(
                         &scope.scope_id,
                         "port_ownership_unverified",
                         "port 歸屬未驗證；依 readiness 探測判定",
                     )?;
                 }
-                scope.actual_port = Some(port);
-                scope.port_drifted = port != declared;
                 let budget = timeout.saturating_sub(started.elapsed());
                 let result = self.health.probe(
                     SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
@@ -1316,33 +1364,53 @@ impl Coordinator {
                         PROBE_INTERVAL
                     },
                 );
-                scope.readiness = result.readiness;
-                self.readiness
-                    .lock()
-                    .map_err(lock_error)?
-                    .insert(scope.scope_id.clone(), result);
-                if result.readiness != Readiness::Pending {
-                    return Ok(if result.readiness == Readiness::Unhealthy {
-                        EnsureResult::ReusedUnhealthy
-                    } else {
-                        EnsureResult::ReusedExisting
-                    });
+                // 健康探測期間可能換 PID 或被接手；重新確認 listener 與完整身分。
+                let owner = self.ports.owner(&scope.service_key.domain, port)?;
+                let current_members = verified_members(scope)?;
+                let still_matches = match (&owner, member) {
+                    (Evidence::Present(Some(pid)), Some(member)) => {
+                        *pid == member.pid && current_members.contains(member)
+                    }
+                    (Evidence::Missing(_), None) => members
+                        .iter()
+                        .any(|member| current_members.contains(member)),
+                    _ => false,
+                };
+                if still_matches {
+                    scope.actual_port = Some(port);
+                    scope.port_drifted = port != declared;
+                    readiness = result;
+                } else if port == declared {
+                    foreign_declared = match owner {
+                        Evidence::Present(Some(pid))
+                            if !current_members.iter().any(|member| member.pid == pid) =>
+                        {
+                            Some(pid)
+                        }
+                        _ => None,
+                    };
                 }
-            } else {
-                scope.readiness = Readiness::Pending;
-                scope.actual_port = None;
-                scope.port_drifted = false;
-                self.readiness.lock().map_err(lock_error)?.insert(
-                    scope.scope_id.clone(),
-                    ReadinessResult {
-                        readiness: Readiness::Pending,
-                        basis: ReadinessBasis::None,
-                        http_status: None,
-                    },
-                );
+            }
+            scope.readiness = readiness.readiness;
+            self.readiness
+                .lock()
+                .map_err(lock_error)?
+                .insert(scope.scope_id.clone(), readiness);
+            if scope.actual_port.is_none()
+                && let Some(listener_pid) = foreign_declared
+            {
+                return Ok(ReuseOutcome::PortConflict {
+                    port: declared,
+                    listener_pid,
+                });
+            }
+            match readiness.readiness {
+                Readiness::Unhealthy => return Ok(ReuseOutcome::Unhealthy),
+                Readiness::Pending => {}
+                _ => return Ok(ReuseOutcome::Existing),
             }
             if !wait || started.elapsed() >= timeout {
-                return Ok(EnsureResult::ReusedUnhealthy);
+                return Ok(ReuseOutcome::Unhealthy);
             }
             thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
         }
@@ -1354,11 +1422,11 @@ impl Coordinator {
         scope: &mut ScopeSummary,
         wait: bool,
         timeout: Duration,
-    ) -> Result<EnsureResult, CoreError> {
+    ) -> Result<ReuseOutcome, CoreError> {
         if scope.surface_status != SurfaceStatus::Active {
             scope.readiness = Readiness::Unknown;
             scope.readiness_reason = Some("surface_unverified".into());
-            return Ok(EnsureResult::ReusedUnhealthy);
+            return Ok(ReuseOutcome::Unhealthy);
         }
         let Some(declared) = scope.declared_port else {
             scope.readiness = Readiness::Unknown;
@@ -1367,26 +1435,26 @@ impl Coordinator {
                 .lock()
                 .map_err(lock_error)?
                 .insert(scope.scope_id.clone(), ReadinessResult::unknown());
-            return Ok(EnsureResult::ReusedExisting);
+            return Ok(ReuseOutcome::Existing);
         };
         let started = Instant::now();
         loop {
             let Some(mut record) = self.registry.find(&scope.scope_id)? else {
                 scope.readiness = Readiness::Unknown;
                 scope.readiness_reason = None;
-                return Ok(EnsureResult::ReusedUnhealthy);
+                return Ok(ReuseOutcome::Unhealthy);
             };
             record.summary = scope.clone();
             let (alive, identity) = self.verify(&mut record)?;
             if !alive || record.summary.surface_status != SurfaceStatus::Active {
                 *scope = record.summary;
-                return Ok(EnsureResult::ReusedUnhealthy);
+                return Ok(ReuseOutcome::Unhealthy);
             }
             scope.last_verified = record.summary.last_verified.clone();
             scope.process_status = ProcessStatus::Running;
             let identity = identity.expect("已驗證 Herdr 程序身分");
             let mut found = None;
-            let mut foreign_declared = false;
+            let mut foreign_declared = None;
             let mut owner_unverified = false;
             for port in declared..=declared.saturating_add(10) {
                 match self.ports.owner(&identity.domain, port) {
@@ -1405,13 +1473,15 @@ impl Coordinator {
                         }
                         owner_unverified = true;
                     }
-                    Ok(Evidence::Present(Some(_))) if port == declared => foreign_declared = true,
+                    Ok(Evidence::Present(Some(pid))) if port == declared => {
+                        foreign_declared = Some(pid);
+                    }
                     Ok(Evidence::Missing(_)) => owner_unverified = true,
                     _ => {}
                 }
             }
-            if foreign_declared || owner_unverified && found.is_none() {
-                if owner_unverified && !foreign_declared {
+            if found.is_none() && (foreign_declared.is_some() || owner_unverified) {
+                if owner_unverified && foreign_declared.is_none() {
                     self.event(
                         &scope.scope_id,
                         "port_ownership_unverified",
@@ -1419,13 +1489,16 @@ impl Coordinator {
                     )?;
                 }
                 self.herdr_pending_readiness(scope)?;
-                if owner_unverified && !foreign_declared {
+                if owner_unverified && foreign_declared.is_none() {
                     scope.readiness_reason = Some("port_ownership_unverified".into());
                 }
-                return Ok(if foreign_declared {
-                    EnsureResult::PortConflict
+                return Ok(if let Some(listener_pid) = foreign_declared {
+                    ReuseOutcome::PortConflict {
+                        port: declared,
+                        listener_pid,
+                    }
                 } else {
-                    EnsureResult::ReusedUnhealthy
+                    ReuseOutcome::Unhealthy
                 });
             }
             if let Some(port) = found {
@@ -1442,7 +1515,7 @@ impl Coordinator {
                 let (still_alive, _) = self.verify(&mut record)?;
                 if !still_alive {
                     *scope = record.summary;
-                    return Ok(EnsureResult::ReusedUnhealthy);
+                    return Ok(ReuseOutcome::Unhealthy);
                 }
                 if !matches!(self.ports.owner(&identity.domain, port), Ok(Evidence::Present(Some(pid))) if pid == identity.pid)
                     || self
@@ -1460,7 +1533,7 @@ impl Coordinator {
                     )?;
                     self.herdr_pending_readiness(scope)?;
                     scope.readiness_reason = Some("port_ownership_unverified".into());
-                    return Ok(EnsureResult::ReusedUnhealthy);
+                    return Ok(ReuseOutcome::Unhealthy);
                 }
                 scope.actual_port = Some(port);
                 scope.port_drifted = port != declared;
@@ -1472,16 +1545,16 @@ impl Coordinator {
                     .insert(scope.scope_id.clone(), result);
                 if result.readiness != Readiness::Pending {
                     return Ok(if result.readiness == Readiness::Unhealthy {
-                        EnsureResult::ReusedUnhealthy
+                        ReuseOutcome::Unhealthy
                     } else {
-                        EnsureResult::ReusedExisting
+                        ReuseOutcome::Existing
                     });
                 }
             } else {
                 self.herdr_pending_readiness(scope)?;
             }
             if !wait || started.elapsed() >= timeout {
-                return Ok(EnsureResult::ReusedUnhealthy);
+                return Ok(ReuseOutcome::Unhealthy);
             }
             thread::sleep(POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())));
         }
@@ -2362,26 +2435,17 @@ fn suspected_target(candidate: &ClassifiedCandidate, request: &EnsureRequest) ->
                 || candidate.candidate.name.as_deref() == Some(&request.service_name))
 }
 
-fn ensured(
-    scope: ScopeSummary,
-    result: EnsureResult,
-    started_new_process: bool,
-    readiness_pending: bool,
-) -> Response {
-    Response::Ensure(Box::new(EnsureResponse {
-        result,
-        scope,
-        started_new_process,
-        readiness_pending,
-        surface_fallback_reason: None,
-    }))
-}
-
-fn conflict(scope: ScopeSummary) -> Response {
+fn conflict(scope: ScopeSummary, request: &EnsureRequest) -> Response {
     Response::Error {
         code: ErrorCode::ServiceConflict,
         message: "同鍵服務已存活，啟動命令不相容或要求明確啟動".into(),
         existing: Some(Box::new(scope)),
+        requested: Some(Box::new(LaunchRequestSummary {
+            mode: request.mode,
+            argv_redacted: redact_argv(&request.argv),
+            cwd: redact_text(&request.cwd),
+            declared_port: request.declared_port,
+        })),
     }
 }
 

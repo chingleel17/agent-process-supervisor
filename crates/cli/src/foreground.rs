@@ -478,6 +478,7 @@ mod tests {
             started_new_process: false,
             readiness_pending: false,
             surface_fallback_reason: None,
+            port_conflict: None,
         }))
     }
 
