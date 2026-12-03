@@ -43,9 +43,11 @@
 - [x] 3.12 (M3-10) 實作 CLI `ensure`、`start`、`run` 與其選項、JSON 輸出、錯誤碼退出碼、拒絕 `--stop-on-session-end`；測試引號／中文路徑、10 秒 readiness 回 pending、無專案設定可用、OBSERVED 明示不可停止、關閉 CLI 不關服務
 - [x] 3.12a (M3-10) 實作 CLI `list`、`inspect`、`logs`（有界輸出、`--follow`、`--since`）；測試 `--all` 與 `--project` 互斥、兩專案同名服務在 `--all` 可區分且預設只顯示目前專案、inspect 顯示程序樹與 matched_by
 - [x] 3.13 實作 CLI `discover --project` 與 `surfaces`（主規格 §8 有列、原工單未明列），測試 discover 不改變候選 ownership、surfaces 在無 herdr 時顯示原因
+  - [PR #2](https://github.com/chingleel17/agent-process-supervisor/pull/2) 已合併；Windows／Linux CI 均通過。`discover_is_project_scoped_and_does_not_register_or_change_external_services` 以外部 fixture 驗證唯讀探索、跨專案隔離與後續重用，也是 3.15 的部分證據。
 - [x] 3.14 實作機密遮罩（argv、日誌、事件、錯誤），測試 `--token=` 與常見 key 樣式在 list／inspect／logs 中皆被遮罩
-- [ ] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞
-  - 已有 Windows 真實 daemon 證據：並行去重、不同專案隔離、慢啟動不阻塞（`crates/daemon/tests/ipc_daemon.rs`）。其餘案例尚未逐項核對真實 daemon 證據，POSIX 未執行。
+- [x] 3.15 (M3-11) 以 fixture 執行 L05–L08、L15 整合驗收：手動先開服務可重用、port 漂移、外部退出／PID 重用／port 接手、同鍵不同命令、身分不足、並行去重、不同專案隔離、慢啟動不阻塞
+  - `crates/daemon/tests/ipc_daemon.rs`：以真實 CLI／daemon 驗證外部服務唯讀重用與拒停、並行去重、專案隔離與慢啟動；`fixture_acceptance_*` 涵蓋宣告埠被占用及釋放後的漂移重用、外部退出／埠遭接手、PID 與舊啟動時間不符、同鍵不同命令、身分不足與不健康服務不重啟。PID 重用以隔離 registry 的舊時間戳重現，不依賴 OS 剛好重新分配 PID。
+  - Windows 完整 `sh scripts/check.sh` 通過（26 項 IPC 測試）；Linux 容器執行 `cargo test --locked -p agent-proc-daemon --test ipc_daemon fixture_acceptance -- --test-threads=1`，7 項通過、無略過。此處為本工單列出的 fixture 情境；Herdr 還原與完整跨平台矩陣仍由 6.7、8.3–8.5 追蹤。
 
 ## 4. M5 Skill 與 init（依 3.12、3.12a）
 
@@ -71,14 +73,16 @@
 ## 6. M4 Host surface 與 herdr（依 3.1、3.7；真實 herdr 依 M0）
 
 - [x] 6.1 (M4-01) 實作 `HostSurfaceProvider` 與 managed provider（委派 ProcessBackend），測試 drop／client 離線不清理程序、stoppable 由 boundary 決定
-- [ ] 6.2 (M4-02) 實作 surface 資料與 PlacementEngine（herdr unavailable stub），測試 auto 降級、`--surface herdr` 不可用回 SURFACE_UNAVAILABLE、`--surface managed` 不探測、CI 預設 managed、非 TTY 不視為 CI、不彈窗
-  - 已定案工作包：`docs/handoffs/6.2-6.3-placement-detection.md`。包含 client CI／Herdr 目標、獨立 `--herdr-session`、可選降級原因與協定相容測試。已實作並合併（Windows 與 Linux 容器通過，見工作包第 8 節）；待 macOS 驗證後勾選。
-- [ ] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
-  - 依同一工作包實作；transport 探測成功不等於 provider 可用。6.4–6.6 與 6.7 整合驗收前正式 provider 維持 unavailable，auto 使用 managed，明確 herdr 拒絕。官方文件／原生 transport／取消資源生命週期及必要驗收案例已列入工作包。已實作並接入 placement（Windows 與 Linux 容器通過，見工作包第 8 節）；待 macOS 驗證後勾選。
+- [x] 6.2 (M4-02) 實作 surface 資料與 PlacementEngine（herdr unavailable stub），測試 auto 降級、`--surface herdr` 不可用回 SURFACE_UNAVAILABLE、`--surface managed` 不探測、CI 預設 managed、非 TTY 不視為 CI、不彈窗
+  - Windows／Linux 證據見 `docs/handoffs/6.2-6.3-placement-detection.md` §8。該紀錄之後，[macOS CI（`b1eaf1a`）](https://github.com/chingleel17/agent-process-supervisor/actions/runs/44009110295/job/133791531442) 也通過 workspace 建置與測試，含 managed／CI 不探測、非 CI 非 TTY 仍探測，以及明確 Herdr 不可用時不啟動服務。此為 stub／降級路徑；實際建立 pane 時的視覺驗收見 6.7。
+- [x] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
+  - 同一 macOS CI 已通過原生 Unix socket 的分段回應、端點不存在、無回應逾時後恢復，以及 placement 的逾時／忙碌測試。Windows named pipe 與注入的權限／協定錯誤案例見同工作包 §8。真實 `herdr session list` 子程序逾時仍僅以替身驗證；探測成功不表示正式 provider 已開放。
 - [ ] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
 - [ ] 6.5 (M4-05，依 M0-S4) 接入 herdr readiness、pane 日誌讀取與 herdr discovery 來源，測試只剩 shell 判停止、不可讀 pane、讀日誌不搶焦點
 - [ ] 6.6 (M4-06) 實作失聯／重連（UNREACHABLE、server 重啟判外部 STOPPED、snapshot 校正）與 herdr 明確停止（驗身分 → Ctrl+C → grace → close 專用 pane → 複驗、pane 換工作拒絕），測試 L09、L10
 - [ ] 6.7 (M4-07) 整合驗收：Windows 原生 herdr 與無 herdr 對照組，涵蓋 placement、日誌、外部服務唯讀重用、detach／server restart、pane 換工作、手動停止
+  - 6.4–6.6 的實作與驗收修正已併入 `main`。`docs/handoffs/6.7-herdr-integration-acceptance.md` §9–10 記錄 Windows 隔離 session 的結果：workspace 選擇與 split、readiness／日誌、外部唯讀重用、冷重啟、socket 斷線重連、換工作後不誤停及明確停止均通過。正式 provider 仍未開放。
+  - 待補兩項人工驗收：使用者 attach 測試 session 後實際 detach；目視確認建立 pane 不搶焦點、不彈窗。已驗證 `focused_pane_id` 不變，不能取代目視驗收。
 
 ## 7. M6 健康檢查、停止 CLI、reconcile 與 TUI（依 5、6）
 

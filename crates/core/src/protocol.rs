@@ -72,6 +72,15 @@ pub struct EnsureRequest {
     pub readiness_timeout_ms: u64,
 }
 
+/// 同鍵衝突時顯示的本次請求；ServiceKey 由既有 scope 摘要提供。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchRequestSummary {
+    pub mode: LaunchMode,
+    pub argv_redacted: Vec<String>,
+    pub cwd: String,
+    pub declared_port: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRequest {
     /// `None` 表示同一 daemon 已知的全部專案。
@@ -298,11 +307,13 @@ pub enum Response {
     },
     Stop(Box<StopResponse>),
     ResolvePending(ResolvePendingResponse),
-    /// 業務錯誤；`existing` 供 SERVICE_CONFLICT、PORT_CONFLICT 等附上既有 scope 摘要。
+    /// 業務錯誤；SERVICE_CONFLICT 附上既有 scope 與本次請求摘要。
     Error {
         code: ErrorCode,
         message: String,
         existing: Option<Box<ScopeSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested: Option<Box<LaunchRequestSummary>>,
     },
 }
 
@@ -312,6 +323,7 @@ impl Response {
             code,
             message: message.into(),
             existing: None,
+            requested: None,
         }
     }
 }
@@ -433,6 +445,45 @@ mod tests {
         let json = serde_json::to_value(&error).unwrap();
         assert_eq!(json["kind"], "error");
         assert_eq!(json["code"], "SERVICE_CONFLICT");
+    }
+
+    #[test]
+    fn conflict_request_summary_is_backward_compatible() {
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum LegacyResponse {
+            Error {
+                code: ErrorCode,
+                message: String,
+                existing: Option<Box<ScopeSummary>>,
+            },
+        }
+
+        let legacy = json!({
+            "kind": "error", "code": "SERVICE_CONFLICT",
+            "message": "同鍵服務命令不同", "existing": null
+        });
+        let mut error: Response = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(to_value(&error).unwrap(), legacy);
+        let Response::Error { requested, .. } = &mut error else {
+            panic!("預期錯誤回應");
+        };
+        *requested = Some(Box::new(LaunchRequestSummary {
+            mode: LaunchMode::Ensure,
+            argv_redacted: vec!["preview".into()],
+            cwd: "/work".into(),
+            declared_port: Some(5173),
+        }));
+        let wire = to_value(&error).unwrap();
+        assert_eq!(wire["requested"]["argv_redacted"], json!(["preview"]));
+        assert_eq!(
+            serde_json::from_value::<Response>(wire.clone()).unwrap(),
+            error
+        );
+        assert_eq!(
+            serde_json::from_value::<LegacyResponse>(wire).unwrap(),
+            serde_json::from_value::<LegacyResponse>(legacy).unwrap()
+        );
     }
 
     #[test]

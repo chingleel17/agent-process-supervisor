@@ -64,6 +64,7 @@ impl RequestHandler for FakeHandler {
                 code: ErrorCode::ServiceConflict,
                 message: "服務已存在".into(),
                 existing: Some(Box::new(summary())),
+                requested: None,
             },
             Request::Ensure(ensure) if ensure.service_name == "降級" => {
                 Response::Ensure(Box::new(EnsureResponse {
@@ -74,6 +75,7 @@ impl RequestHandler for FakeHandler {
                     surface_fallback_reason: Some(
                         "provider_not_ready：Herdr adapter 尚未就緒".into(),
                     ),
+                    port_conflict: None,
                 }))
             }
             Request::Ensure(_) => Response::Ensure(Box::new(EnsureResponse {
@@ -82,6 +84,7 @@ impl RequestHandler for FakeHandler {
                 started_new_process: false,
                 readiness_pending: false,
                 surface_fallback_reason: None,
+                port_conflict: None,
             })),
             Request::List(request) => {
                 let mut historical = summary();

@@ -13,9 +13,9 @@ use agent_proc_core::evidence::Evidence;
 use agent_proc_core::project::{OsProjectFileSystem, ProjectResolver};
 use agent_proc_core::protocol::{
     CallerSource, DEFAULT_LOG_BYTES, DEFAULT_LOG_LINES, DEFAULT_READINESS_TIMEOUT_MS,
-    DiscoverRequest, EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, ListRequest,
-    LogSource, LogsRequest, Request, RequestHandler, ResolvePendingRequest, Response, ScopeTarget,
-    StopRequest, SurfacePreference, SurfacesRequest,
+    DiscoverRequest, EnsureRequest, HerdrTarget, InspectRequest, LaunchMode, LaunchRequestSummary,
+    ListRequest, LogSource, LogsRequest, Request, RequestHandler, ResolvePendingRequest, Response,
+    ScopeTarget, StopRequest, SurfacePreference, SurfacesRequest,
 };
 use agent_proc_core::redact::redact_text;
 use agent_proc_core::types::{ExecutionDomain, Ownership, ProcessStatus, ScopeId, ScopeSummary};
@@ -37,6 +37,7 @@ struct CliError {
     code: String,
     message: String,
     existing: Option<Box<agent_proc_core::types::ScopeSummary>>,
+    requested: Option<Box<LaunchRequestSummary>>,
 }
 
 impl CliError {
@@ -45,6 +46,7 @@ impl CliError {
             code: "INVALID_REQUEST".into(),
             message: message.into(),
             existing: None,
+            requested: None,
         }
     }
 }
@@ -62,6 +64,7 @@ impl From<io::Error> for CliError {
             code: code.into(),
             message: error.to_string(),
             existing: None,
+            requested: None,
         }
     }
 }
@@ -72,6 +75,7 @@ impl From<agent_proc_core::error::CoreError> for CliError {
             code: code_name(error.code),
             message: error.message,
             existing: None,
+            requested: None,
         }
     }
 }
@@ -569,13 +573,27 @@ fn main() {
         Err(error) => {
             let message = redact_text(&error.message);
             if json_output {
-                println!(
-                    "{}",
-                    json!({"error": {"code": error.code, "message": message,
-                    "existing": error.existing}})
-                );
+                let mut diagnostic =
+                    json!({"code": error.code, "message": message, "existing": error.existing});
+                if let Some(requested) = error.requested {
+                    diagnostic["requested"] = json!(requested);
+                }
+                println!("{}", json!({"error": diagnostic}));
             } else {
-                let _ = writeln!(io::stderr(), "agent-proc [{}]: {}", error.code, message);
+                let mut notices = io::stderr().lock();
+                let _ = writeln!(notices, "agent-proc [{}]: {}", error.code, message);
+                if let Some(requested) = &error.requested {
+                    if let Some(existing) = &error.existing {
+                        let _ =
+                            writeln!(notices, "既有服務：{}", terminal_text(&existing.scope_id.0));
+                    }
+                    let _ = writeln!(
+                        notices,
+                        "本次請求（{}）：{}",
+                        enum_name(&requested.mode),
+                        terminal_text(&requested.argv_redacted.join(" "))
+                    );
+                }
             }
             std::process::exit(1);
         }
@@ -932,12 +950,14 @@ fn unexpected_reply<T>(response: Response) -> Result<T, CliError> {
         code,
         message,
         existing,
+        requested,
     } = response
     {
         return Err(CliError {
             code: code_name(code),
             message,
             existing,
+            requested,
         });
     }
     Err(CliError::invalid("daemon 回傳非預期回應"))
@@ -1063,15 +1083,7 @@ fn render(
     list_options: ListOptions,
 ) -> Result<i32, CliError> {
     match response {
-        Response::Error {
-            code,
-            message,
-            existing,
-        } => Err(CliError {
-            code: code_name(code),
-            message,
-            existing,
-        }),
+        response @ Response::Error { .. } => unexpected_reply(response),
         Response::Ensure(result) => {
             if json_output {
                 println!("{}", serde_json::to_string(&result).expect("回應可序列化"));
@@ -1252,6 +1264,15 @@ fn write_ensure(
     )?;
     if let Some(reason) = &result.surface_fallback_reason {
         writeln!(output, "落點降級：{reason}")?;
+    }
+    if let Some(evidence) = &result.port_conflict {
+        writeln!(
+            output,
+            "占用證據：{} 埠 {}，監聽 PID {}",
+            terminal_text(&evidence.execution_domain.0),
+            evidence.port,
+            evidence.listener_pid
+        )?;
     }
     output.flush()
 }

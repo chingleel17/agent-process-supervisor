@@ -106,6 +106,7 @@ fn ensure_json_has_snake_case_fields_and_uppercase_values() {
         started_new_process: false,
         readiness_pending: false,
         surface_fallback_reason: None,
+        port_conflict: None,
     };
     let value = to_value(&response).unwrap();
     assert_eq!(value["result"], "REUSED_EXISTING");
@@ -154,19 +155,36 @@ fn ensure_response_fields_are_backward_compatible() {
         started_new_process: false,
         readiness_pending: false,
         surface_fallback_reason: None,
+        port_conflict: None,
     };
     let legacy = to_value(&response).unwrap();
     assert!(legacy.get("surface_fallback_reason").is_none());
+    assert!(legacy.get("port_conflict").is_none());
     let parsed: EnsureResponse = serde_json::from_value(legacy).unwrap();
     assert_eq!(parsed, response);
     assert_eq!(parsed.surface_fallback_reason, None);
+    assert_eq!(parsed.port_conflict, None);
 
     let mut updated = response;
     updated.surface_fallback_reason = Some("provider_not_ready".into());
+    updated.result = EnsureResult::PortConflict;
+    updated.port_conflict = Some(PortConflictEvidence {
+        execution_domain: updated.scope.service_key.domain.clone(),
+        port: 5173,
+        listener_pid: 42,
+    });
     let wire = to_value(&updated).unwrap();
     assert_eq!(wire["surface_fallback_reason"], "provider_not_ready");
+    assert_eq!(
+        wire["port_conflict"],
+        json!({"execution_domain": "native", "port": 5173, "listener_pid": 42})
+    );
+    assert_eq!(
+        serde_json::from_value::<EnsureResponse>(wire.clone()).unwrap(),
+        updated
+    );
     let old: LegacyEnsureResponse = serde_json::from_value(wire).unwrap();
-    assert_eq!(old.result, EnsureResult::ReusedExisting);
+    assert_eq!(old.result, EnsureResult::PortConflict);
     assert_eq!(old.scope, updated.scope);
     assert!(!old.started_new_process);
     assert!(!old.readiness_pending);

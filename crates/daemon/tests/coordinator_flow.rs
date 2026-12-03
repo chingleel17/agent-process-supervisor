@@ -2539,10 +2539,15 @@ fn port_conflict_unhealthy_pending_and_identity_priority() {
     let port = listener.local_addr().unwrap().port();
     request.declared_port = Some(port);
     fixture.ports.0.lock().unwrap().insert(port, 99);
-    assert_eq!(
-        result(fixture.ensure(request.clone())).result,
-        EnsureResult::PortConflict
-    );
+    let blocked = result(fixture.ensure(request.clone()));
+    assert_eq!(blocked.result, EnsureResult::PortConflict);
+    let evidence = blocked.port_conflict.unwrap();
+    assert_eq!(evidence.listener_pid, 99);
+    assert_eq!(evidence.port, port);
+    assert_eq!(evidence.execution_domain, request.domain);
+    assert!(!blocked.started_new_process);
+    assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 0);
+    assert!(fixture.registry.list(None).unwrap().is_empty());
     fixture.ports.0.lock().unwrap().remove(&port);
     std::mem::drop(listener);
     let first = result(fixture.ensure(request.clone()));
@@ -2559,11 +2564,13 @@ fn port_conflict_unhealthy_pending_and_identity_priority() {
     let reused = result(fixture.ensure(request.clone()));
     assert_eq!(reused.result, EnsureResult::ReusedUnhealthy);
     assert_eq!(reused.scope.readiness, Readiness::Unhealthy);
-    fixture.ports.0.lock().unwrap().insert(port, 99);
-    assert_eq!(
-        result(fixture.ensure(request)).result,
-        EnsureResult::PortConflict
-    );
+    assert!(reused.port_conflict.is_none());
+    fixture.ports.0.lock().unwrap().insert(port, 100);
+    let blocked = result(fixture.ensure(request));
+    assert_eq!(blocked.result, EnsureResult::PortConflict);
+    assert_eq!(blocked.scope.scope_id, first.scope.scope_id);
+    assert_eq!(blocked.port_conflict.unwrap().listener_pid, 100);
+    assert!(!blocked.started_new_process);
     assert_eq!(fixture.backend.spawns.load(Ordering::SeqCst), 1);
 }
 
