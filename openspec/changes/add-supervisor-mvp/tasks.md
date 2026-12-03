@@ -85,25 +85,24 @@
   - 6.4–6.6 的實作與驗收修正已併入 `main`。`docs/handoffs/6.7-herdr-integration-acceptance.md` §9–10 記錄 Windows 隔離 session 的結果：workspace 選擇與 split、readiness／日誌、外部唯讀重用、冷重啟、socket 斷線重連、換工作後不誤停及明確停止均通過。正式 provider 仍未開放。
   - 待補兩項人工驗收：使用者 attach 測試 session 後實際 detach；目視確認建立 pane 不搶焦點、不彈窗。已驗證 `focused_pane_id` 不變，不能取代目視驗收。
 
-## 7. M6 健康檢查、停止 CLI、reconcile 與 TUI（依 5、6）
+## 7. M6 健康檢查、停止 CLI、reconcile（依 5、6）
 
 - [ ] 7.1 (M6-01) 實作背景健康監看（預設 15 秒、可設 0、異常深度驗證、按需 refresh）與 owner 狀態更新（無事件為 UNKNOWN、不續約），測試 L01、L14
 - [x] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
   - IPC 協定升至 2，stop 回傳 preview／cleanup／error；Skill 範例合約測試包含預覽與正式停止，CLI／TUI 稽核來源不作為授權依據。新版 CLI 的 `daemon status|stop` 可辨識並停止協定 1 的舊 daemon，業務命令不降級送出。
 - [ ] 7.3 (M6-03) 實作 daemon 啟動 reconcile 與 `doctor`（唯讀診斷、疑似殘留提示、日誌容量提示），測試 L03、L10、重開機與跨 domain 相同 PID 不誤殺、doctor 不終止程序
-- [ ] 7.4 (M6-04) 實作最小 TUI（ratatui；列表、詳情／日誌、目前／全部專案切換、refresh、inspect、logs、停止確認綁定 scope_id、OBSERVED 停用），測試 L13、L16 與刷新重排不改變停止目標、關閉 TUI 服務保留
-- [ ] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、tui、daemon），驗證與 `--help` 輸出一致
+- [ ] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、daemon），驗證與 `--help` 輸出一致
 
 ## 8. MVP 整體驗收（M6-05、M5-06）
 
 - [ ] 8.1 (M5-06) 真實 OpenCode／Claude Code 分別載入全域與專案 Skill，記錄同名來源的實際載入結果；全域安裝一次後在兩個未 init 專案經 Skill 執行 list／ensure／logs，驗證共用同一 daemon 且 project／cwd／scope 不串錯（L11、L12）
-- [ ] 8.2 (M6-05) 端到端流程：手動先開服務 → ensure 唯讀重用 → 任務結束不影響服務；Agent／TUI 關閉 → 服務保留 → daemon 重啟 reconcile → 使用者明確停止
+- [ ] 8.2 (M6-05) 端到端流程：手動先開服務 → ensure 唯讀重用 → 任務結束不影響服務；Agent／CLI 關閉 → 服務保留 → daemon 重啟 reconcile → 使用者明確停止
 - [ ] 8.3 (M6-05) herdr 可用／不可用對照、socket 斷線與 server 重啟分別處置；多 Agent／多專案並行去重、同鍵不同命令、身分不足、PID／port 重用負面案例
-- [ ] 8.4 macOS 與 Linux 基本功能驗收：daemon 單一實例與 IPC 權限、managed ensure 去重、list／inspect／logs、client 與 daemon 結束後服務保留、明確停止、daemon 重啟 reconcile、init、TUI（macOS Terminal／iTerm2、常見 Linux 終端機），並確認 herdr 降級為 managed、doctor 列出平台限制；結果記錄於 `docs/platform-matrix.md`
-- [ ] 8.5 (M6-05) 在 Windows 執行 L01–L16 完整驗收並確認無已知 P0／P1、CLI help／Skill／JSON schema 一致、平台限制與證據完整、測試 fixture 無殘留
+- [ ] 8.4 macOS 與 Linux 基本功能驗收：daemon 單一實例與 IPC 權限、managed ensure 去重、list／inspect／logs、client 與 daemon 結束後服務保留、明確停止、daemon 重啟 reconcile、init，並確認 herdr 降級為 managed、doctor 列出平台限制；結果記錄於 `docs/platform-matrix.md`
+- [ ] 8.5 (M6-05) 在 Windows 執行 L01–L12、L14–L16 的核心驗收並確認無已知 P0／P1、CLI help／Skill／JSON schema 一致、平台限制與證據完整、測試 fixture 無殘留
 
 ## Workflow follow-up
 
-- 完成審查後以 `openspec-archive-change` 封存本變更，並確認 `openspec/specs/` 產生 12 個 capability。
+- 完成審查後以 `openspec-archive-change` 封存本變更，並確認 `openspec/specs/` 產生 11 個 capability。
 - 第二階段（M7 MCP、M8 discovery／WSL）與第三階段（M9 Web UI）另立 change。
 - macOS／Linux 完整 L01–L16 驗收與 herdr POSIX shell 支援，於下一版另立 change。

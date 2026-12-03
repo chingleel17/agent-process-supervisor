@@ -11,14 +11,13 @@ Agent 常啟動 Vite、API、watcher 等服務，造成重複啟動、port 衝�
 - 新增最小 discovery 與身分驗證：PID + start time + argv 等程序身分，外部服務以 OBSERVED 唯讀重用，證據不足列為 SUSPECTED。
 - 新增 ownership（MANAGED／DESCENDANT／OBSERVED／SUSPECTED）與 process／owner／surface 三類狀態分離；Agent 結束、逾時、不健康、疑似殘留皆不觸發停止。
 - 新增平台 boundary：Windows 具名 Job Object（不設 kill-on-close）、POSIX 獨立 session／process group（Linux 可用時採 cgroup v2）；服務日誌直接寫入每次啟動獨立的檔案。
-- 平台範圍：Windows 為 MVP 驗收基準（L01–L16 必過）；macOS／Linux 提供基本功能並如實標示限制，herdr 在這兩個平台降級為 managed；完整跨平台驗收列入下一版。
+- 平台範圍：Windows 為 MVP 驗收基準（L01–L12、L14–L16 的核心部分必過）；macOS／Linux 提供基本功能並如實標示限制，herdr 在這兩個平台降級為 managed；完整跨平台驗收列入下一版。
 - 新增單一 scope 明確停止（含 `--dry-run`），停止前重新核對身分與 boundary，冪等並回報 cleanup 結果。
 - 新增 host surface：managed 背景程序與 herdr 新 pane（可用時），`auto` 有界偵測並降級。
-- 新增 CLI：`ensure`、`start`、`run`、`list`、`inspect`、`logs`、`stop`、`discover`、`doctor`、`surfaces`、`daemon`、`tui`、`init`，非串流／非互動命令提供 `--json`，所有命令使用統一錯誤碼。
+- 新增 CLI：`ensure`、`start`、`run`、`list`、`inspect`、`logs`、`stop`、`discover`、`doctor`、`surfaces`、`daemon`、`init`，非串流／非互動命令提供 `--json`，所有命令使用統一錯誤碼。
 - 新增 `init`：使用者全域（推薦）或明確專案範圍，為 `opencode`、`claudecode`、`agents` 安裝同一份通用 `agent-proc` Skill，具 manifest、冪等、衝突保護與 dry-run。
 - 新增 SQLite registry、背景健康檢查、daemon 重啟 reconcile、機密遮罩與破壞性操作稽核紀錄。
-- 新增最小 TUI：列表、詳情／日誌、目前專案／全部專案切換、單一服務停止。
-- 本變更不包含：MCP（M7）、WSL runner 與完整 discovery（M8）、Web UI／HTTP gateway（M9）、Hook、桌面 GUI、自動重啟、自動回收、stop-session、批次停止、session 使用追蹤、adopt／attach、遠端管理、專案服務設定檔。
+- 本變更不包含：獨立終端介面（`add-supervisor-tui`）、herdr-app mod（`add-herdr-app-service-mod`）、MCP（M7）、WSL runner 與完整 discovery（M8）、Web UI／HTTP gateway（M9）、Hook、桌面 GUI、自動重啟、自動回收、stop-session、批次停止、session 使用追蹤、adopt／attach、遠端管理、專案服務設定檔。
 
 ## Capabilities
 
@@ -35,7 +34,6 @@ Agent 常啟動 Vite、API、watcher 等服務，造成重複啟動、port 衝�
 - `service-registry`: SQLite registry、migration、健康檢查、reconcile、機密遮罩與統一錯誤碼集合。
 - `cli-interface`: CLI 命令集、各命令選項、JSON 輸出與 doctor／surfaces／discover 診斷命令。
 - `skill-installation`: `init` 安裝範圍、平台路徑、manifest、冪等與衝突處理，以及通用 Skill 的內容契約。
-- `supervisor-tui`: 最小 TUI 的列表、詳情／日誌、範圍切換與單一服務停止。
 
 ### Modified Capabilities
 
@@ -43,7 +41,7 @@ Agent 常啟動 Vite、API、watcher 等服務，造成重複啟動、port 衝�
 
 ## Impact
 
-- 全新 Rust 專案（workspace、daemon、CLI、TUI binary），目前 repo 尚無程式碼；既有的 `package.json`（devloop-supervisor）與 `devloop.config.json` 不屬於本產品，本變更不修改。
+- 全新 Rust 專案（workspace、daemon、CLI），目前 repo 尚無程式碼；既有的 `package.json`（devloop-supervisor）與 `devloop.config.json` 不屬於本產品，本變更不修改。
 - 新增使用者層級 state 目錄（registry、日誌、全域 install manifest）與 daemon IPC 端點。
 - 外部整合：herdr socket API（選用）、OpenCode／Claude Code／agents Skill 目錄。
 - 平台相依：Windows Job Object API；Linux process group、cgroup v2、`/proc`、systemd-logind；macOS process group、libproc。

@@ -5,7 +5,7 @@
 repo 目前沒有任何產品程式碼，只有主規格 `agent-process-supervisor-project-spec.md` v1.5 與三份工單（`m0-m3-tasks.md`、`m4-m5-tasks.md`、`m2-m6-tasks.md`）。根目錄的 `package.json`（devloop-supervisor）與 `devloop.config.json` 是既有的示範工具，與本產品無關，本變更不碰。動機見 proposal.md - Why；行為契約見各 `specs/*/spec.md`。
 
 主要約束：
-- Windows 11 為 MVP 驗收基準（L01–L16 必過）；macOS／Linux 提供基本功能並通過主規格 §14 的基本功能驗收，完整驗收與 herdr 支援列入下一版；WSL runner 屬第二階段。
+- Windows 11 為 MVP 驗收基準（L01–L12、L14–L16 的核心部分必過）；macOS／Linux 提供基本功能並通過主規格 §14 的基本功能驗收，完整驗收與 herdr 支援列入下一版；WSL runner 屬第二階段。
 - 技術方向已定為 Rust + Tokio、單一本機 daemon、SQLite。
 - 高風險假設（Windows Job 保留／重連、herdr pane 行為）尚未實測，必須先以 M0 spike 驗證。
 
@@ -24,7 +24,7 @@ repo 目前沒有任何產品程式碼，只有主規格 `agent-process-supervis
 ## Decisions
 
 ### D1. Cargo workspace 分層
-建議分為 `core`（型別、ServiceKey、錯誤碼、trait：`Registry`、`ProcessObserver`、`ProcessBackend`、`HostSurfaceProvider`）、`registry-sqlite`、`platform-windows`、`platform-posix`、`surface-herdr`、`daemon`、`cli`（含 TUI 子命令）、`fixture`（測試用程序）。
+建議分為 `core`（型別、ServiceKey、錯誤碼、trait：`Registry`、`ProcessObserver`、`ProcessBackend`、`HostSurfaceProvider`）、`registry-sqlite`、`platform-windows`、`platform-posix`、`surface-herdr`、`daemon`、`cli`、`fixture`（測試用程序）。
 - 理由：M2（平台）、M4（surface）、M5（init）只依賴 core 契約，可並行；core 不依賴任何平台 crate。
 - 替代方案：單一 crate 以 module 區分。拒絕原因：平台條件編譯與測試 fixture 容易互相污染，也較難強制「M2 不依賴 M4」。
 
@@ -93,18 +93,18 @@ herdr spike 結論（`docs/spikes/m0-s1.md`～`m0-s6.md`，實測版本 0.9.4-pr
 ### D12. init
 Skill 模板以 `include_str!` 內嵌，渲染只注入模板版本；平台 adapter 回傳全域／專案的目標路徑。寫入採同目錄 temp 檔 + rename，manifest 最後寫入。路徑逃逸檢查：canonicalize 目標根與目標檔父目錄，確認前綴關係，並拒絕 reparse point／symlink 指向根外。
 
-### D13. TUI
-以 `ratatui` + `crossterm` 實作（跨平台、可於 herdr pane 運行），只透過 daemon client API 讀寫。停止確認畫面保存 scope_id 快照，送出時以該 scope_id 呼叫 stop。
+### D13. 獨立介面變更
+終端介面及其停止確認移至 `add-supervisor-tui`；herdr-app 唯讀面板由 `add-herdr-app-service-mod` 另行交付。兩者均不阻擋 MVP。
 
 ### D14. 以名稱停止的解析範圍
 `stop <name>` 的 project 依 `project-resolution` 的解析順序（明確 `--project` → Git worktree root → cwd）決定，domain 預設為目前執行域；在該範圍內必須唯一解析，否則回 INVALID_REQUEST。此為依主規格 §4.4 與 §6.1 推導的假設。
 
 ### D15. 第三方套件為未查證建議
-D3 的長度前綴 JSON、D10 的 `rusqlite`／`sqlx`、D13 的 `ratatui`／`crossterm`、D6 的 `sysinfo` 皆為建議，尚未依目前版本文件查證；開工時先查證相容性與 Windows 支援再決定。
+D3 的長度前綴 JSON、D10 的 `rusqlite`／`sqlx`、D6 的 `sysinfo` 皆為建議，尚未依目前版本文件查證；開工時先查證相容性與 Windows 支援再決定。
 
 ### D16. 測試策略
 - 單元測試：ServiceKey、argv 正規化（表格案例）、狀態轉移、init 路徑邏輯，放在各 crate。
-- 功能測試：以 `fixture` binary（可設 port、漂移、慢啟動、不健康、定時退出、多層後代、root 先退、忽略 SIGTERM、特殊 argv）啟動真實程序，驗證 L01–L16；放在獨立的 integration test 目錄。
+- 功能測試：以 `fixture` binary（可設 port、漂移、慢啟動、不健康、定時退出、多層後代、root 先退、忽略 SIGTERM、特殊 argv）啟動真實程序，驗證 L01–L12、L14–L16 的核心部分；放在獨立的 integration test 目錄。
 - 每個測試明確回收自己建立的 fixture；回收行為屬測試，不屬產品政策。
 - 平台限定測試以 `cfg` 區分，Windows 為必過。
 
