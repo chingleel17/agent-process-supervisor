@@ -609,6 +609,9 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             );
             println!("唯讀診斷：discover --project <path> [--json]；surfaces [--json]");
             println!(
+                "日誌保留：daemon 啟動時同時設定 AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS 與 AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES（正整數），才啟用已停止日誌清除；AGENT_PROC_LOG_WARN_BYTES 只控制 list 提示（預設 100 MiB）。"
+            );
+            println!(
                 "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list [--project <path> | --all] [--history] [--refresh] [--json]；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
             Ok(0)
@@ -1375,6 +1378,16 @@ fn list_table(scopes: &[ScopeSummary], all: bool) {
         }
         println!("{line}");
     }
+    for scope in scopes {
+        if let Some(warning) = scope.log_size_warning {
+            println!(
+                "注意：{} 執行中的日誌為 {} bytes，已超過提示門檻 {} bytes。",
+                terminal_text(&scope.scope_id.0),
+                warning.size_bytes,
+                warning.threshold_bytes,
+            );
+        }
+    }
 }
 
 fn summary(scope: &agent_proc_core::types::ScopeSummary) {
@@ -1448,6 +1461,7 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
     match command {
         "run" => {
             agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
+            agent_proc_daemon::platform::validate_log_retention_from_env()?;
             let state_dir = endpoint.state_dir.clone();
             match Listener::bind(endpoint)? {
                 BindResult::Acquired(listener) => listener.run(daemon_handler(&state_dir))?,
@@ -1560,6 +1574,8 @@ fn start(endpoint: &Endpoint) -> io::Result<u32> {
     if let Some(pid) = initial {
         return Ok(pid);
     }
+    agent_proc_daemon::platform::validate_log_retention_from_env()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))?;
     let executable = std::env::current_exe()?;
     #[cfg(windows)]
     return start_windows(endpoint, &executable);

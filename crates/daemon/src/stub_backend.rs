@@ -123,6 +123,7 @@ impl ProcessBackend for StubBackend {
             identity,
             boundary,
             boundary_quality: BoundaryQuality::Unverified,
+            log_file_id: None,
         })
     }
 

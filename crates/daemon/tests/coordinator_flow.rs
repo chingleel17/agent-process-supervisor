@@ -374,6 +374,7 @@ impl ProcessBackend for FakeBackend {
         let verified = self.verified.load(Ordering::SeqCst);
         Ok(SpawnedProcess {
             identity,
+            log_file_id: None,
             boundary: if verified {
                 BoundaryReference::WindowsJob {
                     name: format!("test-{pid}"),

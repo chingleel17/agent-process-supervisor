@@ -43,6 +43,8 @@ use agent_proc_surface_herdr::{
     WorkspaceIssue,
 };
 
+#[path = "log_retention.rs"]
+pub(crate) mod log_retention;
 #[path = "stop.rs"]
 mod stop;
 
@@ -92,6 +94,7 @@ pub struct Coordinator {
     ids: Arc<dyn ScopeIdGenerator>,
     placement: PlacementEngine,
     log_root: PathBuf,
+    log_retention: Option<log_retention::LogRetention>,
     locks: Mutex<HashMap<ServiceKey, Weak<Mutex<()>>>>,
     readiness: Mutex<HashMap<ScopeId, ReadinessResult>>,
     matched: Mutex<HashMap<ScopeId, Vec<MatchCriterion>>>,
@@ -194,6 +197,7 @@ impl Coordinator {
             ids,
             placement: PlacementEngine::default(),
             log_root,
+            log_retention: None,
             locks: Mutex::new(HashMap::new()),
             readiness: Mutex::new(HashMap::new()),
             matched: Mutex::new(HashMap::new()),
@@ -216,6 +220,11 @@ impl Coordinator {
 
     pub fn with_reconcile_interval(mut self, seconds: u64) -> Self {
         self.reconcile_interval = seconds;
+        self
+    }
+
+    pub(crate) fn with_log_retention(mut self, policy: log_retention::LogRetention) -> Self {
+        self.log_retention = Some(policy);
         self
     }
 
@@ -459,6 +468,7 @@ impl Coordinator {
             argv_redacted: redact_argv(&request.argv),
             cwd: request.cwd.clone(),
             log_path: None,
+            log_file_id: None,
             root_pid: Some(identity.pid),
             surface: surface(BoundaryQuality::Unverified),
         };
@@ -619,15 +629,19 @@ impl Coordinator {
         }
         .into();
         let log_path = if placement.kind == SurfaceKind::Managed {
-            let directory = self.log_root.join(&scope.scope_id.0);
-            fs::create_dir_all(&directory).map_err(io_error)?;
-            directory
-                .join(format!(
+            let path = if self.log_retention.is_some() {
+                log_retention::allocate(&self.log_root, &scope.scope_id.0).map_err(io_error)?
+            } else {
+                let directory = self.log_root.join(&scope.scope_id.0);
+                fs::create_dir_all(&directory).map_err(io_error)?;
+                directory.join(format!(
                     "{}.log",
                     self.clock.now().replace(['/', ':', '\\'], "-")
                 ))
-                .to_string_lossy()
-                .into_owned()
+            };
+            path.to_str()
+                .ok_or_else(|| error(ErrorCode::StartFailed, "日誌路徑不是 UTF-8"))?
+                .to_owned()
         } else {
             String::new()
         };
@@ -655,6 +669,7 @@ impl Coordinator {
                             scope_id: scope.scope_id.0.clone(),
                         },
                         boundary_quality: BoundaryQuality::Degraded,
+                        log_file_id: None,
                     },
                     surface: self.herdr_reference(request, &location),
                 })
@@ -689,6 +704,7 @@ impl Coordinator {
             scope_id: scope.scope_id.clone(),
             argv_redacted: redact_argv(&request.argv),
             cwd: request.cwd.clone(),
+            log_file_id: process.log_file_id,
             log_path: (placement.kind == SurfaceKind::Managed).then_some(log_path),
             root_pid: Some(process.identity.pid),
             surface: reference,
@@ -1606,6 +1622,7 @@ impl Coordinator {
                 None
             },
             last_verified: None,
+            log_size_warning: None,
         }
     }
 
@@ -1850,6 +1867,9 @@ impl Coordinator {
                     *scope = record.summary;
                 }
             }
+        }
+        for scope in &mut scopes {
+            scope.log_size_warning = self.log_warning(scope);
         }
         Ok(Response::List { scopes })
     }
@@ -2289,6 +2309,7 @@ fn reserve_herdr_stage(
             argv_redacted: redact_argv(&request.argv),
             cwd: request.cwd.clone(),
             log_path: None,
+            log_file_id: None,
             root_pid: None,
             surface: surface.clone(),
         },
@@ -2303,7 +2324,11 @@ fn reserve_herdr_stage(
 
 impl RequestHandler for Coordinator {
     fn start_background(self: Arc<Self>) {
-        if self.reconcile_interval == 0 {
+        let cleanup = self
+            .log_retention
+            .as_ref()
+            .is_some_and(log_retention::LogRetention::cleanup_enabled);
+        if self.reconcile_interval == 0 && !cleanup {
             return;
         }
         let mut background = self
@@ -2316,14 +2341,34 @@ impl RequestHandler for Coordinator {
         let (wake, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let seconds = self.reconcile_interval;
+        let reconcile =
+            (self.reconcile_interval != 0).then(|| Duration::from_secs(self.reconcile_interval));
         let coordinator = Arc::clone(&self);
         let handle = thread::spawn(move || {
-            while !worker_cancel.load(Ordering::Acquire)
-                && receiver.recv_timeout(Duration::from_secs(seconds))
-                    == Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                let _ = coordinator.reconcile_known_while(|| worker_cancel.load(Ordering::Acquire));
+            let cancelled = || worker_cancel.load(Ordering::Acquire);
+            let mut next_sweep = cleanup.then(Instant::now);
+            let mut next_reconcile = reconcile.map(|interval| Instant::now() + interval);
+            while !cancelled() {
+                let now = Instant::now();
+                if next_sweep.is_some_and(|due| due <= now) {
+                    coordinator.prune_logs(cancelled);
+                    next_sweep = Some(Instant::now() + log_retention::SWEEP_INTERVAL);
+                }
+                if let Some(interval) = reconcile
+                    && next_reconcile.is_some_and(|due| due <= now)
+                    && !cancelled()
+                {
+                    let _ = coordinator.reconcile_known_while(cancelled);
+                    next_reconcile = Some(Instant::now() + interval);
+                }
+                let Some(next) = next_sweep.into_iter().chain(next_reconcile).min() else {
+                    break;
+                };
+                if receiver.recv_timeout(next.saturating_duration_since(Instant::now()))
+                    != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
             }
         });
         *background = Some(BackgroundWorker {

@@ -58,27 +58,31 @@ impl StatePaths {
         private_directory(&self.root)?;
         private_directory(&self.root.join("logs"))?;
         private_directory(&directory)?;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let timestamp = u64::try_from(timestamp).map_err(io::Error::other)?;
-        // 以 compare_exchange 迴圈取得嚴格遞增的序號；不使用新舊版 Rust 命名不同的 fetch_update。
-        let mut previous = NEXT_LOG.load(Ordering::Relaxed);
-        let next = loop {
-            let candidate = timestamp.max(previous.saturating_add(1));
-            match NEXT_LOG.compare_exchange_weak(
-                previous,
-                candidate,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break candidate,
-                Err(current) => previous = current,
-            }
-        };
-        Ok(directory.join(format!("{next}.log")))
+        next_log_path(&directory)
     }
+}
+
+pub(crate) fn next_log_path(directory: &Path) -> io::Result<PathBuf> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let timestamp = u64::try_from(timestamp).map_err(io::Error::other)?;
+    // 以 compare_exchange 迴圈取得嚴格遞增的序號；不使用新舊版 Rust 命名不同的 fetch_update。
+    let mut previous = NEXT_LOG.load(Ordering::Relaxed);
+    let next = loop {
+        let candidate = timestamp.max(previous.saturating_add(1));
+        match NEXT_LOG.compare_exchange_weak(
+            previous,
+            candidate,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break candidate,
+            Err(current) => previous = current,
+        }
+    };
+    Ok(directory.join(format!("{next}.log")))
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -425,12 +429,28 @@ pub fn build_handler(
 ) -> Result<std::sync::Arc<dyn agent_proc_core::protocol::RequestHandler>, CoreError> {
     use agent_proc_core::Registry;
     use std::sync::Arc;
+    let retention = crate::coordinator::log_retention::LogRetention::from_env()?;
     let paths = StatePaths::new(state_root);
     let registry = Arc::new(open_registry(&paths)?);
     // 接受 IPC 前先驗證所有未結案 gate 可從 SQLite 重建；每次同鍵請求仍重新查詢。
     registry.pending_keys()?;
-    let logs = state_root.join("logs");
-    private_directory(&logs).map_err(platform_error)?;
+    // macOS 的系統暫存路徑常用 /var 或 /tmp 的固定系統別名；其餘路徑仍逐層拒絕連結。
+    #[cfg(target_os = "macos")]
+    let log_state = [("/var", "/private/var"), ("/tmp", "/private/tmp")]
+        .iter()
+        .find_map(|(alias, physical)| {
+            state_root
+                .strip_prefix(alias)
+                .ok()
+                .filter(|_| {
+                    fs::read_link(alias).is_ok_and(|target| target == Path::new(&physical[1..]))
+                })
+                .map(|rest| Path::new(physical).join(rest))
+        })
+        .unwrap_or_else(|| state_root.to_owned());
+    #[cfg(not(target_os = "macos"))]
+    let log_state = state_root;
+    let logs = log_state.join("logs");
     let backend = default_backend(BackendConfig {
         grace: DEFAULT_GRACE,
         holder_executable: Some(executable),
@@ -460,8 +480,14 @@ pub fn build_handler(
             Arc::new(SystemScopeIds::default()),
         )
         .with_placement(crate::placement::PlacementEngine::new(herdr))
+        .with_log_retention(retention)
         .with_reconcile_interval(crate::coordinator::reconcile_interval_from_env()?),
     ))
+}
+
+/// 啟動前檢查日誌政策，讓按需啟動的 client 也能顯示設定錯誤。
+pub fn validate_log_retention_from_env() -> Result<(), CoreError> {
+    crate::coordinator::log_retention::LogRetention::from_env().map(|_| ())
 }
 
 #[cfg(feature = "herdr-acceptance")]

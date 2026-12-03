@@ -119,6 +119,8 @@ managed 服務的 stdout／stderr SHALL 直接寫入受限權限、每次啟動�
 ### Requirement: 日誌保留政策
 系統 SHALL 只對已停止服務的舊日誌依容量與天數輪替或清除；執行中服務的日誌超過門檻時 MUST 只提示，不得截斷或輪替，也不宣稱有硬性容量上限。
 
+執行中的本機 managed 日誌預設在單檔超過 100 MiB 時提示；可用 `AGENT_PROC_LOG_WARN_BYTES` 調整門檻。自動清理預設關閉。只有在 daemon 啟動時同時設定正整數 `AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS` 與 `AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES` 才啟用。只計入已確認停止且可核對檔案身分的本機 managed 日誌；先依最後修改時間清除超齡檔案，再由舊到新清除，直到符合總容量預算。
+
 #### Scenario: 執行中日誌過大
 - **WHEN** 執行中服務的日誌超過容量門檻
 - **THEN** list／doctor 顯示提示，日誌檔不被輪替

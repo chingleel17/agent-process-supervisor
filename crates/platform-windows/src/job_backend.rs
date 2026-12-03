@@ -2,8 +2,9 @@
 
 use std::ffi::{OsStr, c_void};
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{MaybeUninit, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,8 +28,10 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::JobObjects::{
@@ -48,6 +51,47 @@ use windows_sys::Win32::System::Threading::{
 use crate::command_resolution;
 use crate::observer::WindowsObserver;
 use crate::{herdr_tree, system};
+
+/// 以原生控制代碼取得不受路徑改名影響的檔案身分。
+pub fn log_file_identity(file: &std::fs::File) -> io::Result<String> {
+    log_handle_identity(file.as_raw_handle())
+}
+
+fn log_handle_identity(handle: HANDLE) -> io::Result<String> {
+    let mut basic = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: 在成功時 API 完整初始化輸出結構。
+    if unsafe { GetFileInformationByHandle(handle, basic.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let basic = unsafe { basic.assume_init() };
+    if basic.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || basic.nNumberOfLinks != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "日誌是連結或重新解析點",
+        ));
+    }
+    let mut id = MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: 資料指標及大小符合 FileIdInfo；成功時完整初始化結構。
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            id.as_mut_ptr().cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let id = unsafe { id.assume_init() };
+    Ok(format!(
+        "win:{}:{:032x}:{}:{}",
+        id.VolumeSerialNumber,
+        u128::from_le_bytes(id.FileId.Identifier),
+        basic.ftCreationTime.dwHighDateTime,
+        basic.ftCreationTime.dwLowDateTime,
+    ))
+}
 use agent_proc_core::evidence::MissingReason;
 
 const JOB_ACCESS: u32 = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
@@ -605,7 +649,7 @@ impl WindowsJobBackend {
         }
         let log = open_file(
             Path::new(&request.log_path),
-            FILE_APPEND_DATA,
+            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
             CREATE_NEW,
             Some(&descriptor),
         )
@@ -613,6 +657,7 @@ impl WindowsJobBackend {
             unsafe { TerminateJobObject(job.0, 1) };
             failure(ErrorCode::StartFailed, "建立受限日誌失敗", e)
         })?;
+        let log_file_id = log_handle_identity(log.0).ok();
         let exe = &prepared.application;
         let args = &request.argv[1..];
         let root = start_process(
@@ -667,6 +712,7 @@ impl WindowsJobBackend {
                 start_time,
             },
             boundary: BoundaryReference::WindowsJob { name },
+            log_file_id,
             boundary_quality: if degraded {
                 BoundaryQuality::Unverified
             } else {

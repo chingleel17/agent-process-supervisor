@@ -67,7 +67,8 @@
 - [x] 5.2b (M2-02，依 2.8) 實作 macOS 專屬部分：libproc 取得 cwd／argv／listener PID、boundary 品質標示、Unix socket 路徑長度處理，在 macOS CI 測試欄位不可讀時保守降級
 - [x] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
   - 已通過 Windows 真實程序樹停止、其他專案同名服務保留、預覽與重複停止；PID 重用、控制權失效、存活證據缺失及部分清理以注入測試覆蓋。Windows 正常退出（持有程序結束證明）與持有程序失效但服務仍活（維持 UNKNOWN）已以真實 Job 測試；重開機以 registry 開機識別清除舊 reference。POSIX `validate_stop` 錯誤碼與群組清空後 PID 重用的修正尚未在 POSIX 環境編譯或執行，實機驗收仍由 8.4 追蹤。
-- [ ] 5.4 實作執行中日誌容量提示與已停止服務日誌輪替，測試執行中檔案不被輪替、舊檔依容量與天數清除
+- [x] 5.4 實作執行中日誌容量提示與已停止服務日誌輪替，測試執行中檔案不被輪替、舊檔依容量與天數清除
+  - Windows 與 Linux 的 `production_log_retention_warns_and_prunes_only_owned_stopped_files` 已通過。`list` 提供容量提示；`doctor` 的顯示由 7.3 追蹤。門檻與清理啟用條件見 `specs/process-boundary/spec.md` 的「日誌保留政策」。
 - [ ] 5.5 (M2-04) 執行平台矩陣：單程序、多層後代、shell wrapper、root 先退、拒絕優雅停止、PID 重用、daemon 正常／異常退出、重連與失去控制；Windows 必過 L02–L05；macOS／Linux 必過主規格 §14 的基本功能項目，其餘結果與限制記錄於 `docs/platform-matrix.md`
 
 ## 6. M4 Host surface 與 herdr（依 3.1、3.7；真實 herdr 依 M0）

@@ -16,6 +16,7 @@ agent-proc-surface-herdr = { version = "0.1.0", path = "../surface-herdr" }
 
 [target."cfg(unix)".dependencies]
 agent-proc-platform-posix = { path = "../platform-posix" }
+libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
 agent-proc-platform-windows = { path = "../platform-windows" }

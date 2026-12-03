@@ -37,6 +37,7 @@ fn summary(ownership: Ownership) -> ScopeSummary {
         port_drifted: true,
         started_by_session_id: None,
         last_verified: Some("2026-11-12T00:00:00Z".into()),
+        log_size_warning: None,
         readiness_reason: None,
     }
 }

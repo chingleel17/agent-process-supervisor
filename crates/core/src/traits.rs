@@ -59,6 +59,8 @@ pub struct SpawnedProcess {
     pub identity: ProcessIdentity,
     pub boundary: BoundaryReference,
     pub boundary_quality: BoundaryQuality,
+    /// 必須從後端實際交給子程序的日誌控制代碼取證。
+    pub log_file_id: Option<String>,
 }
 
 /// 後續的持久化實作可依鍵查詢及寫入 scope。

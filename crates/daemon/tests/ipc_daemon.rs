@@ -339,6 +339,184 @@ fn start_external(fixture: &Path, project: &Path, args: &[&str]) -> (ExternalFix
 }
 
 #[test]
+fn production_log_retention_warns_and_prunes_only_owned_stopped_files() {
+    use agent_proc_core::Registry;
+    use agent_proc_daemon::platform::{StatePaths, open_registry};
+
+    let _heavy = heavy();
+    let mut area = TestArea::new();
+    area.started = true;
+    let project = &area.root;
+    let partial = area
+        .command("start", project)
+        .env("AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS", "1")
+        .env_remove("AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES")
+        .output()
+        .unwrap();
+    assert!(!partial.status.success(), "{partial:?}");
+    assert!(
+        String::from_utf8_lossy(&partial.stdout).contains("AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES")
+            || String::from_utf8_lossy(&partial.stderr)
+                .contains("AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES")
+    );
+    let run_daemon = |age: Option<&str>| {
+        let mut command = area.command("start", project);
+        command
+            .env("AGENT_PROC_LOG_WARN_BYTES", "1")
+            .env("AGENT_PROC_HERDR_RECONCILE_INTERVAL_SECONDS", "0")
+            .env_remove("AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS")
+            .env_remove("AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES");
+        if let Some(age) = age {
+            command
+                .env("AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS", age)
+                .env("AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES", "80");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    run_daemon(None);
+    let fixture = fixture_binary();
+    let start = |name| {
+        let (ok, result) = cli(
+            &area,
+            project,
+            &[
+                "start",
+                name,
+                "--surface",
+                "managed",
+                "--json",
+                "--",
+                fixture.to_str().unwrap(),
+                "--exit-after-secs",
+                "120",
+            ],
+        );
+        assert!(ok, "{result}");
+        let id = result["scope_id"].as_str().unwrap().to_owned();
+        let (ok, detail) = cli(&area, project, &["inspect", &id, "--json"]);
+        assert!(ok, "{detail}");
+        let owned = OwnedPids(vec![tracked_member(
+            &detail,
+            detail["root_pid"].as_u64().unwrap(),
+        )]);
+        (
+            id,
+            PathBuf::from(detail["log_path"].as_str().unwrap()),
+            owned,
+        )
+    };
+    let (live, live_path, _live_owned) = start("live-log");
+    let started_at = Instant::now();
+    loop {
+        let (ok, list) = cli(&area, project, &["list", "--json"]);
+        assert!(ok, "{list}");
+        let scopes = list["scopes"].as_array().unwrap();
+        let item = scopes
+            .iter()
+            .find(|scope| scope["scope_id"] == live)
+            .unwrap();
+        if item["log_size_warning"]["threshold_bytes"] == 1 {
+            assert!(item["log_size_warning"]["size_bytes"].as_u64().unwrap() > 1);
+            break;
+        }
+        assert!(started_at.elapsed() < Duration::from_secs(5), "{list}");
+        thread::sleep(Duration::from_millis(30));
+    }
+    let stop = |id: &str| {
+        let (ok, report) = cli(&area, project, &["stop", id, "--json"]);
+        assert!(ok, "{report}");
+        assert_eq!(report["cleanup"]["complete"], true, "{report}");
+    };
+    let stopped = |name, age| {
+        let (id, path, _owned) = start(name);
+        stop(&id);
+        fs::write(&path, [b'x'; 48]).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+        (ScopeId(id), path)
+    };
+    let (_, expired) = stopped("old-log", 3 * 86_400);
+    let (_, over_budget) = stopped("budget-log", 300);
+    let (_, newest) = stopped("retained-log", 30);
+    let (_, replaced) = stopped("replaced-log", 3 * 86_400);
+    let (redirected_scope, redirected) = stopped("redirected-log", 3 * 86_400);
+    let (_, linked) = stopped("linked-log", 3 * 86_400);
+    let (_, relinked) = stopped("relinked-directory", 3 * 86_400);
+    let scope_dir = relinked.parent().unwrap();
+    let moved_scope = project.join("moved-scope");
+    fs::rename(scope_dir, &moved_scope).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&moved_scope, scope_dir).unwrap();
+    #[cfg(windows)]
+    {
+        let result = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(scope_dir)
+            .arg(&moved_scope)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let hard_link = project.join("related-but-external.log");
+    fs::hard_link(&linked, &hard_link).unwrap();
+    let original = replaced.with_extension("original");
+    fs::rename(&replaced, &original).unwrap();
+    fs::write(&replaced, b"replacement at the registered path").unwrap();
+    let external = project.join("external.log");
+    fs::write(&external, b"outside the log directory").unwrap();
+
+    assert!(area.invoke("stop", project).status.success());
+    let registry = open_registry(&StatePaths::new(&area.endpoint.state_dir)).unwrap();
+    let mut launch = registry.get_launch(&redirected_scope).unwrap().unwrap();
+    launch.log_path = Some(external.to_str().unwrap().into());
+    registry.save_launch(&launch).unwrap();
+    drop(registry);
+
+    run_daemon(None);
+    assert!(expired.exists() && over_budget.exists());
+    assert!(area.invoke("stop", project).status.success());
+    run_daemon(Some("1"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while expired.exists() || over_budget.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "到期與超量日誌未清除：{}, {}",
+            expired.exists(),
+            over_budget.exists()
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(fs::read(&newest).unwrap(), [b'x'; 48]);
+    assert!(!fs::read(&live_path).unwrap().is_empty());
+    let (ok, live_detail) = cli(&area, project, &["inspect", &live, "--refresh", "--json"]);
+    assert!(ok, "{live_detail}");
+    assert_eq!(live_detail["process_status"], "RUNNING");
+    assert_eq!(
+        fs::read(&replaced).unwrap(),
+        b"replacement at the registered path"
+    );
+    assert_eq!(fs::read(&original).unwrap(), [b'x'; 48]);
+    assert_eq!(fs::read(&external).unwrap(), b"outside the log directory");
+    assert_eq!(fs::read(&redirected).unwrap(), [b'x'; 48]);
+    assert_eq!(fs::read(&linked).unwrap(), [b'x'; 48]);
+    assert_eq!(fs::read(&hard_link).unwrap(), [b'x'; 48]);
+    assert_eq!(
+        fs::read(moved_scope.join(relinked.file_name().unwrap())).unwrap(),
+        [b'x'; 48]
+    );
+    #[cfg(unix)]
+    fs::remove_file(scope_dir).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(scope_dir).unwrap();
+    stop(&live);
+}
+
+#[test]
 fn discover_is_project_scoped_and_does_not_register_or_change_external_services() {
     let mut area = TestArea::new();
     let project = area.root.join("project-a");
