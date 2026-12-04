@@ -7,7 +7,7 @@
 | 主要平台 | Windows 11 為 MVP 驗收基準；macOS、Linux 於 MVP 提供基本功能並如實標示限制，完整驗收於下一版；WSL runner 後續擴充 |
 | 技術方向 | Rust + Tokio、單一本機 daemon、CLI／TUI client、SQLite |
 | 核心定位 | 安裝一次、跨專案共用；動態啟動／探索、避免重複、落點可控、明確手動停止 |
-| 交付順序 | 第一階段 CLI + skills／init + 最小 TUI；第二階段 MCP；第三階段選配 Web UI |
+| 交付順序 | 第一階段 CLI + skills／init；TUI 與 herdr-app mod 各自獨立交付；第二階段 MCP；第三階段選配 Web UI |
 
 本文件為現行開發依據，取代 v1.3 的自動回收、強制 Hook 導流與桌面 GUI 規劃。工單見 `m0-m3-tasks.md`、`m4-m5-tasks.md`、`m2-m6-tasks.md`。
 
@@ -15,7 +15,7 @@
 
 Agent 經常啟動 Vite、API、watcher 或測試服務，造成重複啟動、port 衝突、輸出混入對話、服務來源不明與難以關閉。另一方面，由 Agent 啟動的服務可能已被使用者或其他 Agent 使用；Agent 結束不代表服務可以停止。
 
-**核心使用流程：工具安裝一次 → 使用者全域 init 安裝通用 Skill 一次 → 在不同專案按需呼叫 ensure → 同一個 daemon／TUI 集中查看 → 使用者明確停止。** 基本操作不要求專案先執行 init、不要求預先登記服務，也不要求新增專案設定檔。
+**核心使用流程：工具安裝一次 → 使用者全域 init 安裝通用 Skill 一次 → 在不同專案按需呼叫 ensure → 透過 CLI 查看同一個 daemon 的紀錄 → 使用者明確停止。** 基本操作不要求專案先執行 init、不要求預先登記服務，也不要求新增專案設定檔。
 
 「共用」限定目前使用者及同一執行環境，不是跨使用者的系統服務，也不等於接管整台電腦所有程序。全域安裝只擴大 Skill 的可用範圍，不改變服務的 project identity、ownership 或停止授權；原生 Windows 與 WSL runner 的跨域整合仍依後續階段交付。
 
@@ -37,7 +37,7 @@ Agent 經常啟動 Vite、API、watcher 或測試服務，造成重複啟動、p
 
 | 階段 | 交付內容 | 完成標準 |
 | --- | --- | --- |
-| 第一階段 MVP | 共用 daemon、CLI、動態 ensure、最小 discovery、managed／herdr surface、全域優先／專案選配的 init、最小 TUI、健康檢查與明確停止 | 未做專案 init／服務登記也能使用；跨專案共用且不誤合併；不需 MCP、Web UI 或 herdr；Windows 通過 L01–L16，macOS／Linux 通過基本功能驗收（§14） |
+| 第一階段 MVP | 共用 daemon、CLI、動態 ensure、最小 discovery、managed／herdr surface、全域優先／專案選配的 init、健康檢查與明確停止 | 未做專案 init／服務登記也能使用；跨專案共用且不誤合併；不需 MCP、Web UI 或 herdr；Windows 通過 L01–L12、L14–L16 的核心部分，macOS／Linux 通過基本功能驗收（§14） |
 | 第二階段 | MCP stdio adapter；需要時擴充 discovery 與 WSL runner | MCP 與 CLI 結果一致；MCP 先於 Web UI 交付；WSL 不阻擋 MCP |
 | 第三階段（選配） | 本機 Web UI 與薄 HTTP gateway | 瀏覽器查詢／查看日誌／明確停止；關閉網頁或 gateway 不影響服務 |
 | 待需求驗證 | session 批次停止／使用關聯、明確 opt-in 的自動回收、adopt／attach、遠端管理 | 另立規格，不預留尚未需要的實作 |
@@ -256,12 +256,12 @@ agent-proc init --project . --platform opencode
 - 基本啟動可直接給 command／cwd／port；第一階段不要求 `.agent-proc.toml` 或服務清單存在。
 - 若未來實作專案設定，只記錄專案特定的命令捷徑、目錄或慣例，不取代共用 daemon，也不因缺少設定而禁止完整 CLI 請求。具體格式與設定優先序另行設計，不在本階段提前實作。
 
-## 9. 最小 TUI（第一階段）
+## 9. 最小 TUI（獨立規格 `add-supervisor-tui`，非 MVP）
 
 - 單一服務列表，加詳情／最近日誌區，不製作複雜儀表板或布局編輯器。
 - 預設目前專案；提供「目前專案／全部專案」切換，全專案依 project 分組並顯示路徑。切換只是同一 daemon 的查詢篩選，不建立新的 supervisor。
 - 欄位：專案、服務、程序狀態、owner 狀態、actual port、ownership、surface、last_verified、stoppable。
-- 操作：重新整理、查看詳情、查看日誌、停止選定服務、離開；MVP 的 CLI 與 TUI 都只停止單一服務。
+- 操作：重新整理、查看詳情、查看日誌、停止選定服務、離開；CLI 與後續 TUI 都只停止單一服務。
 - 停止前顯示精確 scope、命令摘要、專案與預期程序樹；使用者送出停止後才執行。列表刷新不能使動作套到另一列。
 - OBSERVED／UNKNOWN boundary 的停止操作停用並顯示原因。只查詢不自動清理。
 - client 離開不影響 daemon／服務；不另起健康檢查 scheduler；不為 watch 再維護第二套互動畫面。
@@ -310,7 +310,7 @@ agent-proc init --project . --platform opencode
 | M2 | 平台保留與明確停止 boundary | M3 fixture／core；不依賴 M4 surface trait |
 | M4 | managed／herdr surface、落點與重連 | M3；真實 herdr 部分依 M0 |
 | M5 | 通用 CLI Skill、全域優先／專案選配 init、三平台兩範圍 | M3 穩定 CLI 契約 |
-| M6 | 健康檢查、reconcile、單一服務手動停止、最小 TUI、整體驗收 | M2–M5；TUI 不等待批次功能 |
+| M6 | 健康檢查、reconcile、單一服務手動停止、核心整體驗收 | M2–M5 |
 | M7 | MCP stdio | MVP；先於 Web UI |
 | M8 | 按需補齊 discovery／WSL | 不阻擋 M7 |
 | M9 | 選配 Web gateway／UI | M7 交付、共同 API 已穩定 |
@@ -343,7 +343,7 @@ agent-proc init --project . --platform opencode
 | P02 | WSL runner 執行域隔離、失聯保留、不使用 distro shutdown 停止單一服務 |
 | W01 | 第三階段 Web gateway 不重複啟動 supervisor；關頁／停 gateway 不影響服務；loopback、認證與 CSRF 測試通過 |
 
-**平台驗收範圍**：MVP 的 L01–L16 以 Windows 為必過基準。macOS 與 Linux 須通過基本功能驗收：daemon 單一實例與 IPC 權限、managed ensure 去重、list／inspect／logs、client 與 daemon 結束後服務保留、明確停止已驗證 process group、daemon 重啟 reconcile、init 與 TUI 可操作；其餘項目記錄實測結果並如實標示限制。macOS／Linux 的完整 L01–L16 與 herdr 驗收列入下一版。
+**平台驗收範圍**：MVP 以 Windows 為必過基準；L13 與 L02／L16 的 TUI 情境移至獨立 TUI 驗收。macOS 與 Linux 須通過基本功能驗收：daemon 單一實例與 IPC 權限、managed ensure 去重、list／inspect／logs、client 與 daemon 結束後服務保留、明確停止已驗證 process group、daemon 重啟 reconcile、init 可操作；其餘項目記錄實測結果並如實標示限制。macOS／Linux 的完整 L01–L16 與 herdr 驗收列入下一版。
 
 fixture 需涵蓋慢啟動、port 漂移、不健康、外部退出、多層後代、root 先退出及 argv 特殊字元。以 scope／start time 驗證，不依賴固定 PID。誤殺外部服務或在未收到明確停止意圖時終止已成功啟動的服務，均為 P0；建立失敗時回收該次尚未交付的部分啟動程序屬必要 rollback，只能處理該次持有有效 boundary 的新程序，不得回收重用／外部服務。
 
@@ -353,7 +353,7 @@ fixture 需涵蓋慢啟動、port 漂移、不健康、外部退出、多層後�
 - 廢除預設 session 自動回收、自行續 lease、orphan sweeper、必做 Hook、桌面 GUI 與 kill-on-close 預設。
 - CLI + Skill 是最低相依整合，MCP 補結構化操作，不以 MCP 重寫核心。
 - 使用者全域 init 為推薦入口，專案安裝選配；安裝範圍、操作專案與 daemon 範圍分離。不要求預先設定服務、不依賴各平台同名 Skill 的覆蓋規則。
-- TUI 是第一階段唯一人類互動畫面；Web UI 是後續可選 client，不把桌面 App 換個包裝重新加入。
+- TUI 與 herdr-app 唯讀 mod 分別另立 OpenSpec，皆非第一階段交付；Web UI 是後續可選 client，不把桌面 App 換個包裝重新加入。
 - Windows 具名 Job 重開、外層 Job／console 限制與 herdr pane 行為仍須 spike，文件設計不是實測保證。
 - M0 必測：herdr workspace／pane ID 重啟穩定性、忙碌 pane、PowerShell／cmd quoting、命令退出辨識、events 補送、版本偵測；Windows 保留與重連矩陣。
 

@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 mod foreground;
+mod herdr_mod;
 mod init;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -91,6 +92,11 @@ fn code_name(code: ErrorCode) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
+    ModHelp,
+    ModOpenSplit,
+    ModInstall {
+        force: bool,
+    },
     Daemon {
         command: String,
     },
@@ -168,6 +174,9 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
             action: Action::Help,
             json_output: false,
         });
+    }
+    if command == "mod" {
+        return herdr_mod::parse(&args[1..]);
     }
     if command == "pending" {
         if args.get(1).map(String::as_str) != Some("resolve") {
@@ -614,8 +623,17 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             println!(
                 "用法：agent-proc ensure|start <name> [--surface auto|managed|herdr] [--session <agent-label>] [--herdr-session <name>] [選項] -- <argv...>；run -- <argv...>；list [--project <path> | --all] [--history] [--refresh] [--json]；inspect <scope>；logs <scope> [--follow] [--since <time>]；stop <scope> [--project <path>] [--domain <domain>] [--dry-run] [--json]；pending resolve <scope_id> --acknowledge-duplicate-risk [--json]；daemon start|stop|status\nHerdr 日誌：--follow 為可能漏行或重複的 best-effort 追蹤；--since 不支援。\nHerdr 目標：--herdr-session > HERDR_SOCKET_PATH > HERDR_SESSION > default；CI 變數已設定時 auto 預設 managed。\n安裝 Skill：agent-proc init [--global | --project <path>] --platform opencode,claudecode,agents [--dry-run] [--force] [--json]\ninit 詳細說明：agent-proc init --help"
             );
+            println!(
+                "Herdr App Mod：agent-proc mod install [--force] [--json]；agent-proc mod open --split"
+            );
             Ok(0)
         }
+        Action::ModHelp => {
+            println!("{}", herdr_mod::HELP);
+            Ok(0)
+        }
+        Action::ModInstall { force } => herdr_mod::install(force, json_output),
+        Action::ModOpenSplit => herdr_mod::open_split(),
         Action::Run(argv) => {
             #[cfg(windows)]
             let status = agent_proc_platform_windows::command_resolution::run_foreground(
@@ -711,10 +729,11 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     ..
                 }
             );
-            let list_options = match &action {
+            let mut list_options = match &action {
                 Action::List { history, all, .. } => ListOptions {
                     history: *history,
                     all: *all,
+                    project: None,
                 },
                 _ => ListOptions::default(),
             };
@@ -759,18 +778,18 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
                     all,
                     refresh,
                     ..
-                } => Request::List(ListRequest {
-                    project: if all {
+                } => {
+                    let project = if all {
                         None
                     } else {
-                        Some(
-                            resolver
-                                .resolve(project.as_deref().map(Path::new), None)?
-                                .project_id,
-                        )
-                    },
-                    refresh,
-                }),
+                        let resolved = resolver.resolve(project.as_deref().map(Path::new), None)?;
+                        let id = resolved.project_id;
+                        list_options.project =
+                            Some((id.clone(), resolved.project_root.display().to_string()));
+                        Some(id)
+                    };
+                    Request::List(ListRequest { project, refresh })
+                }
                 Action::Discover { project } => {
                     let resolved = resolver.resolve(Some(Path::new(&project)), None)?;
                     Request::Discover(DiscoverRequest {
@@ -1078,6 +1097,7 @@ fn is_scope_id(scope: &str) -> bool {
 struct ListOptions {
     history: bool,
     all: bool,
+    project: Option<(agent_proc_core::types::ProjectId, String)>,
 }
 
 fn render(
@@ -1111,7 +1131,11 @@ fn render(
                 scopes.retain(|scope| scope.process_status != ProcessStatus::Stopped);
             }
             if json_output {
-                println!("{}", json!({"scopes": scopes}));
+                let mut response = json!({"scopes": scopes});
+                if let Some((id, root)) = list_options.project {
+                    response["project"] = json!({"id": id, "root": root});
+                }
+                println!("{response}");
             } else {
                 list_table(&scopes, list_options.all);
             }

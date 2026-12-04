@@ -96,5 +96,5 @@ MVP MUST 只支援單一 scope 停止，不提供 stop-session、批次停止或
 每次停止嘗試 SHALL 記錄呼叫入口（CLI、TUI）、目標、時間與結果。
 
 #### Scenario: 停止紀錄
-- **WHEN** 使用者經由 TUI 停止服務
-- **THEN** registry 事件記錄入口為 TUI、目標 scope_id、時間與結果
+- **WHEN** 使用者經由 CLI 停止服務
+- **THEN** registry 事件記錄入口為 CLI、目標 scope_id、時間與結果

@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "overlay": { "width": 420, "height": 120 },
+  "palette": [
+    {
+      "title": "agent-proc 服務",
+      "command": "mod.open",
+      "args": { "name": "agent-proc-services" },
+      "words": "agent-proc services supervisor"
+    }
+  ]
+}

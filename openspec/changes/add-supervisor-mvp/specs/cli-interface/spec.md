@@ -7,7 +7,7 @@
 ## ADDED Requirements
 
 ### Requirement: 第一階段命令集
-CLI SHALL 提供 `ensure`、`start`、`run`、`list`、`inspect`、`logs`、`stop`、`discover`、`doctor`、`surfaces`、`daemon`、`tui`、`init`。`mcp` 與 `web` MUST NOT 在第一階段提供功能。
+CLI SHALL 提供 `ensure`、`start`、`run`、`list`、`inspect`、`logs`、`stop`、`discover`、`doctor`、`surfaces`、`daemon`、`init`。`mcp` 與 `web` MUST NOT 在第一階段提供功能。
 
 #### Scenario: 查看說明
 - **WHEN** 使用者執行 `agent-proc --help`
@@ -21,7 +21,7 @@ CLI SHALL 提供 `ensure`、`start`、`run`、`list`、`inspect`、`logs`、`sto
 - **THEN** 服務以 managed 啟動，JSON 中 `declared_port` 為 5173
 
 ### Requirement: JSON 輸出涵蓋範圍
-`ensure`、`start`、`list`、`inspect`、`stop`、`discover`、`doctor`、`surfaces`、`daemon status` 與 `init` SHALL 支援 `--json`；`run`、`logs` 與 `tui` 為串流或互動命令，不要求 `--json`。
+`ensure`、`start`、`list`、`inspect`、`stop`、`discover`、`doctor`、`surfaces`、`daemon status` 與 `init` SHALL 支援 `--json`；`run` 與 `logs` 為串流或互動命令，不要求 `--json`。
 
 #### Scenario: stop 的 JSON 結果
 - **WHEN** 執行 `agent-proc stop <scope_id> --json`

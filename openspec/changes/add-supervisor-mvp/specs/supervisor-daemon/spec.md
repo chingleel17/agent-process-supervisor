@@ -60,8 +60,8 @@ client 與 daemon 之間的請求 SHALL 帶有協定版本；版本不相容時 
 ### Requirement: client 結束不影響 daemon 與服務
 關閉 CLI、TUI 或 Agent session SHALL NOT 終止 daemon 或任何服務；daemon 預設 MUST NOT 因最後一個 client 離開而閒置退出。
 
-#### Scenario: 最後一個 TUI 關閉
-- **WHEN** 唯一連線的 TUI 被關閉
+#### Scenario: 最後一個 client 關閉
+- **WHEN** 唯一連線的 client 被關閉
 - **THEN** daemon 持續運行，所有服務狀態不變
 
 ### Requirement: daemon 控制命令

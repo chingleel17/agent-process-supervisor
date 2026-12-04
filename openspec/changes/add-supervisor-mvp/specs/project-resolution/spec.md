@@ -47,7 +47,7 @@
 - **THEN** 服務的 project 為專案 A，而非 Skill 安裝目錄或家目錄
 
 ### Requirement: 查詢範圍
-`list` 與 `tui` SHALL 預設只顯示目前解析的專案；`--project <path>` 選定特定專案；`--all` 顯示同一 daemon 已知的全部專案並依 project 分組。`--project` 與 `--all` MUST 互斥。
+`list` SHALL 預設只顯示目前解析的專案；`--project <path>` 選定特定專案；`--all` 顯示同一 daemon 已知的全部專案並依 project 分組。`--project` 與 `--all` MUST 互斥。
 
 #### Scenario: 預設只顯示目前專案
 - **WHEN** 專案 A、B 各有名為 `web` 的服務，使用者在 A 執行 `agent-proc list`

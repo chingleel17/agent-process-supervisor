@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD: Update Purpose after archive.
+定義使用者與 Agent 透過本機命令列操作 supervisor 的契約，包含哪些命令可使用前景旗標、互斥選項如何回報錯誤，以及互動操作和腳本使用方式的區別。
 
 ## Requirements
 
