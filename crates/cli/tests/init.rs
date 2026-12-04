@@ -43,10 +43,10 @@ impl Area {
         }
     }
 
-    fn command(&self) -> Command {
+    fn command_for(&self, subcommand: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-proc"));
         command
-            .arg("init")
+            .arg(subcommand)
             .current_dir(&self.project)
             .stdin(Stdio::null())
             .env("HOME", &self.home)
@@ -54,9 +54,14 @@ impl Area {
             .env("LOCALAPPDATA", self.home.join("local"))
             .env("AGENT_PROC_STATE_DIR", &self.state)
             .env_remove("AGENT_PROC_RUNTIME_DIR")
+            .env_remove("HERDR_APP_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_CONFIG_DIR");
         command
+    }
+
+    fn command(&self) -> Command {
+        self.command_for("init")
     }
 
     fn invoke(&self, args: &[&str]) -> Output {
@@ -97,6 +102,77 @@ fn hash(bytes: &[u8]) -> String {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
     format!("fnv1a64:{value:016x}")
+}
+
+#[test]
+fn installs_embedded_herdr_mod_from_empty_working_directory() {
+    let area = Area::new();
+    let install = || {
+        let output = area
+            .command_for("mod")
+            .args(["install", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let path = area.home.join(".config/herdr-app/mods/agent-proc-services");
+    let report = install();
+    assert_eq!(report["status"], "installed");
+    assert_eq!(report["path"], json!(&path));
+    assert_eq!(
+        fs::read(path.join("main.js")).unwrap(),
+        include_bytes!("../../../mods/agent-proc-services/main.js")
+    );
+    assert_eq!(
+        fs::read(path.join("mod.json")).unwrap(),
+        include_bytes!("../../../mods/agent-proc-services/mod.json")
+    );
+    assert_eq!(install()["status"], "unchanged");
+    assert!(!area.state.exists());
+    assert!(fs::read_dir(&area.project).unwrap().next().is_none());
+}
+
+#[test]
+fn herdr_mod_conflict_preserves_all_files_and_force_backs_up_edits() {
+    let area = Area::new();
+    let app_home = area.root.join("Herdr 測試設定");
+    let path = app_home.join("mods/agent-proc-services");
+    let metadata = path.join("mod.json");
+    let original = b"{\"place\":\"left\"}";
+    fs::create_dir_all(&path).unwrap();
+    fs::write(&metadata, original).unwrap();
+    let install = |extra: &[&str]| {
+        area.command_for("mod")
+            .env("HERDR_APP_HOME", &app_home)
+            .args(["install", "--json"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    let rejected = install(&[]);
+    assert!(!rejected.status.success());
+    let error: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "MOD_CONFLICT");
+    assert_eq!(fs::read(&metadata).unwrap(), original);
+    assert!(!path.join("main.js").exists());
+
+    let updated = install(&["--force"]);
+    assert!(updated.status.success(), "{updated:?}");
+    let report: Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(report["status"], "installed");
+    let backup = &report["backups"][0];
+    assert_eq!(backup["path"], json!(&metadata));
+    assert_eq!(
+        fs::read(backup["backup"].as_str().unwrap()).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read(&metadata).unwrap(),
+        include_bytes!("../../../mods/agent-proc-services/mod.json")
+    );
+    assert!(!area.home.join(".config/herdr-app").exists());
 }
 
 #[test]

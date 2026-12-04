@@ -19,9 +19,9 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const HELP: &str = "安裝通用 agent-proc Skill（不啟動 daemon）：\n  agent-proc init\n  agent-proc init --global --platform opencode,claudecode\n  agent-proc init --project . --platform opencode\n互動操作：方向鍵移動、空白鍵勾選平台、Enter 確認、Esc 或 q 取消。\n選項：--dry-run 僅預覽；--force 備份後取代選取目標；--json 結構化輸出。\n平台：opencode、claudecode、agents（共用路徑）。\n--global 與 --project 互斥；非互動／--json 必須指定範圍與平台。\n互動時推薦目前使用者全域安裝；其他平台的同名 Skill 不會被刪除。";
 
 #[derive(Debug)]
-struct InitError {
-    code: &'static str,
-    message: String,
+pub(super) struct InitError {
+    pub(super) code: &'static str,
+    pub(super) message: String,
 }
 
 impl InitError {
@@ -247,7 +247,7 @@ fn home() -> Option<PathBuf> {
     value.map(PathBuf::from)
 }
 
-fn absolute(path: PathBuf) -> Result<PathBuf, InitError> {
+pub(super) fn absolute(path: PathBuf) -> Result<PathBuf, InitError> {
     if !path.is_absolute() {
         return Err(InitError::invalid(format!(
             "安裝根目錄必須是絕對路徑：{}",
@@ -317,7 +317,7 @@ fn check_path(path: &Path) -> Result<(), InitError> {
     Ok(())
 }
 
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, InitError> {
+pub(super) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, InitError> {
     check_path(path)?;
     let file = match File::open(path) {
         Ok(file) => file,
@@ -548,7 +548,7 @@ fn unique_path(path: &Path, kind: &str) -> PathBuf {
     ))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
+pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
     make_parent(path)?;
     let temp = unique_path(path, "tmp");
     let mut file = OpenOptions::new()
@@ -565,7 +565,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
     Ok(())
 }
 
-fn backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, InitError> {
+pub(super) fn backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, InitError> {
     let destination = unique_path(path, "backup");
     let mut file = OpenOptions::new()
         .write(true)
@@ -574,6 +574,24 @@ fn backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, InitError> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(destination)
+}
+
+pub(super) fn installation_lock(lock_path: &Path) -> Result<File, InitError> {
+    make_parent(lock_path)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.try_lock().map_err(|error| {
+        InitError::conflict(format!(
+            "無法取得安裝鎖 {}：{error}；請確認沒有其他安裝正在執行。",
+            lock_path.display()
+        ))
+    })?;
+    // 不刪除鎖檔，避免不同程序同時鎖在不同的檔案。
+    Ok(lock)
 }
 
 fn install(
@@ -591,20 +609,7 @@ fn install(
     }
     make_parent(&report.manifest_path)?;
     let lock_path = report.manifest_path.with_extension("lock");
-    check_path(&lock_path)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    lock.try_lock().map_err(|error| {
-        InitError::conflict(format!(
-            "無法取得安裝鎖 {}：{error}；請確認沒有其他 init 正在執行。",
-            lock_path.display()
-        ))
-    })?;
-    // OS lock 隨程序退出釋放；不刪除鎖檔，避免另一個 init 鎖在不同 inode。
+    let _lock = installation_lock(&lock_path)?;
     // 取得鎖之後重新確認 manifest，避免較早的 plan 覆蓋其他安裝結果。
     let current = self::manifest(&report.manifest_path, &report.scope)?;
     if serde_json::to_vec(&current).ok() != serde_json::to_vec(manifest).ok() {
