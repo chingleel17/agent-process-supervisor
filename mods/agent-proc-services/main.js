@@ -1,10 +1,13 @@
 import { div, View } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import { checking, closeOverlay, exec, focused, panes, props, run, spaces, theme } from "herdr";
+import { createHash } from "crypto";
 
 const CLI = "agent-proc";
 const MOD_NAME = "agent-proc-services";
 const QUERY_TIMEOUT_MS = 10000;
+// 包含 daemon 的 stop IPC 上限（30 秒）及 CLI 啟動／傳輸時間。
+const OPERATION_TIMEOUT_MS = 40000;
 const SPLIT_TIMEOUT_MS = 5000;
 const LOG_LINES = 100;
 const LOG_BYTES = 16384;
@@ -13,10 +16,23 @@ const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/;
 const DEFAULT_DOMAIN = "local";
 const CACHE_TTL_MS = 60000;
 const CACHE_LIMIT = 32;
+const START_MESSAGES = new Map([
+  ["STARTED", "已啟動"],
+  ["REUSED_EXISTING", "已在執行"],
+  ["REUSED_UNHEALTHY", "既有服務不健康"],
+  ["PORT_CONFLICT", "啟動衝突（PORT_CONFLICT）"],
+]);
 
 // Herdr 重開面板時會建立新 View；同一個 App 內仍可共用最近的清單。
 const listCache = new Map();
 const pendingSplits = new Map();
+const pendingMutations = new Map();
+let cacheVersion = 0;
+
+function invalidateLists() {
+  listCache.clear();
+  cacheVersion++;
+}
 
 function activeProject(source) {
   const terminal = source
@@ -30,7 +46,7 @@ function activeProject(source) {
   const address = terminal?.terminal;
   const local = space?.machine === null && address && !address.includes("/");
   const folder = local && cwd && (cwd.startsWith("/") || WINDOWS_PATH.test(cwd)) ? cwd : null;
-  return { spaceId: space?.id ?? null, folder };
+  return { spaceId: space?.id ?? null, folder, terminal: folder ? address : null };
 }
 
 function displayPath(path) {
@@ -41,6 +57,46 @@ function displayPath(path) {
 function pathKey(path) {
   const displayed = displayPath(path);
   return WINDOWS_PATH.test(path) ? displayed.toLowerCase() : displayed;
+}
+
+function expireMutations() {
+  for (const [request, deadline] of pendingMutations) {
+    if (Date.now() < deadline) continue;
+    pendingMutations.delete(request);
+    invalidateLists();
+  }
+}
+
+export function parseCommand(text) {
+  if (/[\r\n\u0000\u2028\u2029]/.test(text)) throw new Error("請輸入單行命令。");
+  const argv = [];
+  let quote = null;
+  let token = null;
+  for (const character of text) {
+    if (quote) {
+      if (character === quote) quote = null;
+      else token += character;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+      token ??= "";
+    } else if (/\s/.test(character)) {
+      if (token !== null) argv.push(token);
+      token = null;
+    } else if ("|&;<>".includes(character)) {
+      throw new Error("只接受單一命令，不支援管線、重新導向或串接。");
+    } else {
+      token = (token ?? "") + character;
+    }
+  }
+  if (quote) throw new Error("命令中有未閉合的引號。");
+  if (token !== null) argv.push(token);
+  if (!argv[0]?.trim()) throw new Error("請輸入要啟動的程式名稱。");
+  return argv;
+}
+
+export function commandName(cwd, argv) {
+  const digest = createHash("sha256").update(JSON.stringify([pathKey(cwd), argv])).digest("hex");
+  return `cmd-${digest.slice(0, 32)}`;
 }
 
 async function query(args, cwd) {
@@ -70,10 +126,75 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function operation(args, cwd) {
+  try {
+    const reply = await exec(CLI, args, { cwd, timeout: OPERATION_TIMEOUT_MS });
+    return { code: reply.code, value: JSON.parse(reply.stdout) };
+  } catch {
+    // 不轉載 exec 例外（內容可能含完整命令）；也不能假設請求未送達。
+    return { value: null };
+  }
+}
+
+function startOutcome({ code, value }) {
+  const error = value?.error?.code;
+  if (["SERVICE_CONFLICT", "PORT_CONFLICT"].includes(error)) return { message: `啟動衝突（${error}）` };
+  if (["IDENTITY_UNVERIFIED", "SURFACE_UNREACHABLE", "DAEMON_UNAVAILABLE", "DAEMON_STOPPING"].includes(error)) {
+    return { message: `啟動結果待確認（${error}）`, scope: value.error.existing };
+  }
+  if (typeof error === "string") return { message: `啟動失敗（${error}）` };
+  if (code !== 0 || !isScope(value)) return { message: "啟動結果待確認，請重新整理。" };
+  const message = START_MESSAGES.get(value.result);
+  return message ? { message, scope: value } : { message: "啟動結果待確認，請重新整理。" };
+}
+
+function outcomeMessage({ message, scope }) {
+  if (scope?.process_status === "STOPPED") return "本次服務已結束。";
+  if (scope?.process_status === "FAILED") return "本次服務執行失敗。";
+  return message;
+}
+
 function isScope(scope) {
   const key = scope?.service_key;
   return typeof scope?.scope_id === "string" && typeof key?.project === "string"
     && typeof key.domain === "string" && typeof key.service_name === "string";
+}
+
+function sameScope(value, scope) {
+  return isScope(value) && value.scope_id === scope.scope_id
+    && value.service_key.project === scope.service_key.project
+    && value.service_key.domain === scope.service_key.domain
+    && value.service_key.service_name === scope.service_key.service_name;
+}
+
+function stopOutcome({ code, value }, scope) {
+  const matched = sameScope(value, scope) && value.dry_run === false;
+  const error = matched || !value?.scope_id ? value?.error : null;
+  if (matched && code === 0 && !error && value.process_status === "STOPPED" && value.cleanup?.complete === true) {
+    return "已停止服務。";
+  }
+  if (["STOP_TIMEOUT", "DAEMON_UNAVAILABLE", "DAEMON_STOPPING", "SURFACE_UNREACHABLE"].includes(error?.code)) {
+    return `停止結果待確認（${error.code}），請重新整理。`;
+  }
+  const reason = (matched && value.unstoppable_reason) || error?.message || error?.code;
+  if (reason) {
+    const denied = !(value?.cleanup?.attempts > 0) && [
+      "INVALID_REQUEST", "POLICY_DENIED", "IDENTITY_UNVERIFIED", "BOUNDARY_DEGRADED",
+      "UNAUTHORIZED", "SURFACE_UNAVAILABLE", "PERSISTENCE_UNVERIFIED",
+    ].includes(error?.code);
+    return `停止${denied ? "遭拒" : "失敗"}：${reason}`;
+  }
+  if (matched && value.cleanup?.complete === false) return "停止失敗：程序清理未完成。";
+  return "停止結果待確認，請重新整理。";
+}
+
+function stopUnavailable({ detail }) {
+  if (!detail.value) return "取得詳情後才能預覽停止。";
+  const current = detail.value;
+  if (current.ownership === "OBSERVED") return "外部服務（OBSERVED）不可停止。";
+  if (current.process_status === "STOPPED") return "服務已結束。";
+  if (current.stoppable !== true) return current.unstoppable_reason ?? "Daemon 尚未驗證可安全停止此服務。";
+  return null;
 }
 
 function action(id, label, colors, handler, selected = false) {
@@ -151,6 +272,16 @@ export default class ServiceView extends View {
     this.mode = "project";
     this.spaceId = null;
     this.folder = null;
+    this.terminal = null;
+    this.inputError = null;
+    this.viewVersion = 0;
+    this.cacheVersion = cacheVersion;
+    this.busy = false;
+    this.closed = false;
+    this.outcome = null;
+    if (!this.overlay) {
+      this.input = InputState.new({ placeholder: "npm run dev" });
+    }
     this.listVersion = 0;
     this.list = null;
     this.selection = null;
@@ -171,7 +302,9 @@ export default class ServiceView extends View {
   }
 
   close() {
+    this.closed = true;
     pendingSplits.delete(this.splitRequest);
+    this.input?.release();
   }
 
   openSplit(cx) {
@@ -218,10 +351,12 @@ export default class ServiceView extends View {
   }
 
   syncProject(cx) {
-    const { spaceId, folder } = activeProject(this.source);
-    if (this.spaceId === spaceId && this.folder === folder) return false;
+    const { spaceId, folder, terminal = null } = activeProject(this.source);
+    if (this.spaceId === spaceId && this.folder === folder && this.terminal === terminal) return false;
     this.spaceId = spaceId;
     this.folder = folder;
+    this.terminal = terminal;
+    this.resetView();
     if (this.mode === "project") {
       this.loadList(cx);
       return true;
@@ -230,15 +365,16 @@ export default class ServiceView extends View {
   }
 
   loadList(cx, refresh = false) {
+    this.cacheVersion = cacheVersion;
     const version = ++this.listVersion;
+    const generation = cacheVersion;
     const folder = this.folder;
     const all = this.mode === "all";
     this.list = null;
-    this.selection = null;
     if (checking() || (!all && !folder)) return;
     const cacheKey = all ? "all" : `project:${pathKey(folder)}`;
     const cached = listCache.get(cacheKey);
-    if (!refresh && cached && Date.now() - cached.time < CACHE_TTL_MS) {
+    if (!refresh && !pendingMutations.size && cached && Date.now() - cached.time < CACHE_TTL_MS) {
       this.list = cached.list;
       return;
     }
@@ -258,9 +394,15 @@ export default class ServiceView extends View {
       } catch (error) {
         list = { error: errorText(error) };
       }
+      if (this.closed) return;
       if (this.syncProject(asyncContext)) asyncContext.notify();
       if (version !== this.listVersion) return;
-      if (!list.error) {
+      if (generation !== cacheVersion) {
+        this.loadList(asyncContext, true);
+        asyncContext.notify();
+        return;
+      }
+      if (!list.error && !pendingMutations.size) {
         listCache.delete(cacheKey);
         listCache.set(cacheKey, { list, time: Date.now() });
         if (listCache.size > CACHE_LIMIT) listCache.delete(listCache.keys().next().value);
@@ -271,19 +413,102 @@ export default class ServiceView extends View {
   }
 
   selectMode(mode, cx) {
+    if (mode === this.mode) return;
     this.mode = mode;
+    this.resetView();
     this.loadList(cx);
     cx.notify();
   }
 
-  selectScope(scope, cx) {
-    const { scope_id: id } = scope;
-    const selection = { scope, detail: { loading: true }, logs: { loading: true } };
-    this.selection = selection;
+  resetView() {
+    this.viewVersion++;
+    this.selection = null;
+    this.outcome = null;
+    this.input.blur();
+    this.input.set_value("");
+    this.inputError = null;
+  }
+
+  submitCommand(cx) {
+    if (checking() || this.closed || this.busy || this.mode !== "project") return;
+    if (this.syncProject(cx) || !this.folder) {
+      cx.notify();
+      return;
+    }
+    let argv;
+    let name;
+    const cwd = this.folder;
+    try {
+      argv = parseCommand(this.input.value());
+      name = commandName(cwd, argv);
+    } catch (error) {
+      this.inputError = errorText(error);
+      cx.notify();
+      return;
+    }
+    this.input.set_value("");
+    this.inputError = null;
+    this.outcome = null;
+    this.mutate(["ensure", name, "--cwd", cwd, "--json", "--", ...argv], cwd, cx, (reply, context) => {
+      this.outcome = startOutcome(reply);
+      if (isScope(this.outcome.scope) && this.outcome.scope.service_key.service_name === name
+        && this.outcome.scope.service_key.domain === DEFAULT_DOMAIN && reply.value.result !== "PORT_CONFLICT") {
+        this.selectScope(this.outcome.scope, context, true);
+      } else {
+        this.outcome.scope = null;
+      }
+    });
+  }
+
+  mutate(args, cwd, cx, complete) {
+    const version = this.viewVersion;
+    const request = {};
+    this.busy = true;
+    // 即使窗格關閉、回呼被取消，這段時間也不讓其他窗格快取舊清單。
+    pendingMutations.set(request, Date.now() + OPERATION_TIMEOUT_MS);
+    invalidateLists();
+    cx.spawn(async (context) => {
+      const reply = await operation(args, cwd);
+      pendingMutations.delete(request);
+      invalidateLists();
+      if (this.closed) return;
+      this.busy = false;
+      this.syncProject(context);
+      if (version === this.viewVersion) complete(reply, context);
+      this.loadList(context, true);
+      context.notify();
+    });
+    cx.notify();
+  }
+
+  renderCommand(colors, projectPath) {
+    const form = v_flex().gap(7).p(10).rounded(6).bg(colors.raised);
+    if (pathKey(projectPath) !== pathKey(this.folder)) {
+      form.child(sectionTitle(`執行目錄：${displayPath(this.folder)}`, colors));
+    }
+    form.child(Input.new(this.input).w_full().h(32).px(8).rounded(5).border_1()
+      .border_color(colors.border).bg(colors.surface).text_color(colors.foreground));
+    form.child(this.busy ? div().child("正在等待操作結果…")
+      : h_flex().child(action("start-service", "啟動服務", colors, (cx) => this.submitCommand(cx))));
+    if (this.inputError) form.child(div().text_color(colors.blocked).child(this.inputError));
+    return form;
+  }
+
+  selectScope(scope, cx, refresh = false) {
+    this.viewVersion++;
+    this.selection = { scope, readVersion: 0 };
+    this.loadSelection(this.selection, cx, refresh);
+  }
+
+  loadSelection(selection, cx, refresh = false) {
+    const { scope, scope: { scope_id: id } } = selection;
+    const version = ++selection.readVersion;
+    selection.detail = { loading: true };
+    selection.logs = { loading: true };
     cx.notify();
 
     const requests = {
-      detail: ["inspect", id, "--json"],
+      detail: ["inspect", id, "--json", ...(refresh ? ["--refresh"] : [])],
       logs: ["logs", id, "--lines", String(LOG_LINES), "--bytes", String(LOG_BYTES), "--json"],
     };
     for (const [kind, args] of Object.entries(requests)) {
@@ -292,19 +517,101 @@ export default class ServiceView extends View {
         try {
           const value = await query(args);
           const valid = kind === "detail"
-            ? isScope(value) && value.scope_id === id
+            ? sameScope(value, scope)
             : typeof value?.text === "string" && typeof value.truncated === "boolean";
           if (!valid) throw new Error("agent-proc 回傳的資料格式不相容。");
           result = { value };
         } catch (error) {
           result = { error: errorText(error) };
         }
+        if (this.closed) return;
         if (this.syncProject(asyncContext)) asyncContext.notify();
-        if (this.selection !== selection) return;
+        if (this.selection !== selection || version !== selection.readVersion) return;
         selection[kind] = result;
+        if (kind === "detail" && result.value && this.outcome?.scope?.scope_id === id) {
+          this.outcome.scope = result.value;
+        }
         asyncContext.notify();
       });
     }
+  }
+
+  previewStop(selection, cx) {
+    this.syncProject(cx);
+    if (this.closed || this.busy || this.selection !== selection || selection.preview || stopUnavailable(selection)) {
+      cx.notify();
+      return;
+    }
+    const preview = { loading: true };
+    selection.preview = preview;
+    selection.stopMessage = null;
+    cx.spawn(async (context) => {
+      const { code, value } = await operation(["stop", selection.scope.scope_id, "--dry-run", "--json"]);
+      if (this.closed) return;
+      this.syncProject(context);
+      if (this.selection === selection && selection.preview === preview) {
+        const matched = sameScope(value, selection.scope) && value.dry_run === true;
+        if (matched && code === 0 && value.stoppable === true && !value.error && !value.unstoppable_reason
+          && Array.isArray(value.argv) && Array.isArray(value.members)) {
+          selection.preview = { value };
+        } else {
+          selection.preview = null;
+          const reason = (matched && value.unstoppable_reason)
+            || ((matched || !value?.scope_id) && value?.error?.message);
+          selection.stopMessage = `無法預覽停止：${reason || "未取得可驗證的停止預覽。"}`;
+        }
+      }
+      context.notify();
+    });
+    cx.notify();
+  }
+
+  confirmStop(selection, preview, cx) {
+    this.syncProject(cx);
+    if (this.closed || this.busy || this.selection !== selection || selection.preview !== preview
+      || !preview.value || stopUnavailable(selection)) {
+      cx.notify();
+      return;
+    }
+    selection.preview = null;
+    const args = ["stop", preview.value.scope_id, "--json"];
+    this.mutate(args, undefined, cx, (reply, context) => {
+      selection.stopMessage = stopOutcome(reply, selection.scope);
+      this.loadSelection(selection, context, true);
+    });
+  }
+
+  renderStop(selection, colors) {
+    const panel = v_flex().gap(7).p(10).rounded(6).bg(colors.raised);
+    if (selection.stopMessage) panel.child(div().child(selection.stopMessage));
+    if (this.busy) return panel.child(div().child("正在等待操作結果…"));
+    const reason = stopUnavailable(selection);
+    const preview = selection.preview;
+    if (!preview) {
+      return panel.child(reason ? div().text_color(colors.muted).child(reason)
+        : action("preview-stop", "預覽停止", colors, (cx) => this.previewStop(selection, cx)));
+    }
+    if (preview.loading) panel.child(div().child("正在預覽停止…"));
+    const actions = h_flex().flex_wrap().gap(6);
+    if (preview.value) {
+      const { scope_id: id, service_key: key, cwd, argv, members } = preview.value;
+      panel.child(div().font_semibold().child("停止預覽"))
+        .child(div().child(`目標：${key.service_name} · ${id}`))
+        .child(div().child(`專案：${this.projectPath(key.project)}`))
+        .child(div().child(`執行網域：${key.domain}`))
+        .child(div().child(`工作目錄：${cwd ?? "—"}`))
+        .child(div().child(`命令引數：${JSON.stringify(argv)}`))
+        .child(sectionTitle("受影響程序", colors));
+      for (const member of members) {
+        panel.child(div().child(`PID ${member.pid}：${member.command ?? "—"}`));
+      }
+      if (reason) panel.child(div().child(reason));
+      else actions.child(action("confirm-stop", "確認停止", colors, (cx) => this.confirmStop(selection, preview, cx)));
+    }
+    return panel.child(actions.child(action("cancel-stop", "取消預覽", colors, (cx) => {
+      if (selection.preview === preview) selection.preview = null;
+      cx.notify();
+    })));
   }
 
   projectPath(id) {
@@ -320,13 +627,14 @@ export default class ServiceView extends View {
     const current = detail.value ?? scope;
     const panel = v_flex().gap(14)
       .child(action("back", "返回清單", colors, (cx) => {
+        this.viewVersion++;
         this.selection = null;
         cx.notify();
       }));
     const facts = v_flex().gap(7).p(13).rounded(6).bg(colors.raised)
       .child(h_flex().items_center().justify_between().gap(8)
         .child(div().flex_1().min_w(0).font_semibold().text_size(18).child(name))
-        .child(statusLabel(current.process_status, colors)))
+        .child(statusLabel(detail.value?.process_status ?? (detail.loading ? "…" : "UNKNOWN"), colors)))
       .child(scopeMetadata(current, colors))
       .child(div().text_size(11).text_color(colors.muted).child(`Scope：${scope.scope_id}`));
     if (this.mode === "all") facts.child(div().text_size(12).child(this.projectPath(project)));
@@ -356,7 +664,7 @@ export default class ServiceView extends View {
       logSection.child(div().p(12).rounded(6).bg(colors.chrome).text_size(12)
         .line_height(18).child(text || "沒有日誌。"));
     }
-    return panel.child(facts).child(logSection);
+    return panel.child(facts).child(this.renderStop(this.selection, colors)).child(logSection);
   }
 
   renderList(colors) {
@@ -387,7 +695,12 @@ export default class ServiceView extends View {
           ? notice("無法開啟服務窗格", this.splitError, colors, colors.blocked)
           : div().child("正在開啟右側服務窗格…"));
     }
+    expireMutations();
     this.syncProject(cx);
+    if (this.cacheVersion !== cacheVersion) {
+      this.loadList(cx, true);
+      if (this.selection && !this.busy) this.loadSelection(this.selection, cx, true);
+    }
     const root = this.list?.project?.root ?? this.folder;
     const all = this.mode === "all";
     const heading = all ? "全部專案" : root ? displayPath(root) : "目前專案";
@@ -395,7 +708,11 @@ export default class ServiceView extends View {
     const inset = this.source ? 10 : 16;
     const tools = h_flex().flex_wrap().gap(6)
       .child(action("refresh", "重新整理", colors, (context) => {
-        this.loadList(context, true);
+        if (!this.syncProject(context)) {
+          this.loadList(context, true);
+          if (this.selection) this.loadSelection(this.selection, context, true);
+          else if (this.outcome?.scope) this.selectScope(this.outcome.scope, context, true);
+        }
         context.notify();
       }));
     const header = v_flex().px(inset).py(12).gap(10).bg(colors.chrome)
@@ -411,10 +728,20 @@ export default class ServiceView extends View {
       ]))
       .child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).text_size(12).text_color(colors.muted).child(heading))
-        .child(div().text_size(11).text_color(colors.dim).child(count === undefined ? "唯讀" : `${count} 項服務`)));
+        .child(div().text_size(11).text_color(colors.dim).child(count === undefined ? "" : `${count} 項服務`)));
+    const content = v_flex().id(this.selection ? "service-details" : "service-list").flex_1().min_h(0)
+      .overflow_y_scrollbar().p(inset).gap(12);
+    if (!all && this.folder) content.child(this.renderCommand(colors, root));
+    if (this.outcome) {
+      content.child(notice("操作結果", outcomeMessage(this.outcome), colors));
+      if (!this.selection && this.outcome.scope) {
+        const { scope } = this.outcome;
+        content.child(action("last-result", "查看本次啟動結果", colors, (cx) => this.selectScope(scope, cx, true)));
+      }
+    }
+    content.child(this.selection ? this.renderSelection(colors) : this.renderList(colors));
     return v_flex().size_full().bg(colors.surface).text_color(colors.foreground).text_size(13)
       .child(header)
-      .child(v_flex().id(this.selection ? "service-details" : "service-list").flex_1().min_h(0)
-        .overflow_y_scrollbar().p(inset).child(this.selection ? this.renderSelection(colors) : this.renderList(colors)));
+      .child(content);
   }
 }

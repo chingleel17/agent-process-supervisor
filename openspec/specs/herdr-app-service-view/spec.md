@@ -1,7 +1,7 @@
 # herdr-app-service-view Specification
 
 ## Purpose
-在 herdr-app 提供唯讀的本機專案服務面板與跨專案總覽，讓使用者依服務身分查閱 supervisor 的狀態與日誌，不必啟動舊版終端多工器，也不改變服務的生命週期。
+在 herdr-app 提供本機專案服務面板與跨專案總覽，讓使用者依服務身分查閱 supervisor 的狀態與日誌，在來源目錄啟動服務，並預覽及確認停止單一服務。瀏覽、重新整理與關閉面板不改變服務的生命週期。
 
 ## Requirements
 
