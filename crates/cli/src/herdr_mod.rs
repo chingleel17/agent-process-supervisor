@@ -20,7 +20,7 @@ const FILES: [(&str, &[u8]); 2] = [
     ),
 ];
 const OPEN_COMMAND: &str = "agent-proc mod open --split";
-pub(super) const HELP: &str = "用法：agent-proc mod install [--force] [--json]\n      agent-proc mod open --split\n安裝內嵌的 Herdr App「agent-proc 服務」面板至 HERDR_APP_HOME/mods（預設 ~/.config/herdr-app/mods）。\n--force：備份後更新內容不同的檔案；--json：輸出安裝結果。\nopen --split：在 Herdr App 目前的本機終端右側開啟面板。";
+pub(super) const HELP: &str = "用法：agent-proc mod install [--force] [--json]\n      agent-proc mod open --split\n安裝內嵌的 Herdr App「agent-proc 服務」面板至 HERDR_APP_HOME/mods（預設 ~/.config/herdr-app/mods）。\n--force：備份後更新內容不同的檔案，更新後重新開啟面板；--json：輸出安裝結果。\nopen --split：在目前的本機終端右側開啟面板，可查看、啟動與確認停止服務。";
 
 pub(super) fn parse(args: &[String]) -> Result<Parsed, CliError> {
     let help = |arg: &String| matches!(arg.as_str(), "--help" | "-h");

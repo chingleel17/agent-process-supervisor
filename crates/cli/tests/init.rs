@@ -139,9 +139,12 @@ fn herdr_mod_conflict_preserves_all_files_and_force_backs_up_edits() {
     let app_home = area.root.join("Herdr 測試設定");
     let path = app_home.join("mods/agent-proc-services");
     let metadata = path.join("mod.json");
-    let original = b"{\"place\":\"left\"}";
+    let script = path.join("main.js");
+    let original_metadata = b"{\"place\":\"left\"}";
+    let original_script = b"// previous version\n";
     fs::create_dir_all(&path).unwrap();
-    fs::write(&metadata, original).unwrap();
+    fs::write(&metadata, original_metadata).unwrap();
+    fs::write(&script, original_script).unwrap();
     let install = |extra: &[&str]| {
         area.command_for("mod")
             .env("HERDR_APP_HOME", &app_home)
@@ -155,18 +158,32 @@ fn herdr_mod_conflict_preserves_all_files_and_force_backs_up_edits() {
     assert!(!rejected.status.success());
     let error: Value = serde_json::from_slice(&rejected.stdout).unwrap();
     assert_eq!(error["error"]["code"], "MOD_CONFLICT");
-    assert_eq!(fs::read(&metadata).unwrap(), original);
-    assert!(!path.join("main.js").exists());
+    assert_eq!(fs::read(&metadata).unwrap(), original_metadata);
+    assert_eq!(fs::read(&script).unwrap(), original_script);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
 
     let updated = install(&["--force"]);
     assert!(updated.status.success(), "{updated:?}");
     let report: Value = serde_json::from_slice(&updated.stdout).unwrap();
     assert_eq!(report["status"], "installed");
-    let backup = &report["backups"][0];
-    assert_eq!(backup["path"], json!(&metadata));
+    let backups = report["backups"].as_array().unwrap();
+    assert_eq!(backups.len(), 2);
+    for (path, original) in [
+        (&script, original_script.as_slice()),
+        (&metadata, original_metadata.as_slice()),
+    ] {
+        let backup = backups
+            .iter()
+            .find(|backup| backup["path"] == json!(path))
+            .unwrap();
+        assert_eq!(
+            fs::read(backup["backup"].as_str().unwrap()).unwrap(),
+            original
+        );
+    }
     assert_eq!(
-        fs::read(backup["backup"].as_str().unwrap()).unwrap(),
-        original
+        fs::read(&script).unwrap(),
+        include_bytes!("../../../mods/agent-proc-services/main.js")
     );
     assert_eq!(
         fs::read(&metadata).unwrap(),
