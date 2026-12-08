@@ -178,6 +178,21 @@ pub struct LogSizeWarning {
 }
 
 impl ScopeSummary {
+    /// 尚未恢復的他域 scope 不可用本機相同 PID 重新取得控制權。
+    pub fn needs_remote_verification(&self) -> bool {
+        self.service_key.domain.0 != "local"
+            && self.process_status == ProcessStatus::Unknown
+            && !self.boundary_verified
+    }
+
+    pub fn persistence_warning(&self) -> Option<&'static str> {
+        (self.host_surface == "managed"
+            && self.ownership == Ownership::Managed
+            && self.boundary_quality == BoundaryQuality::Unverified
+            && self.boundary_reference.is_some())
+        .then_some("PERSISTENCE_UNVERIFIED")
+    }
+
     pub fn stoppable(&self) -> bool {
         matches!(self.ownership, Ownership::Managed | Ownership::Descendant)
             && (if self.host_surface == "herdr" {
@@ -198,7 +213,8 @@ impl Serialize for ScopeSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut state = serializer.serialize_struct(
             "ScopeSummary",
-            20 + usize::from(self.log_size_warning.is_some()),
+            20 + usize::from(self.log_size_warning.is_some())
+                + usize::from(self.persistence_warning().is_some()),
         )?;
         state.serialize_field("scope_id", &self.scope_id)?;
         state.serialize_field("service_key", &self.service_key)?;
@@ -211,6 +227,9 @@ impl Serialize for ScopeSummary {
         state.serialize_field("host_surface", &self.host_surface)?;
         state.serialize_field("ownership", &self.ownership)?;
         state.serialize_field("boundary_quality", &self.boundary_quality)?;
+        if let Some(warning) = self.persistence_warning() {
+            state.serialize_field("persistence_warning", warning)?;
+        }
         state.serialize_field("boundary_reference", &self.boundary_reference)?;
         state.serialize_field("boundary_verified", &self.boundary_verified)?;
         state.serialize_field("stoppable", &self.stoppable())?;

@@ -100,6 +100,7 @@ pub struct Coordinator {
     matched: Mutex<HashMap<ScopeId, Vec<MatchCriterion>>>,
     lock_wait: Duration,
     reconcile_interval: u64,
+    health_interval: u64,
     background: Mutex<Option<BackgroundWorker>>,
 }
 
@@ -164,11 +165,25 @@ pub fn reconcile_interval(value: Option<&str>) -> Result<u64, CoreError> {
 }
 
 pub fn reconcile_interval_from_env() -> Result<u64, CoreError> {
-    match std::env::var("AGENT_PROC_HERDR_RECONCILE_INTERVAL_SECONDS") {
+    interval_from_env("AGENT_PROC_HERDR_RECONCILE_INTERVAL_SECONDS")
+}
+
+pub fn health_interval_from_env() -> Result<u64, CoreError> {
+    interval_from_env("AGENT_PROC_HEALTH_INTERVAL_SECONDS")
+}
+
+fn interval_from_env(name: &str) -> Result<u64, CoreError> {
+    match std::env::var(name) {
         Ok(value) => reconcile_interval(Some(&value)),
         Err(std::env::VarError::NotPresent) => reconcile_interval(None),
         Err(std::env::VarError::NotUnicode(_)) => reconcile_interval(Some("invalid")),
     }
+    .map_err(|_| {
+        error(
+            ErrorCode::InvalidRequest,
+            format!("{name} 須為 0..=3600 的十進位秒數"),
+        )
+    })
 }
 
 impl Coordinator {
@@ -203,6 +218,7 @@ impl Coordinator {
             matched: Mutex::new(HashMap::new()),
             lock_wait: LOCK_WAIT,
             reconcile_interval: 0,
+            health_interval: 0,
             background: Mutex::new(None),
         }
     }
@@ -223,22 +239,37 @@ impl Coordinator {
         self
     }
 
+    pub fn with_health_interval(mut self, seconds: u64) -> Self {
+        self.health_interval = seconds;
+        self
+    }
+
     pub(crate) fn with_log_retention(mut self, policy: log_retention::LogRetention) -> Self {
         self.log_retention = Some(policy);
         self
     }
 
-    /// 週期只處理已登錄 Herdr scope；單鍵繁忙時略過，不阻塞其他鍵。
+    /// 校正已登錄的 Herdr scope；單鍵繁忙時略過，不阻塞其他鍵。
     pub fn reconcile_known(&self) -> Result<(), CoreError> {
-        self.reconcile_known_while(|| false)
+        self.reconcile_known_while(true, false, false, || false)
     }
 
-    fn reconcile_known_while(&self, cancelled: impl Fn() -> bool) -> Result<(), CoreError> {
+    fn reconcile_known_while(
+        &self,
+        herdr: bool,
+        managed: bool,
+        startup: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), CoreError> {
+        let mut first_error = None;
         for scope in self.registry.list(None)? {
             if cancelled() {
                 break;
             }
-            if scope.host_surface != "herdr"
+            let is_herdr = scope.host_surface == "herdr";
+            if scope.service_key.domain.0 != "local"
+                || (startup && scope.process_status != ProcessStatus::Unknown)
+                || !(is_herdr && herdr || scope.host_surface == "managed" && managed)
                 || matches!(
                     scope.process_status,
                     ProcessStatus::ReleasedUnverified
@@ -248,31 +279,72 @@ impl Coordinator {
             {
                 continue;
             }
-            let mutex = self.service_mutex(&scope.service_key)?;
-            let Ok(_guard) = mutex.try_lock() else {
-                continue;
-            };
-            let Some(mut record) = self.registry.find(&scope.scope_id)? else {
-                continue;
-            };
-            // 列舉後、取得同鍵鎖前，scope 可能已被停止或結案。
-            if matches!(
-                record.summary.process_status,
-                ProcessStatus::ReleasedUnverified | ProcessStatus::Failed | ProcessStatus::Stopped
-            ) {
-                continue;
+            if let Err(cause) = self.reconcile_one(&scope, startup) {
+                first_error.get_or_insert(cause);
             }
-            if let Some(pending) = self.registry.pending_for_scope(&scope.scope_id)? {
-                if pending.phase.no_input_proven() {
-                    continue;
-                }
-                if self.reconcile_pending(&pending)? {
-                    continue;
-                }
-            }
-            let _ = self.verify(&mut record)?;
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn reconcile_one(&self, scope: &ScopeSummary, startup: bool) -> Result<(), CoreError> {
+        let mutex = self.service_mutex(&scope.service_key)?;
+        let Ok(_guard) = mutex.try_lock() else {
+            return Ok(());
+        };
+        let Some(mut record) = self.registry.find(&scope.scope_id)? else {
+            return Ok(());
+        };
+        // 列舉後、取得同鍵鎖前，scope 可能已被停止或結案。
+        let status = record.summary.process_status;
+        if matches!(
+            status,
+            ProcessStatus::ReleasedUnverified | ProcessStatus::Failed | ProcessStatus::Stopped
+        ) || (startup && status != ProcessStatus::Unknown)
+        {
+            return Ok(());
+        }
+        if record.summary.host_surface != "herdr" {
+            return self.check_known_process(&mut record);
+        }
+        if let Some(pending) = self.registry.pending_for_scope(&scope.scope_id)?
+            && (pending.phase.no_input_proven() || self.reconcile_pending(&pending)?)
+        {
+            return Ok(());
+        }
+        self.verify(&mut record)?;
         Ok(())
+    }
+
+    fn check_known_process(&self, record: &mut ScopeRecord) -> Result<(), CoreError> {
+        let scope = &record.summary;
+        let launch = self.registry.get_launch(&scope.scope_id)?;
+        let Some((pid, start)) = launch
+            .and_then(|entry| entry.root_pid)
+            .zip(record.pid_start_time)
+        else {
+            return Ok(());
+        };
+        let domain = &scope.service_key.domain;
+        if scope.process_status == ProcessStatus::Running
+            && self
+                .observer
+                .inspect(domain, pid)
+                .ok()
+                .flatten()
+                .is_some_and(|identity| {
+                    identity.pid == pid
+                        && identity.domain == *domain
+                        && identity.start_time == start
+                })
+        {
+            record.summary.last_verified = Some(self.clock.now());
+        } else if self.verify_os(record).is_err() {
+            record.summary.process_status = ProcessStatus::Unknown;
+            record.summary.boundary_verified = false;
+            record.summary.readiness = Readiness::Unknown;
+            record.summary.last_verified = Some(self.clock.now());
+        }
+        self.registry.save(&record.summary)
     }
 
     fn ensure(&self, request: &EnsureRequest) -> Result<Response, CoreError> {
@@ -902,6 +974,9 @@ impl Coordinator {
         record: &mut ScopeRecord,
     ) -> Result<(bool, Option<ProcessIdentity>), CoreError> {
         let previous = record.summary.process_status;
+        if record.summary.needs_remote_verification() {
+            return Ok((false, None));
+        }
         let previous_surface = record.summary.surface_status;
         let (alive, identity) = self.verify_os(record)?;
         if record.summary.host_surface != "herdr" {
@@ -1188,7 +1263,27 @@ impl Coordinator {
                 // root 可先退出；由 backend 的完整邊界證據判斷後代，不只查 root PID。
                 // 狀態不明時不可視為已退出，交由呼叫端決定拒絕或僅更新顯示。
                 match self.backend.inspect(boundary, identity)? {
-                    ProcessStatus::Running | ProcessStatus::Starting => alive = true,
+                    ProcessStatus::Running | ProcessStatus::Starting => {
+                        // Registry 重開後為 UNKNOWN。即使 boundary 還在，若原 root 仍活著，
+                        // 也要核對其命令；root 已退出則依 backend 的原邊界與後代證據。
+                        alive = true;
+                        if scope.process_status == ProcessStatus::Unknown {
+                            let evidence = self
+                                .observer
+                                .observe_process(&identity.domain, identity.pid);
+                            alive = match evidence.start_time {
+                                Evidence::Present(start) if start == identity.start_time => {
+                                    matches!(evidence.argv, Evidence::Present(argv)
+                                        if launch.as_ref().is_some_and(|entry| self.recovered_argv_matches(
+                                            &scope.service_key, &record.argv_fingerprint, &entry.argv_redacted, &argv)))
+                                }
+                                Evidence::Missing(MissingReason::ProcessExited)
+                                | Evidence::Present(_) => true,
+                                Evidence::Missing(_) => false,
+                            };
+                            unknown = !alive;
+                        }
+                    }
                     ProcessStatus::Unknown => unknown = true,
                     _ => {}
                 }
@@ -1219,6 +1314,32 @@ impl Coordinator {
                 .remove(&scope.scope_id);
         }
         Ok((alive, identity))
+    }
+
+    fn recovered_argv_matches(
+        &self,
+        key: &ServiceKey,
+        fingerprint: &str,
+        saved: &[String],
+        observed: &[String],
+    ) -> bool {
+        let Some(program) = saved.first() else {
+            return false;
+        };
+        let windows = windows_domain(key);
+        if observed_argv_fingerprint(self.paths.as_ref(), program, observed, windows) == fingerprint
+        {
+            return true;
+        }
+        #[cfg(windows)]
+        if fingerprint_argv(saved, windows) == fingerprint {
+            return agent_proc_platform_windows::command_resolution::batch_root_matches(
+                program,
+                &saved[1..],
+                observed,
+            );
+        }
+        false
     }
 
     fn verify_observed(
@@ -1829,6 +1950,9 @@ impl Coordinator {
                         Err(std::sync::TryLockError::WouldBlock) => continue,
                         Err(std::sync::TryLockError::Poisoned(_)) => return Err(lock_error(())),
                     };
+                    if scope.needs_remote_verification() {
+                        continue;
+                    }
                     if let Some(pending) = self.registry.pending_for_scope(&scope.scope_id)? {
                         let _ = self.reconcile_pending(&pending)?;
                     }
@@ -1877,6 +2001,7 @@ impl Coordinator {
     fn inspect(&self, request: &InspectRequest) -> Result<Response, CoreError> {
         let mut record = self.resolve(&request.target)?;
         if request.refresh
+            && !record.summary.needs_remote_verification()
             && !matches!(
                 record.summary.process_status,
                 ProcessStatus::Stopped | ProcessStatus::Failed | ProcessStatus::ReleasedUnverified
@@ -1919,6 +2044,7 @@ impl Coordinator {
                 start_time,
             });
         let identities = match (record.summary.boundary_reference.as_ref(), root_identity) {
+            _ if record.summary.needs_remote_verification() => Vec::new(),
             (Some(boundary), Some(identity))
                 if record.summary.ownership == Ownership::Managed
                     && record.summary.host_surface == "managed" =>
@@ -2328,9 +2454,6 @@ impl RequestHandler for Coordinator {
             .log_retention
             .as_ref()
             .is_some_and(log_retention::LogRetention::cleanup_enabled);
-        if self.reconcile_interval == 0 && !cleanup {
-            return;
-        }
         let mut background = self
             .background
             .lock()
@@ -2344,24 +2467,38 @@ impl RequestHandler for Coordinator {
         let reconcile =
             (self.reconcile_interval != 0).then(|| Duration::from_secs(self.reconcile_interval));
         let coordinator = Arc::clone(&self);
+        let health = (self.health_interval != 0).then(|| Duration::from_secs(self.health_interval));
         let handle = thread::spawn(move || {
             let cancelled = || worker_cancel.load(Ordering::Acquire);
+            // SQLite 開啟時已撤回舊停止權。即使關閉週期監看，也要做一次開機後校正。
+            let _ = coordinator.reconcile_known_while(true, true, true, cancelled);
             let mut next_sweep = cleanup.then(Instant::now);
             let mut next_reconcile = reconcile.map(|interval| Instant::now() + interval);
+            let mut next_health = health.map(|interval| Instant::now() + interval);
             while !cancelled() {
                 let now = Instant::now();
                 if next_sweep.is_some_and(|due| due <= now) {
                     coordinator.prune_logs(cancelled);
                     next_sweep = Some(Instant::now() + log_retention::SWEEP_INTERVAL);
                 }
-                if let Some(interval) = reconcile
-                    && next_reconcile.is_some_and(|due| due <= now)
-                    && !cancelled()
-                {
-                    let _ = coordinator.reconcile_known_while(cancelled);
-                    next_reconcile = Some(Instant::now() + interval);
+                let herdr_due = next_reconcile.is_some_and(|due| due <= now);
+                let health_due = next_health.is_some_and(|due| due <= now);
+                if (herdr_due || health_due) && !cancelled() {
+                    let _ =
+                        coordinator.reconcile_known_while(herdr_due, health_due, false, cancelled);
+                    if herdr_due {
+                        next_reconcile = reconcile.map(|interval| Instant::now() + interval);
+                    }
+                    if health_due {
+                        next_health = health.map(|interval| Instant::now() + interval);
+                    }
                 }
-                let Some(next) = next_sweep.into_iter().chain(next_reconcile).min() else {
+                let Some(next) = next_sweep
+                    .into_iter()
+                    .chain(next_reconcile)
+                    .chain(next_health)
+                    .min()
+                else {
                     break;
                 };
                 if receiver.recv_timeout(next.saturating_duration_since(Instant::now()))

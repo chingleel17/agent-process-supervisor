@@ -481,6 +481,7 @@ pub fn build_handler(
         )
         .with_placement(crate::placement::PlacementEngine::new(herdr))
         .with_log_retention(retention)
+        .with_health_interval(crate::coordinator::health_interval_from_env()?)
         .with_reconcile_interval(crate::coordinator::reconcile_interval_from_env()?),
     ))
 }
