@@ -1,6 +1,6 @@
 import { div, View } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
-import { checking, closeOverlay, exec, focused, panes, props, run, spaces, theme } from "herdr";
+import { checking, closeOverlay, exec, focused, panes, props, run, spaces, theme, window as appWindow } from "herdr";
 import { createHash } from "crypto";
 
 const CLI = "agent-proc";
@@ -16,6 +16,10 @@ const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/;
 const DEFAULT_DOMAIN = "local";
 const CACHE_TTL_MS = 60000;
 const CACHE_LIMIT = 32;
+// layout block 以 props.role = "status" 掛載為狀態欄指示器。
+const STATUS_ROLE = "status";
+// daemon 每 15 秒核對 managed 服務健康，清單不需 --refresh 即可反映狀態。
+const STATUS_POLL_MS = 10000;
 const START_MESSAGES = new Map([
   ["STARTED", "已啟動"],
   ["REUSED_EXISTING", "已在執行"],
@@ -120,6 +124,10 @@ async function query(args, cwd) {
   } catch {
     throw new Error("agent-proc 未回傳有效 JSON，請確認 CLI 版本相容。");
   }
+}
+
+export function runningCount(scopes) {
+  return scopes.filter((scope) => scope.process_status === "RUNNING").length;
 }
 
 function errorText(error) {
@@ -265,6 +273,11 @@ function notice(title, body, colors, tone = colors.accent) {
 export default class ServiceView extends View {
   init(initialProps, cx) {
     const instance = props() ?? initialProps;
+    if (instance?.role === STATUS_ROLE) {
+      this.status = { count: null, error: null, busy: false, version: -1 };
+      if (!checking()) cx.timer.every(STATUS_POLL_MS, (context) => this.pollStatus(context));
+      return;
+    }
     this.source = instance?.source ?? null;
     this.overlay = instance?.overlay ?? null;
     this.splitRequest = null;
@@ -305,6 +318,42 @@ export default class ServiceView extends View {
     this.closed = true;
     pendingSplits.delete(this.splitRequest);
     this.input?.release();
+  }
+
+  pollStatus(cx) {
+    if (this.closed || this.status.busy || appWindow()?.visible === false) return;
+    this.status.busy = true;
+    const version = cacheVersion;
+    cx.spawn(async (asyncContext) => {
+      let next;
+      try {
+        const { scopes } = await query(["list", "--all", "--json"]);
+        if (!Array.isArray(scopes)) throw new Error("agent-proc 的服務清單格式不相容。");
+        next = { count: runningCount(scopes), error: null };
+      } catch (error) {
+        next = { count: null, error: errorText(error) };
+      }
+      this.status = { ...next, busy: false, version };
+      if (!this.closed) asyncContext.notify();
+    });
+  }
+
+  renderStatus(cx, colors) {
+    // 首次繪製或面板操作使清單失效時立即重新計數。
+    if (!checking() && this.status.version !== cacheVersion) this.pollStatus(cx);
+    const { count, error } = this.status;
+    const shown = count ?? "—";
+    const dot = error ? colors.blocked : count ? colors.idle : colors.dim;
+    const tip = error
+      ? `agent-proc 狀態讀取失敗：${error.slice(0, 200)}`
+      : `${shown} 項服務執行中。點擊開啟 agent-proc 服務面板。`;
+    return h_flex().id("agent-proc-status").size_full().px(10).gap(6).items_center()
+      .bg(colors.chrome).border_t(1).border_color(colors.border)
+      .text_size(11.8).text_color(colors.muted).cursor_pointer()
+      .hover((style) => style.text_color(colors.foreground)).tooltip(tip)
+      .on_click(() => run("mod.open", { name: MOD_NAME }))
+      .child(div().flex_none().size(7).rounded(4).bg(dot))
+      .child(div().truncate().child(`${shown} proc`));
   }
 
   openSplit(cx) {
@@ -689,6 +738,7 @@ export default class ServiceView extends View {
 
   render(cx) {
     const colors = theme();
+    if (this.status) return this.renderStatus(cx, colors);
     if (this.overlay) {
       return v_flex().size_full().bg(colors.surface).text_color(colors.foreground).p(12)
         .child(this.splitError
