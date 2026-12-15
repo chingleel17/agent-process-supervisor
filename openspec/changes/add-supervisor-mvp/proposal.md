@@ -2,7 +2,7 @@
 
 ## Why
 
-Agent 常啟動 Vite、API、watcher 等服務，造成重複啟動、port 衝突、輸出混入對話、來源不明與難以關閉；而 Agent 結束並不代表服務可以停止。需要一個安裝一次、跨專案共用的本機 supervisor，提供冪等啟動、落點可控、集中查看與「只有使用者明確要求才停止」的安全模型（依據 `agent-process-supervisor-project-spec.md` v1.5 第一階段）。
+Agent 常啟動 Vite、API、watcher 等服務，造成重複啟動、port 衝突、輸出混入對話、來源不明與難以關閉；而 Agent 結束並不代表服務可以停止。需要一個安裝一次、跨專案共用的本機 supervisor，提供冪等啟動、落點可控、集中查看與「只有使用者明確要求才停止」的安全模型（依據 `../../../docs/planning/agent-process-supervisor-project-spec.md` v1.5 第一階段）。
 
 ## What Changes
 

@@ -2,7 +2,7 @@
 
 ## Context
 
-repo 目前沒有任何產品程式碼，只有主規格 `agent-process-supervisor-project-spec.md` v1.5 與三份工單（`m0-m3-tasks.md`、`m4-m5-tasks.md`、`m2-m6-tasks.md`）。根目錄的 `package.json`（devloop-supervisor）與 `devloop.config.json` 是既有的示範工具，與本產品無關，本變更不碰。動機見 proposal.md - Why；行為契約見各 `specs/*/spec.md`。
+repo 目前沒有任何產品程式碼，只有主規格 `../../../docs/planning/agent-process-supervisor-project-spec.md` v1.5 與三份工單（`../../../docs/planning/m0-m3-tasks.md`、`../../../docs/planning/m4-m5-tasks.md`、`../../../docs/planning/m2-m6-tasks.md`）。根目錄的 `package.json`（devloop-supervisor）與 `devloop.config.json` 是既有的示範工具，與本產品無關，本變更不碰。動機見 proposal.md - Why；行為契約見各 `specs/*/spec.md`。
 
 主要約束：
 - Windows 11 為 MVP 驗收基準（L01–L12、L14–L16 的核心部分必過）；macOS／Linux 提供基本功能並通過主規格 §14 的基本功能驗收，完整驗收與 herdr 支援列入下一版；WSL runner 屬第二階段。

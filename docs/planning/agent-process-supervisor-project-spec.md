@@ -367,7 +367,7 @@ fixture 需涵蓋慢啟動、port 漂移、不健康、外部退出、多層後�
 
 2026-11-12：v1.5 補充平台驗收範圍：MVP 以 Windows 為驗收基準；macOS／Linux 提供基本功能並通過基本功能驗收，herdr 在這兩個平台不列入 MVP 驗收；補充 Linux cgroup 委派、systemd-logind、macOS process group 與 Unix socket 路徑長度等限制。完整跨平台驗收列入下一版。
 
-2026-11-12：M0-S7 spike 結論納入 §5：Windows 具名 Job 需由每個 scope 的輔助程序持有 handle 才能在 daemon 重啟後重連（使用者選定方案 A），並以 `CREATE_NO_WINDOW` 取代 `DETACHED_PROCESS`。證據見 `docs/spikes/m0-s7.md`、`docs/spikes/m0-s7-handle-holder.md`。
+2026-11-12：M0-S7 spike 結論納入 §5：Windows 具名 Job 需由每個 scope 的輔助程序持有 handle 才能在 daemon 重啟後重連（使用者選定方案 A），並以 `CREATE_NO_WINDOW` 取代 `DETACHED_PROCESS`。證據見 `../spikes/m0-s7.md`、`../spikes/m0-s7-handle-holder.md`。
 
 平台 skills 路徑依官方文件查核；實作時鎖定並驗證目標版本：
 

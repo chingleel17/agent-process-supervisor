@@ -11,3 +11,7 @@ members = [
 ]
 exclude = ["spikes/m0-s7"]
 resolver = "3"
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/chingleel17/agent-process-supervisor"

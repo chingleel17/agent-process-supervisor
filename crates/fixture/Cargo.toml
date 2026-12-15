@@ -3,6 +3,8 @@ name = "agent-proc-fixture"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "agent-proc-fixture"
