@@ -53,7 +53,8 @@ async function loadView(herdr) {
     },
     herdr: {
       checking: () => false, theme: () => ({}),
-      panes: () => [], focused: () => null, props: () => null, exec() {}, run() {}, closeOverlay() {}, ...herdr,
+      panes: () => [], focused: () => null, props: () => null, exec() {}, run() {}, closeOverlay() {},
+      window: () => null, ...herdr,
     },
   };
   const module = new SourceTextModule(mod);
@@ -387,6 +388,51 @@ test("缺少 CLI 與查詢錯誤各自呈現", async () => {
   view.loadList(context);
   await pending;
   assert.match(output(), /無法查詢服務：fixture query failed/);
+});
+
+test("狀態欄計數執行中服務、呈現錯誤並以 mod.open 開啟面板", async () => {
+  let result;
+  const calls = [];
+  const runs = [];
+  const timers = [];
+  const createView = await loadView({
+    theme: () => ({ idle: "green", dim: "gray", blocked: "red" }),
+    spaces: () => [],
+    props: () => ({ role: "status" }),
+    async exec(command, args) {
+      calls.push([command, ...args]);
+      if (!result) throw new Error("No such file or directory (os error 2)");
+      return result;
+    },
+    run(command, args) { runs.push({ command, args }); },
+  });
+  let pending;
+  const context = {
+    notify() {},
+    spawn(callback) { pending = callback(context); },
+    timer: { every(delay, callback) { timers.push({ delay, callback }); } },
+  };
+  const view = createView(undefined, context);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 10000);
+  const text = () => descendants(view.render(context)).filter((item) => typeof item === "string").join("\n");
+  assert.equal(text(), "— proc");
+  await pending;
+  assert.equal(text(), "— proc");
+  assert.equal(view.status.error.includes("找不到 agent-proc"), true);
+  assert.deepEqual(calls[0], ["agent-proc", "list", "--all", "--json"]);
+
+  const scope = (status) => ({ process_status: status });
+  result = { code: 0, stderr: "", stdout: JSON.stringify({ scopes: ["RUNNING", "FAILED", "RUNNING", "STOPPED"].map(scope) }) };
+  timers[0].callback(context);
+  await pending;
+  assert.equal(text(), "2 proc");
+  assert.equal(view.status.error, null);
+  assert.equal(calls.length, 2);
+
+  const root = view.render(context);
+  root.click();
+  assert.deepEqual(runs, [{ command: "mod.open", args: { name: "agent-proc-services" } }]);
 });
 
 test("實際 daemon：背景啟動、重用、衝突與自然退出後按 scope 刷新", async (t) => {

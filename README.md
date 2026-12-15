@@ -39,6 +39,13 @@ Windows 是 MVP 的驗收基準；macOS 與 Linux 規劃提供基本功能。現
 
 從 Herdr App 命令面板選「agent-proc 服務」，或執行 `agent-proc mod open --split`。在「目前專案」確認顯示的執行目錄，輸入例如 `npm run dev` 或 `npm run build`，再按「啟動服務」。同一目錄的等價命令可重用同一服務；面板會顯示本次 scope 與最近日誌。短命程序結束後，可用「重新整理」查看已知狀態；面板不會自動重啟它。
 
+若要在 Herdr App 底部狀態欄顯示執行中服務數，請在個人 layout 的狀態列（`row`）加入以下 block。它每 10 秒讀取一次 `agent-proc list --all --json`，顯示狀態點與 `N proc`，點擊即開啟服務面板：
+
+```json
+{ "id": "agent-proc", "type": "block", "size": { "px": 80 },
+  "content": { "mod": "agent-proc-services", "props": { "role": "status" } } }
+```
+
 輸入限單一程式與引數。用單引號或雙引號包住含空白或空的引數；反斜線原樣保留。面板不展開變數或萬用字元，也不接受換行、未閉合引號或未加引號的 `| & ; < >`。不支援管線、重新導向或串接多條命令。
 
 在「目前專案」或「全部專案」選取一筆服務，按「預覽停止」核對專案、scope 與受影響程序，再按「確認停止」。取消預覽或關閉窗格都不會停止服務；OBSERVED 外部服務只能查看。若操作結果待確認，面板會重新查詢狀態，不會重送命令。
