@@ -152,6 +152,26 @@ pub(crate) fn prepare(program: &str, args: &[String]) -> io::Result<PreparedComm
     })
 }
 
+/// 冷啟動時重建曾交給 CreateProcess 的批次命令列，只比對、不執行。
+pub fn batch_root_matches(program: &str, args: &[String], observed: &[String]) -> bool {
+    if !observed
+        .first()
+        .is_some_and(|word| word.eq_ignore_ascii_case("cmd.exe"))
+    {
+        return false;
+    }
+    let Ok((script, Kind::Batch)) = resolve(program) else {
+        return false;
+    };
+    let Ok(command_line) = batch_command_line(&script, args) else {
+        return false;
+    };
+    let Ok(text) = String::from_utf16(&command_line[..command_line.len() - 1]) else {
+        return false;
+    };
+    matches!(crate::observer::parse_argv(&text), agent_proc_core::evidence::Evidence::Present(expected) if expected == observed)
+}
+
 /// 沿用 managed 的解析與批次引數規則，前景執行並等待原始退出狀態。
 pub fn run_foreground(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     let (resolved, kind) = resolve(program)?;

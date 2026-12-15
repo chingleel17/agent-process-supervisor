@@ -38,6 +38,19 @@ jobs:
       - name: Test
         timeout-minutes: 15
         run: cargo test --workspace
+      - name: Verify Linux cgroup delegation and process-group fallback
+        if: runner.os == 'Linux'
+        run: |
+          for pair in 'no PROCESS_GROUP' 'yes LINUX_CGROUP'; do
+            read -r delegate boundary <<< "$pair"
+            sudo systemd-run --quiet --wait --collect --pipe --uid="$(id -un)" \
+              --property="Delegate=$delegate" /usr/bin/python3 \
+              "$PWD/scripts/test-linux-delegation.py" "$PWD/target/debug" "$boundary"
+          done
+      - name: Verify managed service survives a controlling-terminal hangup
+        if: runner.os != 'Windows'
+        timeout-minutes: 3
+        run: python3 scripts/test-posix-terminal.py target/debug
 
   # 與作業系統無關的靜態檢查只在 Linux 跑一次，避免隨 OS matrix 重複計費。
   lint:

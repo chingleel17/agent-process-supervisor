@@ -26,6 +26,7 @@ function element() {
         if (key === "children") children.push(...args[0]);
         if (key === "id") target.identifier = args[0];
         if (key === "on_click") target.click = args[0];
+        if (key === "selectable") target.isSelectable = args[0];
         return node;
       };
     },
@@ -37,12 +38,21 @@ function descendants(node) {
   return typeof node === "string" ? [node] : [node, ...node.nodes.flatMap(descendants)];
 }
 
+const htmlCharacters = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" };
+
 async function loadView(herdr) {
   const exports = {
     crypto: { createHash },
     "gpui-kit": { div: element, View: class {} },
     "gpui-base": {
       h_flex: element, v_flex: element,
+      TextView: {
+        html(id, html) {
+          const text = html.replace(/^<textarea>\n?/, "").replace(/<\/textarea>$/, "")
+            .replace(/&(amp|lt|gt|quot|#39);/g, (entity) => htmlCharacters[entity]);
+          return Object.assign(element().id(id).child(text), { html });
+        },
+      },
       InputState: {
         new() {
           let text = "";
@@ -53,7 +63,8 @@ async function loadView(herdr) {
     },
     herdr: {
       checking: () => false, theme: () => ({}),
-      panes: () => [], focused: () => null, props: () => null, exec() {}, run() {}, closeOverlay() {}, ...herdr,
+      panes: () => [], focused: () => null, props: () => null, exec() {}, run() {}, closeOverlay() {},
+      window: () => null, ...herdr,
     },
   };
   const module = new SourceTextModule(mod);
@@ -389,6 +400,51 @@ test("缺少 CLI 與查詢錯誤各自呈現", async () => {
   assert.match(output(), /無法查詢服務：fixture query failed/);
 });
 
+test("狀態欄計數執行中服務、呈現錯誤並以 mod.open 開啟面板", async () => {
+  let result;
+  const calls = [];
+  const runs = [];
+  const timers = [];
+  const createView = await loadView({
+    theme: () => ({ idle: "green", dim: "gray", blocked: "red" }),
+    spaces: () => [],
+    props: () => ({ role: "status" }),
+    async exec(command, args) {
+      calls.push([command, ...args]);
+      if (!result) throw new Error("No such file or directory (os error 2)");
+      return result;
+    },
+    run(command, args) { runs.push({ command, args }); },
+  });
+  let pending;
+  const context = {
+    notify() {},
+    spawn(callback) { pending = callback(context); },
+    timer: { every(delay, callback) { timers.push({ delay, callback }); } },
+  };
+  const view = createView(undefined, context);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 10000);
+  const text = () => descendants(view.render(context)).filter((item) => typeof item === "string").join("\n");
+  assert.equal(text(), "— proc");
+  await pending;
+  assert.equal(text(), "— proc");
+  assert.equal(view.status.error.includes("找不到 agent-proc"), true);
+  assert.deepEqual(calls[0], ["agent-proc", "list", "--all", "--json"]);
+
+  const scope = (status) => ({ process_status: status });
+  result = { code: 0, stderr: "", stdout: JSON.stringify({ scopes: ["RUNNING", "FAILED", "RUNNING", "STOPPED"].map(scope) }) };
+  timers[0].callback(context);
+  await pending;
+  assert.equal(text(), "2 proc");
+  assert.equal(view.status.error, null);
+  assert.equal(calls.length, 2);
+
+  const root = view.render(context);
+  root.click();
+  assert.deepEqual(runs, [{ command: "mod.open", args: { name: "agent-proc-services" } }]);
+});
+
 test("實際 daemon：背景啟動、重用、衝突與自然退出後按 scope 刷新", async (t) => {
   await mkdir("target", { recursive: true });
   const root = await mkdtemp(resolve("target/herdr-start-"));
@@ -544,6 +600,55 @@ async function panelHarness(exec, sourceProject = "/project/a") {
     },
   };
 }
+
+test("日誌移除終端機跳脫碼並收斂空行，詳情和日誌可選取且跳脫 HTML", async () => {
+  const special = `<b title="x">'&</textarea>`;
+  const escaped = "&lt;b title=&quot;x&quot;&gt;&#39;&amp;&lt;/textarea&gt;";
+  const a = service("scope-a", "/project/a", {
+    root_pid: 4242, readiness_reason: special, cwd: `/project/a/${special}`, argv: ["run", special],
+  });
+  const b = service("scope-b", "/project/a", { readiness_reason: "ready" });
+  const raw = `\r\n\x1b[32m09:29:47\x1b[0m SSR ok\r\n\x1b]0;title\x07\n\n\n\n\t  \x1b[41m\x1b[1m ERROR \x1b[0m boom ${special}\n\n`;
+  const logPrefix = "\n09:29:47 SSR ok\n\n\t   ERROR  boom ";
+  const harness = await panelHarness(([command, id]) => {
+    if (command === "list") return { scopes: [a, b] };
+    if (command === "logs") return { text: raw, truncated: false, source: "managed" };
+    return id === b.scope_id ? b : a;
+  });
+  const { cleanLog } = await loadView({ spaces: () => [] });
+  assert.equal(cleanLog(raw), logPrefix + special);
+  const panel = harness.newPanel();
+  panel.click("all");
+  await harness.drain();
+  panel.click(`scope-${a.scope_id}`);
+  await harness.drain();
+  assert.ok(panel.text().includes(logPrefix + special));
+  assert.doesNotMatch(panel.text(), /\x1b/);
+  assert.doesNotMatch(panel.text(), /複製/);
+
+  const textViews = () => panel.render().filter((node) => Object.hasOwn(node, "html"));
+  const fields = textViews();
+  assert.deepEqual(fields.map((node) => node.html), [
+    "<textarea>Scope：scope-a</textarea>",
+    `<textarea>就緒原因：${escaped}</textarea>`,
+    `<textarea>工作目錄：/project/a/${escaped}</textarea>`,
+    "<textarea>根程序 PID：4242</textarea>",
+    `<textarea>命令引數：[&quot;run&quot;,&quot;${escaped.replaceAll("&quot;", "\\&quot;")}&quot;]</textarea>`,
+    `<textarea>\n${logPrefix}${escaped}</textarea>`,
+  ]);
+  assert.ok(fields.every((node) => node.isSelectable === true));
+  const ids = fields.map((node) => node.identifier);
+  assert.equal(new Set(ids).size, fields.length);
+  assert.deepEqual(textViews().map((node) => node.identifier), ids);
+
+  panel.click("back");
+  panel.click(`scope-${b.scope_id}`);
+  await harness.drain();
+  const nextFields = textViews();
+  assert.equal(nextFields.length, fields.length);
+  assert.ok(nextFields.some((node) => node.html === "<textarea>Scope：scope-b</textarea>"));
+  assert.ok(nextFields.every((node) => !ids.includes(node.identifier)));
+});
 
 test("取消停止、外部服務與清單重新排序均不會改停同名 scope", async () => {
   const a = service("scope-a", "/project/a");

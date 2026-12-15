@@ -23,6 +23,8 @@ use crate::observer::PosixObserver;
 #[cfg(target_os = "linux")]
 #[path = "linux_backend.rs"]
 mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{kill_user_processes, user_linger};
 
 /// 包含建立時間，避免檔案系統重用 inode 時把替代檔誤認為原日誌。
 pub fn log_file_identity(file: &File) -> io::Result<String> {

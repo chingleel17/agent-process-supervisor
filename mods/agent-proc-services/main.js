@@ -1,6 +1,6 @@
 import { div, View } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState } from "gpui-base";
-import { checking, closeOverlay, exec, focused, panes, props, run, spaces, theme } from "herdr";
+import { h_flex, v_flex, Input, InputState, TextView } from "gpui-base";
+import { checking, closeOverlay, exec, focused, panes, props, run, spaces, theme, window as appWindow } from "herdr";
 import { createHash } from "crypto";
 
 const CLI = "agent-proc";
@@ -11,11 +11,18 @@ const OPERATION_TIMEOUT_MS = 40000;
 const SPLIT_TIMEOUT_MS = 5000;
 const LOG_LINES = 100;
 const LOG_BYTES = 16384;
+// CSI（顏色、游標）與 OSC（標題、超連結）跳脫序列；終端機才看得懂，面板只顯示文字。
+const ANSI_ESCAPE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const HTML_ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const EXEC_NOT_FOUND = /ENOENT|not found|no such file|os error 2\b|找不到指定的檔案/i;
 const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/;
 const DEFAULT_DOMAIN = "local";
 const CACHE_TTL_MS = 60000;
 const CACHE_LIMIT = 32;
+// layout block 以 props.role = "status" 掛載為狀態欄指示器。
+const STATUS_ROLE = "status";
+// daemon 每 15 秒核對 managed 服務健康，清單不需 --refresh 即可反映狀態。
+const STATUS_POLL_MS = 10000;
 const START_MESSAGES = new Map([
   ["STARTED", "已啟動"],
   ["REUSED_EXISTING", "已在執行"],
@@ -120,6 +127,26 @@ async function query(args, cwd) {
   } catch {
     throw new Error("agent-proc 未回傳有效 JSON，請確認 CLI 版本相容。");
   }
+}
+
+export function cleanLog(text) {
+  return text.replace(ANSI_ESCAPE, "").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trimEnd();
+}
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, (character) => HTML_ENTITIES[character]);
+}
+
+function selectableText(scopeId, field, text) {
+  // TextView 將 textarea 解析成保留空白的普通段落；pre 會變成不換行的程式碼區塊。
+  // HTML 會略過 textarea 開頭的第一個換行，補一個以保留日誌原有的空行。
+  const padding = text.startsWith("\n") ? "\n" : "";
+  return TextView.html(`service-detail-${field}-${scopeId}`, `<textarea>${padding}${escapeHtml(text)}</textarea>`)
+    .selectable(true).w_full().min_w(0);
+}
+
+export function runningCount(scopes) {
+  return scopes.filter((scope) => scope.process_status === "RUNNING").length;
 }
 
 function errorText(error) {
@@ -265,6 +292,11 @@ function notice(title, body, colors, tone = colors.accent) {
 export default class ServiceView extends View {
   init(initialProps, cx) {
     const instance = props() ?? initialProps;
+    if (instance?.role === STATUS_ROLE) {
+      this.status = { count: null, error: null, busy: false, version: -1 };
+      if (!checking()) cx.timer.every(STATUS_POLL_MS, (context) => this.pollStatus(context));
+      return;
+    }
     this.source = instance?.source ?? null;
     this.overlay = instance?.overlay ?? null;
     this.splitRequest = null;
@@ -305,6 +337,42 @@ export default class ServiceView extends View {
     this.closed = true;
     pendingSplits.delete(this.splitRequest);
     this.input?.release();
+  }
+
+  pollStatus(cx) {
+    if (this.closed || this.status.busy || appWindow()?.visible === false) return;
+    this.status.busy = true;
+    const version = cacheVersion;
+    cx.spawn(async (asyncContext) => {
+      let next;
+      try {
+        const { scopes } = await query(["list", "--all", "--json"]);
+        if (!Array.isArray(scopes)) throw new Error("agent-proc 的服務清單格式不相容。");
+        next = { count: runningCount(scopes), error: null };
+      } catch (error) {
+        next = { count: null, error: errorText(error) };
+      }
+      this.status = { ...next, busy: false, version };
+      if (!this.closed) asyncContext.notify();
+    });
+  }
+
+  renderStatus(cx, colors) {
+    // 首次繪製或面板操作使清單失效時立即重新計數。
+    if (!checking() && this.status.version !== cacheVersion) this.pollStatus(cx);
+    const { count, error } = this.status;
+    const shown = count ?? "—";
+    const dot = error ? colors.blocked : count ? colors.idle : colors.dim;
+    const tip = error
+      ? `agent-proc 狀態讀取失敗：${error.slice(0, 200)}`
+      : `${shown} 項服務執行中。點擊開啟 agent-proc 服務面板。`;
+    return h_flex().id("agent-proc-status").size_full().px(10).gap(6).items_center()
+      .bg(colors.chrome).border_t(1).border_color(colors.border)
+      .text_size(11.8).text_color(colors.muted).cursor_pointer()
+      .hover((style) => style.text_color(colors.foreground)).tooltip(tip)
+      .on_click(() => run("mod.open", { name: MOD_NAME }))
+      .child(div().flex_none().size(7).rounded(4).bg(dot))
+      .child(div().truncate().child(`${shown} proc`));
   }
 
   openSplit(cx) {
@@ -623,6 +691,7 @@ export default class ServiceView extends View {
 
   renderSelection(colors) {
     const { scope, detail, logs } = this.selection;
+    const { scope_id: scopeId } = scope;
     const { project, domain, service_name: name } = scope.service_key;
     const current = detail.value ?? scope;
     const panel = v_flex().gap(14)
@@ -636,7 +705,7 @@ export default class ServiceView extends View {
         .child(div().flex_1().min_w(0).font_semibold().text_size(18).child(name))
         .child(statusLabel(detail.value?.process_status ?? (detail.loading ? "…" : "UNKNOWN"), colors)))
       .child(scopeMetadata(current, colors))
-      .child(div().text_size(11).text_color(colors.muted).child(`Scope：${scope.scope_id}`));
+      .child(selectableText(scopeId, "scope", `Scope：${scopeId}`).text_size(11).text_color(colors.muted));
     if (this.mode === "all") facts.child(div().text_size(12).child(this.projectPath(project)));
     if (domain !== DEFAULT_DOMAIN) facts.child(div().text_size(12).child(`執行網域：${domain}`));
     if (detail.loading) facts.child(div().text_size(12).child("正在查詢詳情…"));
@@ -644,25 +713,26 @@ export default class ServiceView extends View {
     if (detail.value) {
       const { readiness_reason: reason, cwd, root_pid: pid, argv } = detail.value;
       const fields = v_flex().gap(5).pt(7).border_t_1().border_color(colors.border).text_size(12);
-      if (reason) fields.child(div().child(`就緒原因：${reason}`));
-      fields.child(div().child(`工作目錄：${cwd ?? "—"}`))
-        .child(div().child(`根程序 PID：${pid ?? "—"}`))
-        .child(div().child(`命令引數：${JSON.stringify(argv ?? [])}`));
+      if (reason) fields.child(selectableText(scopeId, "reason", `就緒原因：${reason}`));
+      fields.child(selectableText(scopeId, "cwd", `工作目錄：${cwd ?? "—"}`))
+        .child(selectableText(scopeId, "pid", `根程序 PID：${pid ?? "—"}`))
+        .child(selectableText(scopeId, "argv", `命令引數：${JSON.stringify(argv ?? [])}`));
       facts.child(fields);
     }
 
-    const logSection = v_flex().gap(7)
-      .child(h_flex().flex_wrap().justify_between().gap(6)
-        .child(sectionTitle("最近日誌", colors))
-        .child(div().text_size(11).text_color(colors.muted).child(`上限 ${LOG_LINES} 行 · ${LOG_BYTES / 1024} KiB`)));
+    const logHeader = h_flex().flex_wrap().items_center().gap(6)
+      .child(sectionTitle("最近日誌", colors))
+      .child(div().flex_1().min_w(0).text_size(11).text_color(colors.muted).child(`上限 ${LOG_LINES} 行 · ${LOG_BYTES / 1024} KiB`));
+    const logSection = v_flex().gap(7).min_w(0).child(logHeader);
     if (logs.loading) logSection.child(div().child("正在讀取日誌…"));
     if (logs.error) logSection.child(notice("無法讀取日誌", logs.error, colors, colors.blocked));
     if (logs.value) {
       const { source, text, truncated } = logs.value;
       if (source) logSection.child(div().text_size(11).text_color(colors.muted).child(`來源：${source}`));
       if (truncated) logSection.child(div().text_size(11).text_color(colors.working).child("日誌已截斷。"));
-      logSection.child(div().p(12).rounded(6).bg(colors.chrome).text_size(12)
-        .line_height(18).child(text || "沒有日誌。"));
+      logSection.child(div().w_full().min_w(0).overflow_hidden().p(12).rounded(6).bg(colors.chrome)
+        .text_size(12).line_height("18px").whitespace_normal()
+        .child(selectableText(scopeId, "logs", cleanLog(text) || "沒有日誌。")));
     }
     return panel.child(facts).child(this.renderStop(this.selection, colors)).child(logSection);
   }
@@ -689,6 +759,7 @@ export default class ServiceView extends View {
 
   render(cx) {
     const colors = theme();
+    if (this.status) return this.renderStatus(cx, colors);
     if (this.overlay) {
       return v_flex().size_full().bg(colors.surface).text_color(colors.foreground).p(12)
         .child(this.splitError

@@ -515,6 +515,13 @@ impl Coordinator {
             },
             error: None,
         };
+        if record.summary.needs_remote_verification() {
+            return Ok(denied(
+                report,
+                ErrorCode::IdentityUnverified,
+                "無法以本機程序驗證其他執行域的身分",
+            ));
+        }
         if let Some(pid) = report.root_pid {
             report.members.push(ProcessMember {
                 pid,

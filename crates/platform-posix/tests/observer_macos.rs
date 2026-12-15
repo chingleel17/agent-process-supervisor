@@ -60,7 +60,9 @@ fn own_tcp_listeners_resolve_to_pid_and_local_address() {
 #[test]
 fn fixture_argv_keeps_unicode_and_spaces_without_environment() {
     let binary = fixture(); // 計時從編譯完成後才開始。
+    let cwd = std::env::temp_dir().canonicalize().unwrap();
     let child = Command::new(binary)
+        .current_dir(&cwd)
         .args(["--", "has spaces", "繁體中文"])
         .env("AGENT_PROC_OBSERVER_ENV_ONLY", "not-an-argument")
         .stdout(Stdio::null())
@@ -72,6 +74,11 @@ fn fixture_argv_keeps_unicode_and_spaces_without_environment() {
     loop {
         let evidence = PosixObserver.observe(child.0.id());
         if let Evidence::Present(argv) = evidence.argv {
+            assert!(matches!(evidence.start_time, Evidence::Present(time) if time > 0));
+            let Evidence::Present(actual_cwd) = evidence.cwd else {
+                panic!("同使用者 fixture 的 cwd 不可讀")
+            };
+            assert_eq!(PathBuf::from(actual_cwd).canonicalize().unwrap(), cwd);
             assert_eq!(&argv[1..], &["--", "has spaces", "繁體中文"]);
             assert!(
                 !argv

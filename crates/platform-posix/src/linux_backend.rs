@@ -338,36 +338,48 @@ pub(super) fn stop(
     ))
 }
 
-pub(super) fn persistence_unverified() -> bool {
-    // 登出政策受 drop-in 與使用者例外影響；查詢失敗時一律保守降級。
+fn login_property(path: &str, interface: &str, property: &str) -> Option<bool> {
+    let output = std::process::Command::new("busctl")
+        .args([
+            "--timeout=1s",
+            "get-property",
+            "org.freedesktop.login1",
+            path,
+            interface,
+            property,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    match std::str::from_utf8(&output.stdout).ok()?.trim() {
+        "b true" => Some(true),
+        "b false" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn kill_user_processes() -> Option<bool> {
+    login_property(
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "KillUserProcesses",
+    )
+}
+
+pub fn user_linger() -> Option<bool> {
     let uid = unsafe { libc::getuid() };
-    let linger = std::process::Command::new("loginctl")
-        .args([
-            "show-user",
-            &uid.to_string(),
-            "--property=Linger",
-            "--value",
-            "--no-pager",
-        ])
-        .output();
-    let kill = std::process::Command::new("loginctl")
-        .args([
-            "show-session",
-            "--property=KillUserProcesses",
-            "--value",
-            "--no-pager",
-        ])
-        .output();
-    let yes = |value: &io::Result<std::process::Output>| {
-        value
-            .as_ref()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    // linger 保留 user manager，不能證明此服務不在登入 session scope 內。
-    let _linger_enabled = yes(&linger).as_deref() == Some("yes");
-    yes(&kill).as_deref() != Some("no")
+    login_property(
+        &format!("/org/freedesktop/login1/user/_{uid}"),
+        "org.freedesktop.login1.User",
+        "Linger",
+    )
+}
+
+pub(super) fn persistence_unverified() -> bool {
+    // linger 保留 user manager，不能證明服務不在登入 session scope 內。
+    kill_user_processes() != Some(false)
 }
 
 #[cfg(test)]

@@ -298,12 +298,15 @@ fn missing_herdr_endpoint(area: &TestArea) -> String {
 }
 
 fn fixture_binary() -> PathBuf {
-    let status = Command::new("cargo")
-        .args(["build", "-p", "agent-proc-fixture"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .unwrap();
-    assert!(status.success());
+    static BUILT: OnceLock<()> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let status = Command::new("cargo")
+            .args(["build", "-p", "agent-proc-fixture"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    });
     binary().with_file_name(format!(
         "agent-proc-fixture{}",
         std::env::consts::EXE_SUFFIX
@@ -347,6 +350,10 @@ fn production_log_retention_warns_and_prunes_only_owned_stopped_files() {
     let mut area = TestArea::new();
     area.started = true;
     let project = &area.root;
+    let (ok, offline) = cli(&area, project, &["doctor", "--json"]);
+    assert!(ok, "{offline}");
+    assert_eq!(offline["daemon"]["running"], false);
+    assert_eq!(offline["registry"]["status"], "daemon_offline");
     let partial = area
         .command("start", project)
         .env("AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS", "1")
@@ -428,6 +435,16 @@ fn production_log_retention_warns_and_prunes_only_owned_stopped_files() {
         assert!(ok, "{report}");
         assert_eq!(report["cleanup"]["complete"], true, "{report}");
     };
+    let (ok, report) = cli(&area, project, &["doctor", "--json"]);
+    assert!(ok, "{report}");
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["scope_id"] == live)
+        .unwrap();
+    assert_eq!(finding["log_size_warning"]["threshold_bytes"], 1);
+    assert_eq!(finding["process_status"], "RUNNING");
     let stopped = |name, age| {
         let (id, path, _owned) = start(name);
         stop(&id);
@@ -616,6 +633,52 @@ fn scope_history(area: &TestArea, project: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn managed_health_poll_and_explicit_refresh_detect_exit_independently() {
+    let _heavy = heavy();
+    for interval in ["0", "1"] {
+        let mut area = TestArea::new();
+        let output = area
+            .command("start", &area.root)
+            .env("AGENT_PROC_HEALTH_INTERVAL_SECONDS", interval)
+            .env("AGENT_PROC_HERDR_RECONCILE_INTERVAL_SECONDS", "0")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        area.started = true;
+        let (ok, started) = ensure_fixture(
+            &area,
+            &area.root,
+            &fixture_binary(),
+            "health",
+            None,
+            &["--exit-after-secs", "3"],
+        );
+        assert!(ok, "{started}");
+        assert_eq!(started["result"], "STARTED");
+        let id = started["scope_id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let args = if interval == "0" {
+                vec!["list", "--refresh", "--history", "--json"]
+            } else {
+                vec!["list", "--history", "--json"]
+            };
+            let (ok, list) = cli(&area, &area.root, &args);
+            assert!(ok, "{list}");
+            let scope = &list["scopes"][0];
+            assert_eq!(scope["scope_id"], id);
+            assert_eq!(scope["owner_status"], "UNKNOWN");
+            if scope["process_status"] == "STOPPED" {
+                assert!(scope["last_verified"].is_string());
+                break;
+            }
+            assert!(Instant::now() < deadline, "{list}");
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+#[test]
 fn fixture_acceptance_reuses_a_drifted_listener_after_declared_port_is_released() {
     assert_drifted_listener_is_reused(false);
 }
@@ -670,11 +733,14 @@ fn fixture_acceptance_detects_external_exit_and_does_not_reuse_port_takeover() {
     let other_project = area.root.join("other");
     fs::create_dir(&project).unwrap();
     fs::create_dir(&other_project).unwrap();
-    let port = free_port();
+    // 讓原程序直接取得 OS 配發的 port。此階段只驗證外部身分，不發送
+    // readiness 連線，以免 Windows 的 TCP 關閉狀態阻止下一個程序接手。
+    let original_args = ["--port", "0"];
+    let (mut original, started) = start_external(&fixture, &project, &original_args);
+    let port = started["actual_port"].as_u64().unwrap().to_string();
     let args = ["--port", &port];
-    let (mut original, _) = start_external(&fixture, &project, &args);
     let ensure = || ensure_fixture(&area, &project, &fixture, "web", Some(&port), &args);
-    let (ok, reused) = ensure();
+    let (ok, reused) = ensure_fixture(&area, &project, &fixture, "web", None, &original_args);
     assert!(ok, "{reused}");
     assert_eq!(reused["result"], "REUSED_EXISTING", "{reused}");
     let scope = reused["scope_id"].as_str().unwrap();
@@ -870,9 +936,9 @@ fn fixture_acceptance_reuses_unhealthy_service_without_restarting_it() {
     let ensure = || ensure_fixture(&area, &area.root, &fixture, "web", Some(&port), &args);
     let (ok, first) = ensure();
     assert!(ok, "{first}");
+    assert_eq!(first["result"], "STARTED", "{first}");
     let identity = root_identity(&area, &area.root, &first);
     let _owned = OwnedPids(vec![identity]);
-    assert_eq!(first["result"], "STARTED", "{first}");
     let (ok, reused) = ensure();
     assert!(ok, "{reused}");
     assert_eq!(reused["result"], "REUSED_UNHEALTHY", "{reused}");
@@ -971,6 +1037,16 @@ fn windows_bare_command_roundtrip(batch: bool) {
     assert!(ok, "{detail}");
     let pid = detail["root_pid"].as_u64().unwrap();
     let _cleanup = OwnedPids(vec![tracked_member(&detail, pid)]);
+    if batch {
+        assert!(area.invoke("stop", &area.root).status.success());
+        let restart = area
+            .command("start", &area.root)
+            .env("PATH", &path)
+            .env("PATHEXT", ".CMD;.EXE")
+            .output()
+            .unwrap();
+        assert!(restart.status.success(), "{restart:?}");
+    }
     let (ok, repeated) = cli(
         &area,
         &area.root,
@@ -1212,6 +1288,70 @@ fn ensure_reuses_service_and_reconnects_after_daemon_is_killed() {
         assert!(Instant::now() < deadline, "daemon 未被終止");
         thread::sleep(Duration::from_millis(50));
     }
+    // 同一 PID、同一 boot 的他域記錄不能藉本機的 OS 複驗取得控制權。
+    let foreign_id = ScopeId("scope-recovery-foreign".into());
+    {
+        use agent_proc_daemon::platform::{StatePaths, open_registry};
+        let registry = open_registry(&StatePaths::new(&area.endpoint.state_dir)).unwrap();
+        let id = ScopeId(scope_id.clone());
+        let mut foreign = registry.find(&id).unwrap().unwrap();
+        foreign.summary.scope_id = foreign_id.clone();
+        foreign.summary.service_key.domain = ExecutionDomain("other-domain".into());
+        registry.create(&foreign).unwrap();
+        let mut launch = registry.get_launch(&id).unwrap().unwrap();
+        launch.scope_id = foreign_id.clone();
+        registry.save_launch(&launch).unwrap();
+    }
+    let restart = area
+        .command("start", &project)
+        .env("AGENT_PROC_HEALTH_INTERVAL_SECONDS", "0")
+        .env("AGENT_PROC_HERDR_RECONCILE_INTERVAL_SECONDS", "0")
+        .output()
+        .unwrap();
+    assert!(restart.status.success(), "{restart:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = scope_history(&area, &project);
+        let original = snapshot.iter().find(|s| s["scope_id"] == scope_id).unwrap();
+        let foreign = snapshot
+            .iter()
+            .find(|s| s["scope_id"] == foreign_id.0)
+            .unwrap();
+        assert_eq!(foreign["process_status"], "UNKNOWN");
+        assert_eq!(foreign["stoppable"], false);
+        if original["process_status"] == "RUNNING" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{snapshot:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (ok, doctor) = cli(&area, &project, &["doctor", "--json"]);
+    assert!(ok, "{doctor}");
+    assert!(
+        doctor["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["scope_id"] == foreign_id.0
+                && item["suspected_residue"] == true
+                && item["last_verified"].is_null()
+                && !item["hints"].as_array().unwrap().is_empty())
+    );
+    let (ok, foreign) = cli(
+        &area,
+        &project,
+        &["inspect", &foreign_id.0, "--refresh", "--json"],
+    );
+    assert!(ok, "{foreign}");
+    assert_eq!(foreign["stoppable"], false);
+    let (ok, preview) = cli(
+        &area,
+        &project,
+        &["stop", &foreign_id.0, "--dry-run", "--json"],
+    );
+    assert!(!ok, "{preview}");
+    assert_eq!(preview["error"]["code"], "IDENTITY_UNVERIFIED");
+    assert_eq!(preview["cleanup"]["attempts"], 0);
     let (ok, third) = cli(&area, &project, &ensure);
     assert!(ok, "{third}");
     assert_eq!(third["result"], "REUSED_EXISTING");
@@ -1220,7 +1360,14 @@ fn ensure_reuses_service_and_reconnects_after_daemon_is_killed() {
 
     let (ok, list) = cli(&area, &project, &["list", "--json"]);
     assert!(ok, "{list}");
-    assert_eq!(list["scopes"].as_array().unwrap().len(), 1);
+    assert_eq!(list["scopes"].as_array().unwrap().len(), 2);
+    let (ok, recovered) = cli(&area, &project, &["inspect", &scope_id, "--json"]);
+    assert!(ok, "{recovered}");
+    assert_eq!(recovered["root_pid"], root_pid);
+    let (ok, stopped) = cli(&area, &project, &["stop", &scope_id, "--json"]);
+    assert!(ok, "{stopped}");
+    assert_eq!(stopped["process_status"], "STOPPED");
+    assert_eq!(stopped["cleanup"]["complete"], true);
 }
 
 #[test]
@@ -1631,12 +1778,21 @@ fn heavy() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn free_port() -> String {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-        .to_string()
+    // ensure 會盤點 declared..=declared+10；只取一個 ephemeral port 會讓
+    // 平行測試的另一個 listener 落在同一個搜尋範圍。
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..1000 {
+        let slot =
+            (std::process::id() + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) % 1000;
+        let port = 18000 + slot as u16 * 12;
+        let probes: std::io::Result<Vec<_>> = (port..=port + 10)
+            .map(|candidate| TcpListener::bind(("127.0.0.1", candidate)))
+            .collect();
+        if probes.is_ok() {
+            return port.to_string();
+        }
+    }
+    panic!("無法取得獨立的測試 port 範圍");
 }
 
 /// 讀取 scope 的 root 身分，供測試回收與存活驗證。
@@ -1873,7 +2029,20 @@ fn parallel_ensures_start_distinct_keys_together_and_dedupe_same_key() {
     assert_eq!(roots.len(), owned.0.len(), "不同鍵應各有自己的 root");
 
     // 同鍵 10 個並行 ensure 只啟動一次，其餘重用同一 scope。
-    let same = parallel_cli(&area, &project, vec![ensure("api", "79"); 10]);
+    let other_project = area.root.join("other-project");
+    fs::create_dir(&other_project).unwrap();
+    let mut commands = vec![ensure("api", "79"); 10];
+    for session in ["agent-a", "agent-b"] {
+        let mut command = ensure("api", "79");
+        let path = other_project.to_str().unwrap();
+        command.splice(
+            2..2,
+            ["--project", path, "--cwd", path, "--session", session].map(String::from),
+        );
+        commands.push(command);
+    }
+    let results = parallel_cli(&area, &project, commands);
+    let (same, other) = results.split_at(10);
     let started = same
         .iter()
         .filter(|result| result["started_new_process"] == true)
@@ -1884,8 +2053,24 @@ fn parallel_ensures_start_distinct_keys_together_and_dedupe_same_key() {
             .all(|result| result["scope_id"] == same[0]["scope_id"])
     );
     owned.0.push(root_identity(&area, &project, &same[0]));
+    assert_eq!(
+        other
+            .iter()
+            .filter(|r| r["started_new_process"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(other[0]["scope_id"], other[1]["scope_id"]);
+    assert_ne!(other[0]["scope_id"], same[0]["scope_id"]);
+    assert_ne!(
+        other[0]["service_key"]["project"],
+        same[0]["service_key"]["project"]
+    );
+    owned
+        .0
+        .push(root_identity(&area, &other_project, &other[0]));
 
-    for scope in distinct.iter().chain([&base, &same[0]]) {
+    for scope in distinct.iter().chain([&base, &same[0], &other[0]]) {
         let (ok, report) = cli(
             &area,
             &project,

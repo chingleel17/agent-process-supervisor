@@ -24,6 +24,7 @@ use agent_proc_daemon::server::{BindResult, Listener};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
+mod doctor;
 mod foreground;
 mod herdr_mod;
 mod init;
@@ -125,6 +126,7 @@ enum Action {
         project: String,
     },
     Surfaces,
+    Doctor,
     Inspect {
         scope: String,
         project: Option<String>,
@@ -212,7 +214,7 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
             json_output: args[3..].iter().any(|arg| arg == "--json"),
         });
     }
-    if matches!(command.as_str(), "discover" | "surfaces") {
+    if matches!(command.as_str(), "discover" | "surfaces" | "doctor") {
         if matches!(&args[1..], [help] if help == "--help" || help == "-h") {
             return Ok(Parsed {
                 action: Action::Help,
@@ -242,6 +244,8 @@ fn parse(args: &[String]) -> Result<Parsed, CliError> {
                 project: project
                     .ok_or_else(|| CliError::invalid("discover 需要 --project <path>"))?,
             }
+        } else if command == "doctor" {
+            Action::Doctor
         } else {
             Action::Surfaces
         };
@@ -614,9 +618,14 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
     match parsed.action {
         Action::Help => {
             println!(
+                "查詢：inspect <scope> [--refresh] [--json]；logs <scope> [--lines <n>] [--bytes <n>] [--follow]；daemon start|status|stop [--json]"
+            );
+            println!(
                 "ensure／start 可加 --foreground／-f 持續顯示日誌並在中斷時停止服務；不可與 --json 併用，Agent 與腳本不應使用。"
             );
-            println!("唯讀診斷：discover --project <path> [--json]；surfaces [--json]");
+            println!(
+                "唯讀診斷：discover --project <path> [--json]；surfaces [--json]；doctor [--json]"
+            );
             println!(
                 "日誌保留：daemon 啟動時同時設定 AGENT_PROC_STOPPED_LOG_MAX_AGE_DAYS 與 AGENT_PROC_STOPPED_LOG_MAX_TOTAL_BYTES（正整數），才啟用已停止日誌清除；AGENT_PROC_LOG_WARN_BYTES 只控制 list 提示（預設 100 MiB）。"
             );
@@ -647,6 +656,7 @@ fn execute(parsed: Parsed) -> Result<i32, CliError> {
             Ok(status.code().unwrap_or(1))
         }
         Action::Daemon { command } => daemon_command(&command, json_output),
+        Action::Doctor => doctor::run(json_output),
         Action::Logs {
             scope,
             project,
@@ -1292,6 +1302,12 @@ fn write_ensure(
     if let Some(reason) = &result.surface_fallback_reason {
         writeln!(output, "落點降級：{reason}")?;
     }
+    if let Some(warning) = result.scope.persistence_warning() {
+        writeln!(
+            output,
+            "{warning}：登出或外層監督環境結束後，無法保證服務保留。"
+        )?;
+    }
     if let Some(evidence) = &result.port_conflict {
         writeln!(
             output,
@@ -1485,6 +1501,7 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
     match command {
         "run" => {
             agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
+            agent_proc_daemon::coordinator::health_interval_from_env()?;
             agent_proc_daemon::platform::validate_log_retention_from_env()?;
             let state_dir = endpoint.state_dir.clone();
             match Listener::bind(endpoint)? {
@@ -1498,6 +1515,7 @@ fn daemon_command(command: &str, json_output: bool) -> Result<i32, CliError> {
         ),
         "start" => {
             agent_proc_daemon::coordinator::reconcile_interval_from_env()?;
+            agent_proc_daemon::coordinator::health_interval_from_env()?;
             start(&endpoint)?;
             output(
                 status_document(&endpoint, query_status(&endpoint)?),

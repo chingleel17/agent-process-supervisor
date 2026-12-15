@@ -51,6 +51,46 @@ struct ProcessBasicInformation {
 
 struct ProcessHandle(HANDLE);
 
+impl ProcessHandle {
+    fn open_for_query(pid: u32) -> Result<Self, MissingReason> {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return Err(reason(io::Error::last_os_error()));
+        }
+        Ok(Self(handle))
+    }
+
+    fn check_live(&self) -> Result<(), MissingReason> {
+        match unsafe { WaitForSingleObject(self.0, 0) } {
+            WAIT_TIMEOUT => Ok(()),
+            WAIT_OBJECT_0 => Err(MissingReason::ProcessExited),
+            _ => Err(reason(io::Error::last_os_error())),
+        }
+    }
+
+    fn start_time(&self) -> Evidence<u64> {
+        let mut created: FILETIME = unsafe { zeroed() };
+        let mut exited: FILETIME = unsafe { zeroed() };
+        let mut kernel: FILETIME = unsafe { zeroed() };
+        let mut user: FILETIME = unsafe { zeroed() };
+        if unsafe { GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            != 0
+        {
+            Evidence::Present(
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+            )
+        } else {
+            Evidence::Missing(reason(io::Error::last_os_error()))
+        }
+    }
+}
+
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.0) };
@@ -62,22 +102,8 @@ pub struct WindowsObserver;
 impl WindowsObserver {
     /// 重新核對 Toolhelp 直接子程序的現時 parent PID；PEB 資訊不可讀時不推論關係。
     pub fn parent_pid(&self, pid: u32) -> Result<u32, MissingReason> {
-        let raw = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                pid,
-            )
-        };
-        if raw.is_null() {
-            return Err(reason(io::Error::last_os_error()));
-        }
-        let handle = ProcessHandle(raw);
-        match unsafe { WaitForSingleObject(handle.0, 0) } {
-            WAIT_OBJECT_0 => return Err(MissingReason::ProcessExited),
-            WAIT_TIMEOUT => {}
-            _ => return Err(reason(io::Error::last_os_error())),
-        }
+        let handle = ProcessHandle::open_for_query(pid)?;
+        handle.check_live()?;
         let mut basic = ProcessBasicInformation::default();
         if unsafe {
             NtQueryInformationProcess(
@@ -124,40 +150,19 @@ impl WindowsObserver {
             cwd: Evidence::Missing(reason.clone()),
             listeners: Evidence::Missing(reason),
         };
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                pid,
-            )
+        let handle = match ProcessHandle::open_for_query(pid) {
+            Ok(handle) => handle,
+            Err(why) => {
+                let mut result = missing(why);
+                result.listeners = listeners();
+                return result;
+            }
         };
-        if handle.is_null() {
-            // 即使讀取程序被拒絕，TCP 表可能仍可盤點；欄位分開處理。
-            let mut result = missing(reason(io::Error::last_os_error()));
-            result.listeners = listeners();
-            return result;
-        }
-        let handle = ProcessHandle(handle);
         // 已退出的程序物件可能仍被其他 handle 保留；建立時間不等於仍在執行。
-        match unsafe { WaitForSingleObject(handle.0, 0) } {
-            WAIT_OBJECT_0 => return missing(MissingReason::ProcessExited),
-            WAIT_TIMEOUT => {}
-            _ => return missing(reason(io::Error::last_os_error())),
+        if let Err(why) = handle.check_live() {
+            return missing(why);
         }
-        let mut created: FILETIME = unsafe { zeroed() };
-        let mut exited: FILETIME = unsafe { zeroed() };
-        let mut kernel: FILETIME = unsafe { zeroed() };
-        let mut user: FILETIME = unsafe { zeroed() };
-        let start_time = if unsafe {
-            GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user)
-        } != 0
-        {
-            Evidence::Present(
-                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-            )
-        } else {
-            Evidence::Missing(reason(io::Error::last_os_error()))
-        };
+        let start_time = handle.start_time();
         let memory_handle =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
         let parameters = match (!memory_handle.is_null()).then(|| ProcessHandle(memory_handle)) {
@@ -190,7 +195,13 @@ impl ProcessObserver for WindowsObserver {
         domain: &ExecutionDomain,
         pid: u32,
     ) -> Result<Option<ProcessIdentity>, CoreError> {
-        Ok(match self.observe_with_listeners(pid, false).start_time {
+        let Ok(handle) = ProcessHandle::open_for_query(pid) else {
+            return Ok(None);
+        };
+        if handle.check_live().is_err() {
+            return Ok(None);
+        }
+        Ok(match handle.start_time() {
             Evidence::Present(start_time) => Some(ProcessIdentity {
                 domain: domain.clone(),
                 pid,
@@ -433,7 +444,7 @@ fn read_parameters(handle: HANDLE) -> Result<(Evidence<String>, Evidence<String>
     ))
 }
 
-fn parse_argv(command_line: &str) -> Evidence<Vec<String>> {
+pub(crate) fn parse_argv(command_line: &str) -> Evidence<Vec<String>> {
     if command_line.is_empty() {
         return Evidence::Missing(MissingReason::Unavailable("PEB command line 為空".into()));
     }

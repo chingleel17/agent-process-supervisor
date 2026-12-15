@@ -13,7 +13,7 @@
 - [x] 2.1 (M0-S7) Windows managed 保留與具名 Job 重連 spike：不設 kill-on-close，涵蓋 daemon 由 Agent shell 按需啟動時自身能否脫離 Agent 的 Job／console、候選 CreateProcess 旗標組合（含服務再產生 console 子程序是否彈出視窗）、Agent／console／daemon 正常與強制退出、root／child／grandchild、外層 Job 與 breakaway、root 先退出、ACL、handle 釋放、持續輸出到日誌檔跨 daemon 重啟；於 `docs/spikes/m0-s7.md` 記錄版本、命令、證據與對 `process-boundary` spec 的影響
 - [x] 2.1a (M0-S7 後續) 實際 Agent 環境外層 Job 探測：分別在 Claude Code、OpenCode 的 shell 與空白 herdr pane 中，記錄目前程序是否位於 Job、該 Job 是否允許 breakaway／silent breakaway、是否設 kill-on-close，補入 `docs/spikes/m0-s7.md`
 - [x] 2.1b (M0-S7 後續) Job handle 持有方案 spike：比較候選方案在 daemon 被強殺後能否依名稱重開、root 先退出、明確停止時持有者是否一併清除、持有者被外部終止時是否正確降級、是否彈窗、外層 Job 禁止 breakaway 時是否成立；結論須經使用者確認後才修改 `process-boundary` spec
-- [ ] 2.1c (M0-S7 後續) 手動驗證真正關閉終端機視窗（含 Windows Terminal 與 herdr pane）後 daemon 與服務是否存活，記錄於 `docs/spikes/m0-s7.md`
+- [x] 2.1c (M0-S7 後續) 手動驗證真正關閉終端機視窗（含 Windows Terminal 與 herdr pane）後 daemon 與服務是否存活，記錄於 `docs/spikes/m0-s7.md`
 - [ ] 2.1d (M0-S7 後續) 以第二個 Windows 帳號驗證 Job 與日誌 ACL 的拒絕行為，記錄於 `docs/spikes/m0-s7.md`
 - [x] 2.2 (M0-S1) herdr workspace／pane ID 跨 server 重啟穩定性，記錄重新對應策略於 `docs/spikes/m0-s1.md`
 - [x] 2.3 (M0-S2) 忙碌 pane、Ctrl+C 與關閉 pane 行為，記錄身分不符時拒絕停止的判定方式於 `docs/spikes/m0-s2.md`
@@ -64,6 +64,7 @@
 - [x] 5.1 (M2-01) 依 M0-S7 實作 Windows Job backend（suspended 啟動、具名受限 ACL Job、無 kill-on-close、breakaway、`CREATE_NO_WINDOW`、每個 scope 的 Job handle 持有輔助程序及其失效降級、日誌 handle 直寫、重開 Job 驗證 membership、`TerminateJobObject` 停止、降級回報），整合測試驗證 L02、L03
 - [x] 5.2 (M2-02) 實作 POSIX 共用 backend（setsid、process group、SIGTERM → grace → SIGKILL、pgid + start time 重連驗證、degraded 標示），在 Linux 與 macOS 整合測試 client／daemon 退出後保留與明確停止
 - [ ] 5.2a (M2-02，依 2.8) 實作 Linux 專屬部分：cgroup v2 委派偵測與 fallback、systemd-logind 偵測回報 PERSISTENCE_UNVERIFIED，在 Linux CI 測試有／無委派兩種情況
+  - `scripts/test-linux-delegation.py` 以真實 daemon 驗證 WSL2 的兩種邊界與明確停止；Docker 另驗無 logind 時保守降級。Ubuntu CI 已接上有／無委派的 systemd unit，此分支仍待遠端執行。
 - [x] 5.2b (M2-02，依 2.8) 實作 macOS 專屬部分：libproc 取得 cwd／argv／listener PID、boundary 品質標示、Unix socket 路徑長度處理，在 macOS CI 測試欄位不可讀時保守降級
 - [x] 5.3 (M2-03) 實作 managed 明確停止協調（重新核對身分與 boundary、grace／強制、重新盤點、冪等、CLEANUP_INCOMPLETE 報告、POLICY_DENIED），測試 L04、L05 與 PID 重用拒絕
   - 已通過 Windows 真實程序樹停止、其他專案同名服務保留、預覽與重複停止；PID 重用、控制權失效、存活證據缺失及部分清理以注入測試覆蓋。Windows 正常退出（持有程序結束證明）與持有程序失效但服務仍活（維持 UNKNOWN）已以真實 Job 測試；重開機以 registry 開機識別清除舊 reference。POSIX `validate_stop` 錯誤碼與群組清空後 PID 重用的修正尚未在 POSIX 環境編譯或執行，實機驗收仍由 8.4 追蹤。
@@ -78,9 +79,10 @@
   - Windows／Linux 證據見 `docs/handoffs/6.2-6.3-placement-detection.md` §8。該紀錄之後，[macOS CI（`b1eaf1a`）](https://github.com/chingleel17/agent-process-supervisor/actions/runs/44009110295/job/133791531442) 也通過 workspace 建置與測試，含 managed／CI 不探測、非 CI 非 TTY 仍探測，以及明確 Herdr 不可用時不啟動服務。此為 stub／降級路徑；實際建立 pane 時的視覺驗收見 6.7。
 - [x] 6.3 (M4-03，依 M0-S6) 實作 herdr 偵測與 socket 解析順序、500ms probe、版本相容，測試未裝／未啟動／權限失敗／逾時皆降級且不阻塞 ensure
   - 同一 macOS CI 已通過原生 Unix socket 的分段回應、端點不存在、無回應逾時後恢復，以及 placement 的逾時／忙碌測試。Windows named pipe 與注入的權限／協定錯誤案例見同工作包 §8。真實 `herdr session list` 子程序逾時仍僅以替身驗證；探測成功不表示正式 provider 已開放。
-- [ ] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
-- [ ] 6.5 (M4-05，依 M0-S4) 接入 herdr readiness、pane 日誌讀取與 herdr discovery 來源，測試只剩 shell 判停止、不可讀 pane、讀日誌不搶焦點
-- [ ] 6.6 (M4-06) 實作失聯／重連（UNREACHABLE、server 重啟判外部 STOPPED、snapshot 校正）與 herdr 明確停止（驗身分 → Ctrl+C → grace → close 專用 pane → 複驗、pane 換工作拒絕），測試 L09、L10
+- [x] 6.4 (M4-04，依 M0-S1／S2／S3) 實作 workspace 匹配、明確 pane_id split、`--no-focus`、建立帶 label workspace、`--no-create-workspace`、quoting 規則與退回 managed，測試空白／中文路徑、從其他 workspace 呼叫、建立失敗降級
+- [x] 6.5 (M4-05，依 M0-S4) 接入 herdr readiness、pane 日誌讀取與 herdr discovery 來源，測試只剩 shell 判停止、不可讀 pane、讀日誌不搶焦點
+- [x] 6.6 (M4-06) 實作失聯／重連（UNREACHABLE、server 重啟判外部 STOPPED、snapshot 校正）與 herdr 明確停止（驗身分 → Ctrl+C → grace → close 專用 pane → 複驗、pane 換工作拒絕），測試 L09、L10
+  - 6.4–6.6 的範圍是隔離 adapter／provider。已核對三份實作交接、Windows 原生隔離驗收 §9 的 placement、日誌與 stop 結果，並重跑 workspace 與 `herdr-acceptance` feature 測試。使用者實際 detach 與目視焦點屬下一項 6.7；這三項實作結案不啟用正式 provider。
 - [ ] 6.7 (M4-07) 整合驗收：Windows 原生 herdr 與無 herdr 對照組，涵蓋 placement、日誌、外部服務唯讀重用、detach／server restart、pane 換工作、手動停止
   - 6.4–6.6 的實作與驗收修正已併入 `main`。`docs/handoffs/6.7-herdr-integration-acceptance.md` §9–10 記錄 Windows 隔離 session 的結果：workspace 選擇與 split、readiness／日誌、外部唯讀重用、冷重啟、socket 斷線重連、換工作後不誤停及明確停止均通過。正式 provider 仍未開放。
   - 待補兩項人工驗收：使用者 attach 測試 session 後實際 detach；目視確認建立 pane 不搶焦點、不彈窗。已驗證 `focused_pane_id` 不變，不能取代目視驗收。
@@ -88,17 +90,23 @@
 ## 7. M6 健康檢查、停止 CLI、reconcile（依 5、6）
 
 - [ ] 7.1 (M6-01) 實作背景健康監看（預設 15 秒、可設 0、異常深度驗證、按需 refresh）與 owner 狀態更新（無事件為 UNKNOWN、不續約），測試 L01、L14
+  - 本機 managed scope 使用 `AGENT_PROC_HEALTH_INTERVAL_SECONDS`（daemon 啟動時讀取，預設 15，`0` 關閉），獨立於 Herdr 校正。輕量檢查只比對 PID 與建立時間，異常時重新驗證 boundary；不以結果更新 owner。`managed_health_poll_and_explicit_refresh_detect_exit_independently` 涵蓋無 refresh 的背景偵測與停用後的明確 refresh。可信 session 結束事件的接入仍待確認。
 - [x] 7.2 (M6-02) 實作 CLI `stop <scope> [--dry-run]`（名稱唯一解析、歧義拒絕、預覽程序樹、執行前重新核對、單一 scope、稽核事件），測試無 session 可停止、OBSERVED 拒絕、他專案同名不受影響
   - IPC 協定升至 2，stop 回傳 preview／cleanup／error；Skill 範例合約測試包含預覽與正式停止，CLI／TUI 稽核來源不作為授權依據。新版 CLI 的 `daemon status|stop` 可辨識並停止協定 1 的舊 daemon，業務命令不降級送出。
-- [ ] 7.3 (M6-03) 實作 daemon 啟動 reconcile 與 `doctor`（唯讀診斷、疑似殘留提示、日誌容量提示），測試 L03、L10、重開機與跨 domain 相同 PID 不誤殺、doctor 不終止程序
-- [ ] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、daemon），驗證與 `--help` 輸出一致
+- [x] 7.3 (M6-03) 實作 daemon 啟動 reconcile 與 `doctor`（唯讀診斷、疑似殘留提示、日誌容量提示），測試 L03、L10、重開機與跨 domain 相同 PID 不誤殺、doctor 不終止程序
+  - `ensure_reuses_service_and_reconnects_after_daemon_is_killed` 在兩種輪詢都停用時驗證開機後自動校正、同 PID 他域記錄保持 UNKNOWN，以及 doctor 唯讀診斷。跨 boot 撤回邊界見 registry 的 `previous_boot_cannot_be_mistaken_for_live_process`；Herdr L10 的原生斷線／冷重啟證據見 6.7 交接紀錄。
+- [x] 7.5 更新 README 的命令參考（list、inspect、logs、stop、doctor、surfaces、daemon），驗證與 `--help` 輸出一致
 
 ## 8. MVP 整體驗收（M6-05、M5-06）
 
-- [ ] 8.1 (M5-06) 真實 OpenCode／Claude Code 分別載入全域與專案 Skill，記錄同名來源的實際載入結果；全域安裝一次後在兩個未 init 專案經 Skill 執行 list／ensure／logs，驗證共用同一 daemon 且 project／cwd／scope 不串錯（L11、L12）
-- [ ] 8.2 (M6-05) 端到端流程：手動先開服務 → ensure 唯讀重用 → 任務結束不影響服務；Agent／CLI 關閉 → 服務保留 → daemon 重啟 reconcile → 使用者明確停止
-- [ ] 8.3 (M6-05) herdr 可用／不可用對照、socket 斷線與 server 重啟分別處置；多 Agent／多專案並行去重、同鍵不同命令、身分不足、PID／port 重用負面案例
+- [x] 8.1 (M5-06) 真實 OpenCode／Claude Code 分別載入全域與專案 Skill，記錄同名來源的實際載入結果；全域安裝一次後在兩個未 init 專案經 Skill 執行 list／ensure／logs，驗證共用同一 daemon 且 project／cwd／scope 不串錯（L11、L12）
+  - 兩個真實 client、三個隔離專案、來源標記與同 daemon 驗證見 `docs/platform-matrix.md`。
+- [x] 8.2 (M6-05) 端到端流程：手動先開服務 → ensure 唯讀重用 → 任務結束不影響服務；Agent／CLI 關閉 → 服務保留 → daemon 重啟 reconcile → 使用者明確停止
+  - Windows 真實 CLI／daemon：`discover_is_project_scoped_and_does_not_register_or_change_external_services` 驗證外部 fixture 被唯讀重用、拒絕停止且仍存活；`ensure_reuses_service_and_reconnects_after_daemon_is_killed` 驗證 CLI 退出與 daemon 強制重啟後，scope 與 root PID 不變，再以該 scope 明確停止並確認清理完成。
+- [x] 8.3 (M6-05) herdr 可用／不可用對照、socket 斷線與 server 重啟分別處置；多 Agent／多專案並行去重、同鍵不同命令、身分不足、PID／port 重用負面案例
+  - 原生 Herdr 測試 session 與無 Herdr 對照、兩專案並行同名請求、PID／port 接手等證據索引見 `docs/platform-matrix.md`。此項不開放正式 Herdr provider。
 - [ ] 8.4 macOS 與 Linux 基本功能驗收：daemon 單一實例與 IPC 權限、managed ensure 去重、list／inspect／logs、client 與 daemon 結束後服務保留、明確停止、daemon 重啟 reconcile、init，並確認 herdr 降級為 managed、doctor 列出平台限制；結果記錄於 `docs/platform-matrix.md`
+  - Linux 基本流程、PTY 及 wrapper 已實測，見矩陣；本版 macOS 尚未執行。
 - [ ] 8.5 (M6-05) 在 Windows 執行 L01–L12、L14–L16 的核心驗收並確認無已知 P0／P1、CLI help／Skill／JSON schema 一致、平台限制與證據完整、測試 fixture 無殘留
 
 ## Workflow follow-up
