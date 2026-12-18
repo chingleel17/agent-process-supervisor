@@ -1,5 +1,6 @@
 //! 具名 Windows Job 邊界；只有重新驗證身分及成員資格後才允許停止。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::mem::{MaybeUninit, size_of, zeroed};
@@ -18,8 +19,9 @@ use agent_proc_core::traits::{ProcessBackend, SpawnRequest, SpawnedProcess};
 use agent_proc_core::types::{BoundaryQuality, BoundaryReference, ProcessIdentity, ProcessStatus};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_LENGTH, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    LocalFree, SetHandleInformation, SetLastError,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, GetLastError,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE,
+    SetHandleInformation, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -33,6 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx, OPEN_EXISTING,
 };
+use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFullName;
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOBOBJECT_BASIC_PROCESS_ID_LIST,
@@ -43,10 +46,15 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
+use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
 
 use crate::command_resolution;
 use crate::observer::WindowsObserver;
@@ -232,7 +240,7 @@ impl Drop for Descriptor {
 }
 
 fn create_job(name: &str, descriptor: &Descriptor) -> io::Result<Handle> {
-    let attributes = descriptor.attributes(true);
+    let attributes = descriptor.attributes(false);
     unsafe { SetLastError(0) };
     let raw = unsafe { CreateJobObjectW(&attributes, wide(OsStr::new(name)).as_ptr()) };
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -277,16 +285,98 @@ fn open_file(
     })
 }
 
+struct ProcessAttributes {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _buffer: Vec<usize>,
+    policy: Box<u32>,
+}
+
+impl ProcessAttributes {
+    fn desktop_app_policy() -> io::Result<Self> {
+        let mut size = 0;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0_usize; size.div_ceil(size_of::<usize>())];
+        let list = buffer.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attributes = Self {
+            list,
+            _buffer: buffer,
+            policy: Box::new(PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE),
+        };
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                std::ptr::from_mut(attributes.policy.as_mut()).cast(),
+                size_of::<u32>(),
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(attributes)
+    }
+}
+
+impl Drop for ProcessAttributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.list) };
+    }
+}
+
+/// 回復前若任一步驟失敗，以建立時取得的 handle 清理自己建立的程序。
+struct PendingProcess {
+    process: Handle,
+    thread: Handle,
+    pid: u32,
+    committed: bool,
+}
+
+impl PendingProcess {
+    fn assign(&self, job: &Handle) -> io::Result<()> {
+        if unsafe { AssignProcessToJobObject(job.0, self.process.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn resume(&self) -> io::Result<()> {
+        if unsafe { ResumeThread(self.thread.0) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        if !self.committed {
+            unsafe {
+                TerminateProcess(self.process.0, 1);
+                WaitForSingleObject(self.process.0, WAIT_TIMEOUT_MS);
+            }
+        }
+    }
+}
+
 fn start_process(
     exe: &Path,
     args: &[String],
     cwd: Option<&Path>,
     input: HANDLE,
     output: HANDLE,
-    flags: u32,
     command_line: Option<&[u16]>,
-) -> io::Result<(Handle, Handle, u32)> {
-    let mut command = command_line.map_or_else(
+    attributes: Option<&ProcessAttributes>,
+) -> io::Result<(PendingProcess, bool)> {
+    let command = command_line.map_or_else(
         || {
             wide(OsStr::new(
                 &std::iter::once(quote(&exe.to_string_lossy()))
@@ -297,56 +387,70 @@ fn start_process(
         },
         |line| line.to_vec(),
     );
-    let mut startup: STARTUPINFOW = unsafe { zeroed() };
-    startup.cb = size_of::<STARTUPINFOW>() as u32;
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = input;
-    startup.hStdOutput = output;
-    startup.hStdError = output;
-    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
-    let cwd = cwd.map(|path| wide(path.as_os_str()));
-    if unsafe {
-        CreateProcessW(
-            wide(exe.as_os_str()).as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            flags | CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-            null(),
-            cwd.as_ref().map_or(null(), |dir| dir.as_ptr()),
-            &startup,
-            &mut info,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+    let mut flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    startup.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32;
+    if let Some(attributes) = attributes {
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.lpAttributeList = attributes.list;
     }
-    Ok((
-        Handle::new(info.hProcess)?,
-        Handle::new(info.hThread)?,
-        info.dwProcessId,
-    ))
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = input;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = output;
+    let cwd = cwd.map(|path| wide(path.as_os_str()));
+    let exe = wide(exe.as_os_str());
+    for breakaway in [CREATE_BREAKAWAY_FROM_JOB, 0] {
+        let mut command = command.clone();
+        let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+        if unsafe {
+            CreateProcessW(
+                exe.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                flags | breakaway,
+                null(),
+                cwd.as_ref().map_or(null(), |dir| dir.as_ptr()),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        } != 0
+        {
+            return Ok((
+                PendingProcess {
+                    process: Handle(info.hProcess),
+                    thread: Handle(info.hThread),
+                    pid: info.dwProcessId,
+                    committed: false,
+                },
+                breakaway == 0,
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if breakaway == 0 || error.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+            return Err(error);
+        }
+    }
+    unreachable!("未要求 breakaway 的那次必定回傳結果")
 }
 
-fn assign_resume(job: &Handle, process: &Handle, thread: &Handle) -> io::Result<()> {
-    if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
-        let cause = io::Error::last_os_error();
-        unsafe {
-            TerminateProcess(process.0, 1);
-            WaitForSingleObject(process.0, WAIT_TIMEOUT_MS);
-        }
-        return Err(cause);
+fn job_assignment_failure(root: &PendingProcess, context: &str, error: io::Error) -> CoreError {
+    let mut size = 0;
+    let packaged = unsafe { GetPackageFullName(root.process.0, &mut size, null_mut()) }
+        == ERROR_INSUFFICIENT_BUFFER;
+    if packaged {
+        return failure(
+            ErrorCode::StartFailed,
+            &format!(
+                "{context}（此程式有 Windows 套件身分；若 daemon 的外層 Job 禁止 breakaway，可能無法合併 Job 階層。請改用 powershell.exe 或非 Store 版程式）"
+            ),
+            error,
+        );
     }
-    if unsafe { ResumeThread(thread.0) } == u32::MAX {
-        let cause = io::Error::last_os_error();
-        unsafe {
-            TerminateProcess(process.0, 1);
-            WaitForSingleObject(process.0, WAIT_TIMEOUT_MS);
-        }
-        return Err(cause);
-    }
-    Ok(())
+    failure(ErrorCode::StartFailed, context, error)
 }
 
 fn created(process: HANDLE) -> io::Result<u64> {
@@ -408,6 +512,185 @@ fn process_image(process: HANDLE) -> io::Result<PathBuf> {
     )))
 }
 
+fn is_console_host(image: &Path) -> bool {
+    image.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe")
+    })
+}
+
+type EscapedDescendants = BTreeMap<(u32, u64), PathBuf>;
+
+/// 以已驗證成員為起點，只有建立時間相符的親子鏈才會往下追蹤。
+fn escaped_descendants<T>(
+    relationships: &[(u32, u32)],
+    seeds: impl IntoIterator<Item = (u32, u64)>,
+    mut lookup: impl FnMut(u32) -> io::Result<Option<(u64, T)>>,
+    mut outside_image: impl FnMut(T) -> io::Result<Option<PathBuf>>,
+) -> (EscapedDescendants, Vec<io::Error>) {
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for &(pid, parent) in relationships {
+        children.entry(parent).or_default().push(pid);
+    }
+    let mut pending = seeds.into_iter().collect::<Vec<_>>();
+    let mut visited = pending.iter().map(|&(pid, _)| pid).collect::<HashSet<_>>();
+    let mut escaped = BTreeMap::new();
+    let mut errors = Vec::new();
+    while let Some((parent, parent_start)) = pending.pop() {
+        for &pid in children.get(&parent).into_iter().flatten() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            match lookup(pid) {
+                Ok(Some((start_time, process))) if start_time >= parent_start => {
+                    pending.push((pid, start_time));
+                    match outside_image(process) {
+                        Ok(Some(image)) if !is_console_host(&image) => {
+                            escaped.insert((pid, start_time), image);
+                        }
+                        Ok(_) => {}
+                        Err(error) => errors.push(error),
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(error),
+            }
+        }
+    }
+    (escaped, errors)
+}
+
+#[derive(Default)]
+struct EscapeInventory {
+    job_seeds: HashMap<(u32, u64), Handle>,
+    known: BTreeMap<(u32, u64), (PathBuf, Handle)>,
+    errors: Vec<String>,
+}
+
+impl EscapeInventory {
+    fn capture(&mut self, job: HANDLE, job_members: &[ProcessIdentity]) {
+        // 保留原始 Job 成員的身分：寬限期內退出的父程序仍可能留下新後代。
+        for member in job_members {
+            let identity = (member.pid, member.start_time);
+            if let std::collections::hash_map::Entry::Vacant(seed) = self.job_seeds.entry(identity)
+                && let Ok(process) = Handle::new(unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, member.pid)
+                })
+                && created(process.0).ok() == Some(member.start_time)
+            {
+                seed.insert(process);
+            }
+        }
+        let relationships = match system::process_parent_ids() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.errors.push(format!("無法盤點 Job 外程序：{error}"));
+                return;
+            }
+        };
+        let seeds = self
+            .job_seeds
+            .keys()
+            .copied()
+            .chain(self.known.keys().copied());
+        let (escaped, errors) = escaped_descendants(
+            &relationships,
+            seeds,
+            |pid| match Handle::new(unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            }) {
+                Ok(process) => created(process.0).map(|time| Some((time, process))),
+                Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                    Ok(None)
+                }
+                Err(error) => Err(io::Error::other(format!("無法查詢 PID {pid}：{error}"))),
+            },
+            |process| {
+                let mut in_job = 0;
+                if unsafe { IsProcessInJob(process.0, job, &mut in_job) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if in_job != 0 {
+                    return Ok(None);
+                }
+                match process_image(process.0) {
+                    Ok(image) => Ok(Some(image)),
+                    Err(error) => {
+                        let mut exit = 0;
+                        if unsafe { GetExitCodeProcess(process.0, &mut exit) } != 0
+                            && exit != STILL_ACTIVE as u32
+                        {
+                            return Ok(None);
+                        }
+                        Err(error)
+                    }
+                }
+            },
+        );
+        for ((pid, start_time), image) in escaped {
+            match Handle::new(unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            }) {
+                Ok(process) => match created(process.0) {
+                    Ok(time) if time == start_time => {
+                        self.known.insert((pid, start_time), (image, process));
+                    }
+                    Ok(_) => {}
+                    Err(error) => self
+                        .errors
+                        .push(format!("無法核對 Job 外 PID {pid}：{error}")),
+                },
+                Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {}
+                Err(error) => self
+                    .errors
+                    .push(format!("無法等待 Job 外 PID {pid}：{error}")),
+            }
+        }
+        self.errors.extend(
+            errors
+                .into_iter()
+                .map(|error| format!("無法盤點 Job 外程序：{error}")),
+        );
+    }
+
+    fn verify_exit(mut self) -> Result<(), CoreError> {
+        // CTRL_BREAK 可能也通知到 Job 外的後代；給它們共用的收尾期限。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (_, process) in self.known.values() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            unsafe { WaitForSingleObject(process.0, remaining.as_millis() as u32) };
+        }
+        let mut remaining = Vec::new();
+        for ((pid, start_time), (image, process)) in self.known {
+            match unsafe { WaitForSingleObject(process.0, 0) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT if created(process.0).ok() == Some(start_time) => {
+                    let name = image.file_name().unwrap_or(image.as_os_str());
+                    remaining.push(format!("PID {pid} ({})", name.to_string_lossy()));
+                }
+                _ => self
+                    .errors
+                    .push(format!("無法確認 Job 外 PID {pid} 是否已退出")),
+            }
+        }
+        if !remaining.is_empty() {
+            self.errors
+                .push(format!("Job 外仍有逃逸程序：{}", remaining.join("、")));
+        }
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CoreError {
+                code: ErrorCode::CleanupIncomplete,
+                message: self.errors.join("；"),
+            })
+        }
+    }
+}
+
 /// 重新盤點 Job 的結果；不可停止時帶出可供 registry／doctor 顯示的原因。
 #[derive(Debug)]
 pub struct JobInspection {
@@ -453,9 +736,7 @@ fn classify_member(
     {
         return MemberRole::Holder;
     }
-    if image.file_name().is_some_and(|name| {
-        name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe")
-    }) {
+    if is_console_host(image) {
         return MemberRole::ConsoleHost;
     }
     MemberRole::Service
@@ -592,128 +873,80 @@ impl WindowsJobBackend {
             .map_err(|e| failure(ErrorCode::StartFailed, "建立 Job 失敗", e))?;
         let input = open_file(Path::new("NUL"), FILE_GENERIC_READ, OPEN_EXISTING, None)
             .map_err(|e| failure(ErrorCode::StartFailed, "開啟 NUL 失敗", e))?;
-        let holder_args = self
-            .holder_prefix
-            .iter()
-            .cloned()
-            .chain([format!("{}", job.0 as usize), name.clone()])
-            .collect::<Vec<_>>();
-        let mut degraded = false;
-        let holder_start = start_process(
-            &self.holder_executable,
-            &holder_args,
-            None,
-            input.0,
-            input.0,
-            CREATE_BREAKAWAY_FROM_JOB,
-            None,
-        );
-        let (holder, holder_thread, _) = match holder_start {
-            Ok(process) => process,
-            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                degraded = true;
-                start_process(
-                    &self.holder_executable,
-                    &holder_args,
-                    None,
-                    input.0,
-                    input.0,
-                    0,
-                    None,
-                )
-                .map_err(|e| failure(ErrorCode::StartFailed, "降級啟動 Job 持有程序失敗", e))?
-            }
-            Err(error) => {
-                return Err(failure(
-                    ErrorCode::StartFailed,
-                    "建立 Job 持有程序失敗",
-                    error,
-                ));
-            }
-        };
-        if let Err(error) = assign_resume(&job, &holder, &holder_thread) {
-            return Err(failure(
-                ErrorCode::StartFailed,
-                "啟動 Job 持有程序失敗",
-                error,
-            ));
-        }
-        // 持有程序已繼承 Job handle；服務本身不得繼承該 handle。
-        if unsafe { SetHandleInformation(job.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
-            unsafe { TerminateJobObject(job.0, 1) };
-            return Err(failure(
-                ErrorCode::StartFailed,
-                "清除 Job 繼承旗標失敗",
-                io::Error::last_os_error(),
-            ));
-        }
         let log = open_file(
             Path::new(&request.log_path),
             FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
             CREATE_NEW,
             Some(&descriptor),
         )
-        .map_err(|e| {
-            unsafe { TerminateJobObject(job.0, 1) };
-            failure(ErrorCode::StartFailed, "建立受限日誌失敗", e)
-        })?;
+        .map_err(|e| failure(ErrorCode::StartFailed, "建立受限日誌失敗", e))?;
         let log_file_id = log_handle_identity(log.0).ok();
-        let exe = &prepared.application;
-        let args = &request.argv[1..];
-        let root = start_process(
-            exe,
-            args,
+        let attributes = ProcessAttributes::desktop_app_policy().map_err(|e| {
+            failure(
+                ErrorCode::StartFailed,
+                "設定 Windows 桌面應用程式政策失敗",
+                e,
+            )
+        })?;
+        let (mut root, root_degraded) = start_process(
+            &prepared.application,
+            &request.argv[1..],
             Some(Path::new(&request.cwd)),
             input.0,
             log.0,
-            CREATE_BREAKAWAY_FROM_JOB,
             Some(&prepared.command_line),
-        );
-        let (root, root_thread, pid) = match root {
-            Ok(process) => process,
-            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                degraded = true;
-                match start_process(
-                    exe,
-                    args,
-                    Some(Path::new(&request.cwd)),
-                    input.0,
-                    log.0,
-                    0,
-                    Some(&prepared.command_line),
-                ) {
-                    Ok(process) => process,
-                    Err(cause) => {
-                        unsafe { TerminateJobObject(job.0, 1) };
-                        return Err(failure(ErrorCode::StartFailed, "降級啟動服務失敗", cause));
-                    }
-                }
-            }
-            Err(error) => {
-                unsafe { TerminateJobObject(job.0, 1) };
-                return Err(failure(ErrorCode::StartFailed, "啟動服務失敗", error));
-            }
-        };
-        let start_time = created(root.0).map_err(|e| {
-            unsafe {
-                TerminateProcess(root.0, 1);
-                TerminateJobObject(job.0, 1)
-            };
-            failure(ErrorCode::StartFailed, "取得 root 建立時間失敗", e)
-        })?;
-        if let Err(error) = assign_resume(&job, &root, &root_thread) {
-            unsafe { TerminateJobObject(job.0, 1) };
-            return Err(failure(ErrorCode::StartFailed, "納入 Job 失敗", error));
+            Some(&attributes),
+        )
+        .map_err(|e| failure(ErrorCode::StartFailed, "啟動服務失敗", e))?;
+        drop(log); // root 已繼承日誌；後續建立的持有程序不可繼承。
+        let start_time = created(root.process.0)
+            .map_err(|e| failure(ErrorCode::StartFailed, "取得 root 建立時間失敗", e))?;
+        // 已在套件 Job 內的程序，必須先納入空的 Job。
+        root.assign(&job)
+            .map_err(|error| job_assignment_failure(&root, "服務程序納入 Job 失敗", error))?;
+        // root 建立時 Job handle 不可繼承；現在只讓持有程序繼承。
+        if unsafe { SetHandleInformation(job.0, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(failure(
+                ErrorCode::StartFailed,
+                "設定 Job 繼承旗標失敗",
+                io::Error::last_os_error(),
+            ));
         }
+        let holder_args = self
+            .holder_prefix
+            .iter()
+            .cloned()
+            .chain([format!("{}", job.0 as usize), name.clone()])
+            .collect::<Vec<_>>();
+        let (mut holder, holder_degraded) = start_process(
+            &self.holder_executable,
+            &holder_args,
+            None,
+            input.0,
+            input.0,
+            None,
+            None,
+        )
+        .map_err(|e| failure(ErrorCode::StartFailed, "建立 Job 持有程序失敗", e))?;
+        holder
+            .assign(&job)
+            .map_err(|error| job_assignment_failure(&root, "持有程序納入 Job 失敗", error))?;
+        holder
+            .resume()
+            .map_err(|e| failure(ErrorCode::StartFailed, "啟動 Job 持有程序失敗", e))?;
+        root.resume()
+            .map_err(|e| failure(ErrorCode::StartFailed, "恢復服務程序失敗", e))?;
+        root.committed = true;
+        holder.committed = true;
         Ok(SpawnedProcess {
             identity: ProcessIdentity {
                 domain: request.service_key.domain.clone(),
-                pid,
+                pid: root.pid,
                 start_time,
             },
             boundary: BoundaryReference::WindowsJob { name },
             log_file_id,
-            boundary_quality: if degraded {
+            boundary_quality: if root_degraded || holder_degraded {
                 BoundaryQuality::Unverified
             } else {
                 BoundaryQuality::Verified
@@ -998,7 +1231,8 @@ impl ProcessBackend for WindowsJobBackend {
         let job = open_job(name)
             .map_err(|e| failure(ErrorCode::BoundaryDegraded, "重新開啟 Job 失敗", e))?;
         // 在送出訊號前再次核對 Job 與 root 建立時間；PID 不能取代 boundary。
-        if !self.inspect_boundary(boundary, identity)?.stoppable {
+        let inspected = self.inspect_boundary(boundary, identity)?;
+        if !inspected.stoppable {
             return Err(failure(
                 ErrorCode::IdentityUnverified,
                 "停止前 Job 身分已變動",
@@ -1022,6 +1256,8 @@ impl ProcessBackend for WindowsJobBackend {
         } else {
             None
         };
+        let mut escapes = EscapeInventory::default();
+        escapes.capture(job.0, &inspected.members);
         if root.is_some() {
             // 保留 root handle，避免身分核對與送出訊號間發生 PID 重用。
             let _ = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, identity.pid) };
@@ -1040,7 +1276,13 @@ impl ProcessBackend for WindowsJobBackend {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        if !self.inspect_boundary(boundary, identity)?.stoppable {
+        let inspected = self.inspect_boundary(boundary, identity)?;
+        escapes.capture(job.0, &inspected.members);
+        if !inspected.stoppable {
+            // 持有程序可能在寬限期內正常退出；只對已核對且持續持有的 Job 查詢是否已清空。
+            if members(job.0).is_ok_and(|pids| pids.is_empty()) {
+                return escapes.verify_exit();
+            }
             return Err(failure(
                 ErrorCode::BoundaryDegraded,
                 "強制停止前 Job 已失去驗證",
@@ -1060,7 +1302,7 @@ impl ProcessBackend for WindowsJobBackend {
                 .map_err(|e| failure(ErrorCode::CleanupIncomplete, "停止後盤點 Job 失敗", e))?
                 .is_empty()
             {
-                return Ok(());
+                return escapes.verify_exit();
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -1142,10 +1384,7 @@ fn service_members_remain(job: HANDLE) -> io::Result<bool> {
         else {
             return Ok(true);
         };
-        let console_host = process_image(process.0)?.file_name().is_some_and(|name| {
-            name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe")
-        });
-        if !console_host {
+        if !is_console_host(&process_image(process.0)?) {
             return Ok(true);
         }
     }
@@ -1154,7 +1393,10 @@ fn service_members_remain(job: HANDLE) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use agent_proc_core::types::{
@@ -1162,9 +1404,103 @@ mod tests {
     };
 
     use super::{
-        MemberRole, WindowsJobBackend, classify_member, exit_marker_path, holder_arguments_match,
-        quote, token_sid,
+        EscapeInventory, Handle, MemberRole, WindowsJobBackend, classify_member, created,
+        escaped_descendants, exit_marker_path, holder_arguments_match, quote, token_sid,
     };
+
+    #[test]
+    fn escape_detection_follows_verified_parent_chains_and_excludes_console_hosts() {
+        let relationships = [
+            (6, 3),
+            (3, 2),
+            (2, 1),
+            (4, 1),
+            (5, 4),
+            (7, 1),
+            (8, 1),
+            (9, 10),
+            (11, 10),
+        ];
+        let (escaped, errors) = escaped_descendants(
+            &relationships,
+            [(1, 10), (10, 20)],
+            |pid| {
+                let time = match pid {
+                    2 | 3 => 11,
+                    4 => 9,
+                    5 => panic!("不應沿 PID 重用的關係往下追蹤"),
+                    6..=9 => pid as u64 + 6,
+                    11 => return Ok(None),
+                    _ => unreachable!(),
+                };
+                Ok(Some((if pid == 9 { 21 } else { time }, pid)))
+            },
+            |pid| {
+                let image = match pid {
+                    2 => "pwsh.exe",
+                    3 => "node.exe",
+                    4 => panic!("早於父程序時不可進一步查詢"),
+                    6 => return Ok(None), // Job 內程序
+                    7 => "ConHost.EXE",
+                    8 => "OpenConsole.exe",
+                    9 => "second-root-child.exe",
+                    _ => unreachable!(),
+                };
+                Ok(Some(PathBuf::from(image)))
+            },
+        );
+        assert!(errors.is_empty());
+        assert_eq!(
+            escaped.into_iter().collect::<Vec<_>>(),
+            vec![
+                ((2, 11), PathBuf::from("pwsh.exe")),
+                ((3, 11), PathBuf::from("node.exe")),
+                ((9, 21), PathBuf::from("second-root-child.exe")),
+            ]
+        );
+    }
+
+    #[test]
+    fn escape_detection_reports_unreadable_creation_time() {
+        let (_, errors) = escaped_descendants(
+            &[(2, 1)],
+            [(1, 10)],
+            |_| Err::<Option<(u64, ())>, _>(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |()| unreachable!("建立時間未知時不可進一步查詢"),
+        );
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn escape_inventory_allows_delayed_exit() {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start_time = created(child.as_raw_handle()).unwrap();
+        let process = Handle::new(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        })
+        .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let mut inventory = EscapeInventory::default();
+        inventory
+            .known
+            .insert((pid, start_time), (PathBuf::from("ping.exe"), process));
+        inventory.verify_exit().unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     fn root() -> ProcessIdentity {
         ProcessIdentity {

@@ -1,7 +1,9 @@
 #![cfg(windows)]
 
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,10 +12,12 @@ use agent_proc_core::traits::{ProcessBackend, SpawnRequest, SpawnedProcess};
 use agent_proc_core::types::BoundaryReference;
 use agent_proc_core::types::{ExecutionDomain, ProcessStatus, ProjectId, ServiceKey};
 use agent_proc_platform_windows::job_backend::WindowsJobBackend;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE};
+use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFullName;
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, GetCurrentProcess, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
@@ -445,7 +449,8 @@ fn holder_loss_degrades_without_killing_service() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(case.owned.iter().any(|process| process.alive()));
-    // 名稱消失但服務仍存活：沒有持有程序的結束證明，絕不可判定為已停止。
+    // root 與後代還存活時名稱已消失，證明它們沒有繼承 Job handle。
+    // 沒有持有程序的結束證明，絕不可判定為已停止。
     assert!(!marker_file(&case.process).exists());
     assert_eq!(
         marker_backend()
@@ -569,6 +574,17 @@ fn existing_job_name_is_not_reused() {
 }
 
 #[test]
+fn missing_holder_never_resumes_root() {
+    let (dir, request) = Case::request(&["--continuous-output"]);
+    let backend = WindowsJobBackend::new(dir.join("missing-holder.exe"), Duration::ZERO);
+    let error = backend.spawn(&request).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StartFailed);
+    assert!(error.message.contains("建立 Job 持有程序失敗"));
+    assert_eq!(fs::metadata(&request.log_path).unwrap().len(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn no_console_window_and_forced_stop_after_grace() {
     let mut case = Case::new(
         &["--descendants", "2", "--ignore-stop"],
@@ -602,4 +618,196 @@ fn no_console_window_and_forced_stop_after_grace() {
         .unwrap();
     assert!(start.elapsed() >= Duration::from_millis(100));
     case.wait_exit();
+}
+
+fn store_pwsh() -> Option<PathBuf> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-AppxPackage -Name Microsoft.PowerShell | Select-Object -First 1).InstallLocation",
+        ])
+        .output();
+    let path = output
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let location = String::from_utf8_lossy(&output.stdout);
+            let path = PathBuf::from(location.trim()).join("pwsh.exe");
+            (!location.trim().is_empty() && path.is_file()).then_some(path)
+        });
+    if path.is_none() {
+        eprintln!("略過：找不到目前使用者可用的 Microsoft.PowerShell Store 套件");
+    }
+    path
+}
+
+fn store_pwsh_tree(wrapped: bool) {
+    let Some(pwsh) = store_pwsh() else {
+        return;
+    };
+    let (dir, mut request) = Case::request(&[]);
+    // 工作程序自限時間，即使在取得 handle 前測試中斷也會自行退出。
+    fs::write(
+        dir.join("root.ps1"),
+        r#"
+$ErrorActionPreference = 'Stop'
+$root = Get-Process -Id $PID
+"$PID $($root.StartTime.ToFileTimeUtc())" | Set-Content root.txt
+& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File child.ps1
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("child.ps1"),
+        r#"
+$ErrorActionPreference = 'Stop'
+$child = Get-Process -Id $PID
+$leaf = Start-Process "$env:SystemRoot\System32\ping.exe" -NoNewWindow -PassThru -ArgumentList '-n','30','127.0.0.1'
+@("$PID $($child.StartTime.ToFileTimeUtc())", "$($leaf.Id) $($leaf.StartTime.ToFileTimeUtc())") | Set-Content tree.tmp
+Move-Item tree.tmp tree.txt
+$leaf.WaitForExit()
+"#,
+    )
+    .unwrap();
+    let args = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File root.ps1";
+    request.argv = if wrapped {
+        let wrapper = dir.join("wrap.cmd");
+        fs::write(&wrapper, format!("@\"{}\" {args}\r\n", pwsh.display())).unwrap();
+        vec![wrapper.to_string_lossy().into_owned()]
+    } else {
+        std::iter::once(pwsh.to_string_lossy().into_owned())
+            .chain(args.split_whitespace().map(str::to_owned))
+            .collect()
+    };
+    let backend = backend(Duration::ZERO);
+    let process = match backend.spawn(&request) {
+        Ok(process) => process,
+        Err(error) => {
+            if !wrapped
+                && in_outer_job()
+                && error
+                    .message
+                    .starts_with("持有程序納入 Job 失敗（此程式有 Windows 套件身分")
+                && error.message.ends_with("(os error 5)")
+            {
+                assert!(!dir.join("root.txt").exists(), "啟動失敗時 root 不應執行");
+                fs::remove_dir_all(&dir).unwrap();
+                eprintln!(
+                    "略過直接啟動：測試宿主的外層 Job 與 Store 套件 Job 階層不相容：{error:?}"
+                );
+                return;
+            }
+            fs::remove_dir_all(&dir).unwrap();
+            panic!("Store PowerShell 啟動失敗：{error:?}");
+        }
+    };
+    let mut case = Case {
+        dir,
+        process,
+        owned: Vec::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let tree = loop {
+        if let Ok(tree) = fs::read_to_string(case.dir.join("tree.txt")) {
+            break tree;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待 Store PowerShell 程序樹逾時：{:?}",
+            fs::read_to_string(&request.log_path)
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let root = fs::read_to_string(case.dir.join("root.txt")).unwrap();
+    let pids = root
+        .lines()
+        .chain(tree.lines())
+        .map(|line| {
+            let (pid, time) = line.split_once(' ').unwrap();
+            let pid = pid.parse().unwrap();
+            let time = time.parse().unwrap();
+            let process = OwnedProcess::get(pid, time);
+            assert_eq!(process.current_time(), Some(time));
+            case.owned.push(process);
+            pid
+        })
+        .collect::<Vec<u32>>();
+    assert_eq!(pids.len(), 3);
+    let mut size = 0;
+    assert_eq!(
+        unsafe { GetPackageFullName(case.owned[0].handle, &mut size, std::ptr::null_mut()) },
+        ERROR_INSUFFICIENT_BUFFER
+    );
+    let inspected = backend
+        .inspect_boundary(&case.process.boundary, &case.process.identity)
+        .unwrap();
+    for pid in &pids {
+        assert_eq!(
+            inspected.members.iter().any(|member| member.pid == *pid),
+            !wrapped
+        );
+    }
+    let stopped = backend.terminate(&case.process.boundary, &case.process.identity);
+    if wrapped {
+        let error = stopped.unwrap_err();
+        assert_eq!(error.code, ErrorCode::CleanupIncomplete);
+        for (pid, name) in pids.iter().zip(["pwsh.exe", "powershell.exe", "ping.exe"]) {
+            assert!(
+                error
+                    .message
+                    .to_ascii_lowercase()
+                    .contains(&format!("pid {pid} ({name})")),
+                "{error:?}"
+            );
+        }
+        assert!(case.owned.iter().all(OwnedProcess::alive));
+        eprintln!("cmd 包裝：{error:?}");
+    } else {
+        stopped.unwrap();
+        case.wait_exit();
+        eprintln!("直接啟動：Job 內 root、子、孫程序已結束：{pids:?}");
+    }
+}
+
+#[test]
+fn direct_store_pwsh_stops_its_grandchildren() {
+    // Cargo 在 Windows 可能用 Job 管理測試；可脫離時，改用獨立測試程序驗證 Store 路徑。
+    const CHILD: &str = "AGENT_PROC_STORE_TEST_CHILD";
+    if in_outer_job() && std::env::var_os(CHILD).is_none() {
+        match Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "direct_store_pwsh_stops_its_grandchildren",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .output()
+        {
+            Ok(output) => {
+                eprint!("{}", String::from_utf8_lossy(&output.stdout));
+                eprint!("{}", String::from_utf8_lossy(&output.stderr));
+                assert!(output.status.success(), "獨立測試程序失敗：{output:?}");
+                return;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("外層 Job 禁止測試程序 breakaway：{error}");
+            }
+            Err(error) => panic!("無法啟動獨立測試程序：{error}"),
+        }
+    }
+    store_pwsh_tree(false);
+}
+
+fn in_outer_job() -> bool {
+    let mut member = 0;
+    (unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut member) }) != 0
+        && member != 0
+}
+
+#[test]
+fn cmd_wrapped_store_pwsh_reports_live_escaped_descendants() {
+    store_pwsh_tree(true);
 }
