@@ -52,7 +52,8 @@ daemon 內以 `ServiceKey → async Mutex` 的 map 實作 per-key 鎖，外加�
 ### D7. Windows boundary
 做法：root 以 suspended 建立 → 納入具名 Job → resume；可用時 breakaway 脫離呼叫端 Job；脫離呼叫端 console／stdio；不設 `KILL_ON_JOB_CLOSE`；停止使用 `TerminateJobObject`。Job 名稱含使用者識別與 scope_id 並設定受限 DACL。breakaway 失敗時仍啟動但標示 PERSISTENCE_UNVERIFIED。
 - 旗標（M0-S7 實測）：root 與輔助程序使用 `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`。不使用 `DETACHED_PROCESS`：實測其後代會彈出可見 console 視窗。`CREATE_NO_WINDOW` 只在 console fixture 驗證過，GUI 程式與自行要求新 console 的子程序不在保證範圍。
-- Job handle 持有（M0-S7 後續實測，使用者選定方案 A）：Job 的名稱在最後一個 handle 關閉後即無法依名稱開啟，即使成員仍存活。因此每個 scope 啟動一個輔助程序（同一執行檔的隱藏子命令），以可繼承 handle 取得 Job handle、加入該 Job 後等待；daemon 隨即清除自己 handle 的 inherit 旗標，避免服務 root 繼承。`TerminateJobObject` 會連同輔助程序一併結束。實測成本約 6.7 MB working set。
+- Job handle 持有（M0-S7 後續實測，使用者選定方案 A）：Job 的名稱在最後一個 handle 關閉後即無法依名稱開啟，即使成員仍存活。因此每個 scope 啟動一個輔助程序（同一執行檔的隱藏子命令），以可繼承 handle 取得 Job handle、加入該 Job 後等待；Job handle 在 root 建立後才開啟 inherit 旗標，避免服務 root 繼承。`TerminateJobObject` 會連同輔助程序一併結束。實測成本約 6.7 MB working set。
+- Store（MSIX）版程式：建立時即位於套件自己的 Job，只能再納入空的 Job，因此順序固定為 root（suspended）先納入、輔助程序後納入、最後 resume root。root 另設桌面應用程式政策 `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE`，否則後代會逃出 Job；兩者缺一不可。一般程式再啟動 Store 版程式時仍會逃出，停止時只偵測並回報 `CLEANUP_INCOMPLETE`，不以 PID 強殺。
   - 替代方案 B（`DuplicateHandle` 進服務 root）不採用：root 先退出後即失去停止權，而 shell wrapper 啟動後自行結束很常見。
   - 替代方案 C（每使用者一個集中保管程序）未實測，不採用：有單點故障與 IPC 授權問題。
   - 「重啟後以記錄的 PID 納入新 Job」不採用：等同以 PID 取代 boundary。

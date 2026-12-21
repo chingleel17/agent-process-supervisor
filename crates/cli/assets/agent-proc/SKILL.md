@@ -2,7 +2,7 @@
 name: agent-proc
 description: 管理本機開發服務的啟動、重用、狀態與日誌。當需要啟動 dev server、確認埠衝突、尋找既有服務或依使用者要求停止服務時使用；跨專案共用 agent-proc，避免重複啟動。
 compatibility: 需要可從 PATH 執行的 agent-proc CLI；Windows、macOS 或 Linux。
-metadata: {template-version: "1.1.0"}
+metadata: {template-version: "1.2.0"}
 ---
 
 # Agent Process Supervisor
@@ -32,6 +32,8 @@ agent-proc ensure frontend --project "<project-root>" --cwd "<service-directory>
 ```
 
 以任務的實際名稱、目錄、命令與埠取代範例。沒有可靠 port 資訊就省略 --port。shell 的引號與 argv 依執行環境正確處理，不拼接未驗證輸入。
+
+Windows 可直接使用 `-- pwsh ...`；不要用 `cmd /c` 包裝 Store 版程式，否則後代可能脫離 Job。
 
 `ensure`／`start` 可指定 `--surface auto|managed|herdr` 與 `--herdr-session <name>`；`--session` 只作為 Agent 來源標籤，不能代替 Herdr session。Herdr 目標優先序為 `--herdr-session`、`HERDR_SOCKET_PATH`、`HERDR_SESSION`、default。CI 變數已設定時 auto 預設 managed；`surface_fallback_reason` 有值時，應向使用者說明降級原因。正式 Herdr 服務管理尚未就緒，明確 herdr 可能回 `SURFACE_UNAVAILABLE`。
 
@@ -78,3 +80,5 @@ agent-proc stop <scope-id> --json
 ```
 
 檢查 error、process_status、cleanup.complete、cleanup.remaining 與 cleanup.errors；不能僅因請求送出就宣稱成功。CLEANUP_INCOMPLETE 時回報不確定結果，不重複強殺；重啟須有使用者明確要求且已確認舊服務停止。若本機舊版 help 未提供 stop，回報版本限制，不以 daemon stop、taskkill 或 pkill 取代。
+
+逃逸到 Job 外的程序只列在 error.message 與 cleanup.errors，不會出現在 cleanup.remaining；將其中的 PID 與映像名稱回報使用者，不自行強殺。
